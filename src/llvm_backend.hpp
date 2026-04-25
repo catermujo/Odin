@@ -600,6 +600,8 @@ gb_internal lbValue lb_emit_arith(lbProcedure *p, TokenKind op, lbValue lhs, lbV
 gb_internal lbValue lb_emit_byte_swap(lbProcedure *p, lbValue value, Type *end_type);
 gb_internal void lb_emit_defer_stmts(lbProcedure *p, lbDeferExitKind kind, lbBlock *block, TokenPos pos);
 gb_internal void lb_emit_defer_stmts(lbProcedure *p, lbDeferExitKind kind, lbBlock *block, Ast *node);
+gb_internal void lb_emit_downcast_assert(lbProcedure *p, lbValue value, Type *t, TokenPos pos);
+gb_internal void lb_emit_bit_field_downcast_assert(lbProcedure *p, lbValue value, Type *field_type, u64 bit_size, TokenPos pos);
 gb_internal lbValue lb_emit_transmute(lbProcedure *p, lbValue value, Type *t);
 gb_internal lbValue lb_emit_comp(lbProcedure *p, TokenKind op_kind, lbValue left, lbValue right);
 // `result_dsts` has one entry per result: where the callee writes that result if it returns it through memory, or no value for a temporary
