@@ -6,10 +6,12 @@ import "core:odin/tokenizer"
 Proc_Tag :: enum {
 	Bounds_Check,
 	No_Bounds_Check,
-	Optional_Ok,
-	Optional_Allocator_Error,
 	Type_Assert,
 	No_Type_Assert,
+	Downcast_Assert,
+	No_Downcast_Assert,
+	Optional_Ok,
+	Optional_Allocator_Error,
 }
 Proc_Tags :: distinct bit_set[Proc_Tag; u32]
 
@@ -37,6 +39,8 @@ Node_State_Flag :: enum {
 	No_Bounds_Check,
 	Type_Assert,
 	No_Type_Assert,
+	Downcast_Assert,
+	No_Downcast_Assert,
 }
 Node_State_Flags :: distinct bit_set[Node_State_Flag]
 

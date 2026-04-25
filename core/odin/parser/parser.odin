@@ -1709,6 +1709,15 @@ parse_stmt :: proc(p: ^Parser) -> ^ast.Stmt {
 			}
 			apply_state_directive(p, stmt, tag, flag)
 			return stmt
+		case "downcast_assert", "no_downcast_assert":
+			stmt := parse_stmt(p)
+			switch name {
+			case "downcast_assert":
+				stmt.state_flags += {.Downcast_Assert}
+			case "no_downcast_assert":
+				stmt.state_flags += {.No_Downcast_Assert}
+			}
+			return stmt
 		case "partial":
 			stmt := parse_stmt(p)
 			#partial switch s in stmt.derived_stmt {
@@ -2406,6 +2415,8 @@ parse_proc_tags :: proc(p: ^Parser) -> (tags: ast.Proc_Tags) {
 		case "optional_allocator_error": tag = .Optional_Allocator_Error
 		case "type_assert":              tag = .Type_Assert
 		case "no_type_assert":           tag = .No_Type_Assert
+		case "downcast_assert":          tag = .Downcast_Assert
+		case "no_downcast_assert":       tag = .No_Downcast_Assert
 		case "require_results":
 			error(p, ident.pos, "#require_results has now been replaced as an attribute @(require_results) on the declaration")
 			continue
@@ -2424,6 +2435,9 @@ parse_proc_tags :: proc(p: ^Parser) -> (tags: ast.Proc_Tags) {
 	}
 	if .Type_Assert in tags && .No_Type_Assert in tags {
 		error(p, p.curr_tok.pos, "#type_assert and #no_type_assert applied to the same procedure type")
+	}
+	if .Downcast_Assert in tags && .No_Downcast_Assert in tags {
+		error(p, p.curr_tok.pos, "#downcast_assert and #no_downcast_assert applied to the same procedure type")
 	}
 
 	return
@@ -2734,6 +2748,23 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^ast.Expr {
 			case "no_type_assert":  flag = .No_Type_Assert
 			}
 			apply_state_directive(p, operand, name, flag)
+			return operand
+		case "downcast_assert", "no_downcast_assert":
+			operand := parse_expr(p, lhs)
+
+			switch name.text {
+			case "downcast_assert":
+				operand.state_flags += {.Downcast_Assert}
+				if .No_Downcast_Assert in operand.state_flags {
+					error(p, name.pos, "#downcast_assert and #no_downcast_assert cannot be applied together")
+				}
+			case "no_downcast_assert":
+				operand.state_flags += {.No_Downcast_Assert}
+				if .Downcast_Assert in operand.state_flags {
+					error(p, name.pos, "#downcast_assert and #no_downcast_assert cannot be applied together")
+				}
+			case: unimplemented()
+			}
 			return operand
 
 		case "relative":
