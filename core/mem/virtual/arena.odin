@@ -29,7 +29,7 @@ Arena_Flags :: distinct bit_set[Arena_Flag; u32]
 
 	A memory block can be at most 1 TiB.
 */
-Arena :: struct {
+Arena :: struct #no_copy {
 	// The current block's base and committed size, and a generation with the used size, for the fast path
 	_base:               [^]byte,
 	_end:                uint,
