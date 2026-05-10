@@ -301,10 +301,11 @@ create :: proc(max_index: int, min_index: int = 0, allocator := context.allocato
 
 	if size_in_bits < 0 { return {}, false }
 
-	res = new(Bit_Array, allocator)
-	if res == nil {
+	allocated, err := new(Bit_Array, allocator, loc)
+	if err != nil {
 		return nil, false
 	}
+	res = allocated
 
 	if !init(res, max_index, min_index, allocator) {
 		free(res, allocator)
