@@ -357,10 +357,12 @@ oid_to_string :: proc(raw: []byte, allocator := context.allocator) -> (str: stri
 	it := _Oid_Arcs{raw = raw}
 	for arc in _next_arc(&it) {
 		if expected > 0 {
-			written += strings.write_byte(&sb, '.')
+			n, _ := strings.write_byte(&sb, '.')
+			written += n
 			expected += 1
 		}
-		written += strings.write_u64(&sb, arc)
+		n, _ := strings.write_u64(&sb, arc)
+		written += n
 		expected += _decimal_len(arc)
 	}
 	if it.err != .None {

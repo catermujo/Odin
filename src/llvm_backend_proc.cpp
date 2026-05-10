@@ -5657,8 +5657,39 @@ gb_internal lbValue lb_build_call_expr(lbProcedure *p, Ast *expr, lbValue *sret_
 
 	if (ce->optional_ok_one) {
 		GB_ASSERT(is_type_tuple(res.type));
-		GB_ASSERT(res.type->Tuple.variables.count == 2);
-		return lb_emit_struct_ev(p, res, 0);
+		i32 count = cast(i32)res.type->Tuple.variables.count;
+		GB_ASSERT(count >= 2);
+
+		i32 ok_index = count-1;
+		lbValue rhs = lb_emit_struct_ev(p, res, ok_index);
+		lbValue has_value = lb_emit_try_has_value(p, rhs);
+
+		auto args = array_make<lbValue>(permanent_allocator(), 4);
+		args[0] = lb_emit_conv(p, has_value, t_bool);
+
+		TokenPos pos = ast_token(expr).pos;
+		lb_set_file_line_col(p, array_slice(args, 1, args.count), pos);
+
+		char const *name = "optional_value_check_contextless";
+		if (p->context_stack.count > 0) {
+			name = "optional_value_check_with_context";
+		}
+		lb_emit_runtime_call(p, name, args);
+
+		if (count == 2) {
+			return lb_emit_struct_ev(p, res, 0);
+		}
+
+		Type *lhs_type = default_type(type_of_expr(expr));
+		GB_ASSERT(is_type_tuple(lhs_type));
+		GB_ASSERT(lhs_type->Tuple.variables.count == count-1);
+
+		lbAddr lhs_addr = lb_add_local_generated(p, lhs_type, false);
+		lbValue lhs_ptr = lb_addr_get_ptr(p, lhs_addr);
+		for (i32 i = 0; i < count-1; i++) {
+			lb_emit_store(p, lb_emit_struct_ep(p, lhs_ptr, i), lb_emit_struct_ev(p, res, i));
+		}
+		return lb_addr_load(p, lhs_addr);
 	}
 	return res;
 }
