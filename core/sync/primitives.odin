@@ -35,7 +35,7 @@ holding another lock, that will cause a trivial case of deadlock. Do not use
 `Mutex` in recursive functions. In case multiple locks by the same thread are
 desired, use `Recursive_Mutex`.
 */
-Mutex :: struct {
+Mutex :: struct #no_copy {
 	impl: _Mutex,
 }
 
@@ -149,7 +149,7 @@ result in broken and unsafe behavior.
 exclusive lock more than once from the same thread, or an exclusive and shared
 lock on the same thread. Taking a shared lock multiple times is acceptable.
 */
-RW_Mutex :: struct {
+RW_Mutex :: struct #no_copy {
 	impl: _RW_Mutex,
 }
 
@@ -320,7 +320,7 @@ all threads must watch the same memory address to know when the lock has been
 released. Trying to use a copy of the lock at a different memory address will
 result in broken and unsafe behavior.
 */
-Recursive_Mutex :: struct {
+Recursive_Mutex :: struct #no_copy {
 	impl: _Recursive_Mutex,
 }
 
@@ -423,7 +423,7 @@ other threads, all threads must watch the same memory address to know when the
 lock has been released. Trying to use a copy of the lock at a different memory
 address will result in broken and unsafe behavior.
 */
-Cond :: struct {
+Cond :: struct #no_copy {
 	impl: _Cond,
 }
 
@@ -503,7 +503,7 @@ must watch the same memory address to know when the lock has been released.
 Trying to use a copy of the lock at a different memory address will result in
 broken and unsafe behavior.
 */
-Sema :: struct {
+Sema :: struct #no_copy {
 	impl: _Sema,
 }
 
