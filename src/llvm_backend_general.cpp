@@ -2959,18 +2959,20 @@ gb_internal LLVMTypeRef lb_type_internal_for_procedures_raw(lbModule *m, Type *t
 	type = base_type(original_type);
 	GB_ASSERT(type->kind == Type_Proc);
 
-	mutex_lock(&m->func_raw_types_mutex);
+	{
+		mutex_lock(&m->func_raw_types_mutex);
 
-	// NOTE: `map_get` returns an interior pointer into the map's storage, which another codegen thread's
-	// `map_set` (below) can free by growing/rehashing the map. Read the value out *while still holding the
-	// lock*; dereferencing `found` after unlocking is a data race that can return a freed/garbage type.
-	LLVMTypeRef *found = map_get(&m->func_raw_types, type);
-	LLVMTypeRef found_type = found ? *found : nullptr;
+		// NOTE: `map_get` returns an interior pointer into the map's storage, which another codegen thread's
+		// `map_set` (below) can free by growing/rehashing the map. Read the value out *while still holding the
+		// lock*; dereferencing `found` after unlocking is a data race that can return a freed/garbage type.
+		LLVMTypeRef *found = map_get(&m->func_raw_types, type);
+		LLVMTypeRef found_type = found ? *found : nullptr;
 
-	mutex_unlock(&m->func_raw_types_mutex);
+		mutex_unlock(&m->func_raw_types_mutex);
 
-	if (found_type != nullptr) {
-		return found_type;
+		if (found_type != nullptr) {
+			return found_type;
+		}
 	}
 
 	unsigned param_count = 0;
@@ -3074,7 +3076,6 @@ gb_internal LLVMTypeRef lb_type_internal_for_procedures_raw(lbModule *m, Type *t
 		}
 	}
 
-	map_set(&m->function_type_map, type, ft);
 	LLVMTypeRef new_abi_fn_type = lb_function_type_to_llvm_raw(ft, type->Proc.c_vararg);
 
 	GB_ASSERT_MSG(LLVMGetTypeContext(new_abi_fn_type) == m->ctx,
@@ -3082,6 +3083,13 @@ gb_internal LLVMTypeRef lb_type_internal_for_procedures_raw(lbModule *m, Type *t
 	              LLVMGetTypeContext(new_abi_fn_type), m->ctx);
 
 	mutex_lock(&m->func_raw_types_mutex);
+	LLVMTypeRef *found = map_get(&m->func_raw_types, type);
+	if (found) {
+		LLVMTypeRef result = *found;
+		mutex_unlock(&m->func_raw_types_mutex);
+		return result;
+	}
+	map_set(&m->function_type_map, type, ft);
 	map_set(&m->func_raw_types, type, new_abi_fn_type);
 	mutex_unlock(&m->func_raw_types_mutex);
 
@@ -3888,28 +3896,25 @@ gb_internal LLVMTypeRef lb_type(lbModule *m, Type *type) {
 }
 
 gb_internal lbFunctionType *lb_get_function_type(lbModule *m, Type *pt) {
-	lbFunctionType **ft_found = nullptr;
-	ft_found = map_get(&m->function_type_map, pt);
-	if (!ft_found) {
-		lb_type_internal_for_procedures_raw(m, pt);
-		ft_found = map_get(&m->function_type_map, pt);
-	}
-	GB_ASSERT(ft_found != nullptr);
+	for (;;) {
+		mutex_lock(&m->func_raw_types_mutex);
+		lbFunctionType **ft_found = map_get(&m->function_type_map, pt);
+		lbFunctionType *ft = ft_found ? *ft_found : nullptr;
+		mutex_unlock(&m->func_raw_types_mutex);
 
-	return *ft_found;
+		if (ft != nullptr) {
+			return ft;
+		}
+
+		lb_type_internal_for_procedures_raw(m, pt);
+	}
 }
 
 gb_internal void lb_ensure_abi_function_type(lbModule *m, lbProcedure *p) {
 	if (p->abi_function_type != nullptr) {
 		return;
 	}
-	lbFunctionType **ft_found = map_get(&m->function_type_map, p->type);
-	if (ft_found == nullptr) {
-		lb_type_internal_for_procedures_raw(p->module, p->type);
-		ft_found = map_get(&m->function_type_map, p->type);
-	}
-	GB_ASSERT(ft_found != nullptr);
-	p->abi_function_type = *ft_found;
+	p->abi_function_type = lb_get_function_type(m, p->type);
 	GB_ASSERT(p->abi_function_type != nullptr);
 }
 
