@@ -12,6 +12,21 @@ import "core:mem/virtual"
 import "base:runtime"
 
 @test
+marshal_replaces_invalid_utf8_with_valid_json :: proc(t: ^testing.T) {
+	invalid_bytes := []byte{'0', '3', '@', 0xd0, 0xe4}
+	invalid := transmute(string)invalid_bytes
+	encoded, marshal_error := json.marshal(invalid)
+	testing.expect(t, marshal_error == nil)
+	if marshal_error != nil do return
+	defer delete(encoded)
+	testing.expect_value(t, transmute(string)encoded, `"03@��"`)
+
+	value, parse_error := json.parse(encoded)
+	defer json.destroy_value(value)
+	testing.expect(t, parse_error == nil)
+}
+
+@test
 parse_json :: proc(t: ^testing.T) {
 
 	json_data := `
@@ -554,6 +569,78 @@ map_with_cstring_keys :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(my_map), 2)
 	testing.expect_value(t, my_map["a"], 1)
 	testing.expect_value(t, my_map["with\tescape"], 3)
+}
+
+@test
+unmarshal_struct_ignores_unknown_array_field :: proc(t: ^testing.T) {
+	Header :: struct {
+		frame_type: string `json:"type"`,
+	}
+
+	input := `{"type":"message","headers":{},"method":"PUT","payloads":["aGVsbG8="],"uri":"hm://x"}`
+	h: Header
+	err := json.unmarshal_string(input, &h)
+	defer delete(h.frame_type)
+
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, h.frame_type, "message")
+}
+
+@test
+unmarshal_nested_struct_ignores_unknown_array_field :: proc(t: ^testing.T) {
+	Track :: struct {
+		name: string `json:"name"`,
+	}
+	Playlist_Page :: struct {
+		items: []Track `json:"items"`,
+	}
+
+	input := `{"items":[{"name":"x","genres":["alt"]}]}`
+	page: Playlist_Page
+	err := json.unmarshal_string(input, &page)
+	defer {
+		for item in page.items {
+			delete(item.name)
+		}
+		delete(page.items)
+	}
+
+	testing.expect_value(t, err, nil)
+	testing.expectf(t, len(page.items) == 1, "Expected 1 item, got %v", len(page.items))
+	if len(page.items) == 1 {
+		testing.expect_value(t, page.items[0].name, "x")
+	}
+}
+
+@test
+unmarshal_struct_reads_fields_after_unknown_nested_arrays :: proc(t: ^testing.T) {
+	Playback :: struct {
+		is_playing: bool,
+		progress_ms: int,
+	}
+	input := `{"device":{"flags":[1,2]},"ignored":[{"nested":["escaped\nstring",null,true]}],"is_playing":true,"progress_ms":123}`
+	playback: Playback
+	err := json.unmarshal_string(input, &playback)
+
+	testing.expect_value(t, err, nil)
+	testing.expect_value(t, playback.is_playing, true)
+	testing.expect_value(t, playback.progress_ms, 123)
+}
+
+@test
+unmarshal_struct_rejects_malformed_unknown_array :: proc(t: ^testing.T) {
+	Playback :: struct {
+		is_playing: bool,
+	}
+	inputs := []string{
+		`{"ignored":[1,,2],"is_playing":true}`,
+		`{"ignored":[{"nested":[1,2}],"is_playing":true}`,
+	}
+	for input in inputs {
+		playback: Playback
+		err := json.unmarshal_string(input, &playback)
+		testing.expect_value(t, err, json.Unmarshal_Data_Error.Invalid_Data)
+	}
 }
 
 @test
