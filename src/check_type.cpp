@@ -4872,10 +4872,12 @@ gb_internal Type *make_soa_struct_internal(CheckerContext *ctx, Ast *array_typ_e
 	Type *bt_elem = base_type(elem);
 
 	bool is_polymorphic = is_type_polymorphic(elem);
+	bool is_small_array = is_type_array(elem) && bt_elem->Array.count <= 4;
+	bool is_quaternion = is_type_quaternion(elem);
 
-	if (!is_polymorphic && !is_type_struct(elem) && !is_type_raw_union(elem) && !(is_type_array(elem) && bt_elem->Array.count <= 4)) {
+	if (!is_polymorphic && !is_type_struct(elem) && !is_type_raw_union(elem) && !is_small_array && !is_quaternion) {
 		gbString str = type_to_string(elem);
-		error(elem_expr, "Invalid type for an #soa array, expected a struct or array of length 4 or below, got '%s'", str);
+		error(elem_expr, "Invalid type for an #soa array, expected a struct, quaternion, or array of length 4 or below, got '%s'", str);
 		gb_string_free(str);
 		return alloc_type_array(elem, count, generic_type);
 	}
@@ -4933,7 +4935,7 @@ gb_internal Type *make_soa_struct_internal(CheckerContext *ctx, Ast *array_typ_e
 		is_complete = true;
 
 	} else if (soa_split_types_complete(elem)) {
-		GB_ASSERT(is_type_array(elem) || is_type_struct(elem));
+		GB_ASSERT(is_type_array(elem) || is_type_struct(elem) || is_quaternion);
 		GB_ASSERT(!soa_has_inline_fields(soa_struct) || count >= 0);
 
 		field_count = add_soa_columns(ctx, soa_struct, scope, extra_field_count);

@@ -2145,6 +2145,9 @@ gb_internal i32 soa_split_column_count(Type *t) {
 	if (t->kind == Type_Array) {
 		return cast(i32)t->Array.count;
 	}
+	if (is_type_quaternion(t)) {
+		return 4;
+	}
 	i32 count = 0;
 	for (Entity *f : t->Struct.fields) {
 		count += soa_field_column_count(f);
@@ -2156,6 +2159,9 @@ gb_internal i32 soa_split_column_count(Type *t) {
 gb_internal i32 soa_split_column_offset(Type *t, i32 index) {
 	t = base_type(t);
 	if (t->kind == Type_Array) {
+		return index;
+	}
+	if (is_type_quaternion(t)) {
 		return index;
 	}
 	i32 offset = 0;
@@ -2219,13 +2225,14 @@ gb_internal void soa_columns_of(Type *soa, Scope *scope, Type *t, String prefix,
 	static String const lanes[4] = {str_lit("x"), str_lit("y"), str_lit("z"), str_lit("w")};
 
 	t = base_type(t);
-	isize count = t->kind == Type_Array ? cast(isize)t->Array.count : t->Struct.fields.count;
+	bool is_quaternion = is_type_quaternion(t);
+	isize count = is_quaternion ? 4 : t->kind == Type_Array ? cast(isize)t->Array.count : t->Struct.fields.count;
 	for (isize i = 0; i < count; i++) {
 		Token token = {};
 		Type *type  = nullptr;
-		if (t->kind == Type_Array) {
+		if (t->kind == Type_Array || is_quaternion) {
 			token = make_token_ident(soa_column_name(prefix, lanes[i]));
-			type  = t->Array.elem;
+			type  = is_quaternion ? base_complex_elem_type(t) : t->Array.elem;
 		} else {
 			Entity *f = t->Struct.fields[i];
 			token = f->token;
