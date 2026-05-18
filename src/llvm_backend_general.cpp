@@ -1021,6 +1021,9 @@ gb_internal lbValue lb_emit_soa_column_elem_ep(lbProcedure *p, lbValue elem_ptr,
 		if (t->kind == Type_Array) {
 			return lb_emit_array_epi(p, elem_ptr, column);
 		}
+		if (is_type_quaternion(t)) {
+			return lb_emit_struct_ep(p, elem_ptr, column);
+		}
 		i32 i = soa_split_column_field(t, &column);
 		elem_ptr = lb_emit_struct_ep(p, elem_ptr, i);
 		if (!is_soa_split_field(t->Struct.fields[i])) {
@@ -1032,7 +1035,10 @@ gb_internal lbValue lb_emit_soa_column_elem_ep(lbProcedure *p, lbValue elem_ptr,
 // Loads element `index` of the columns from `column` on into `dst`, a pointer to their split value
 gb_internal void lb_soa_load_columns(lbProcedure *p, lbValue dst, lbValue soa_ptr, i32 column, lbValue index) {
 	Type *t = base_type(type_deref(dst.type));
-	isize count = t->kind == Type_Array ? cast(isize)t->Array.count : t->Struct.fields.count;
+	isize count = soa_split_column_count(t);
+	if (t->kind == Type_Struct) {
+		count = t->Struct.fields.count;
+	}
 	for (isize i = 0; i < count; i++) {
 		lbValue dst_field = lb_emit_struct_ep(p, dst, cast(i32)i);
 		if (t->kind == Type_Struct && is_soa_split_field(t->Struct.fields[i])) {
@@ -1050,7 +1056,10 @@ gb_internal void lb_soa_load_columns(lbProcedure *p, lbValue dst, lbValue soa_pt
 gb_internal void lb_soa_store_columns(lbProcedure *p, lbValue soa_ptr, i32 column, lbValue index, lbValue value) {
 	Type *soa = base_type(type_deref(soa_ptr.type));
 	Type *t = base_type(value.type);
-	isize count = t->kind == Type_Array ? cast(isize)t->Array.count : t->Struct.fields.count;
+	isize count = soa_split_column_count(t);
+	if (t->kind == Type_Struct) {
+		count = t->Struct.fields.count;
+	}
 	for (isize i = 0; i < count; i++) {
 		if (t->kind == Type_Struct && is_soa_split_field(t->Struct.fields[i])) {
 			lb_soa_store_columns(p, soa_ptr, column, index, lb_emit_struct_ev(p, value, cast(i32)i));
