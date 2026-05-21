@@ -2361,7 +2361,7 @@ gb_internal void check_defines(BuildContext *bc, Checker *c) {
 	for (auto const &entry : bc->defined_values) {
 		String name = make_string_c(entry.key);
 
-		bool found = false;
+		bool found = map_get(&bc->used_defined_values, entry.key) != nullptr;
 		for_array(i, c->info.defineables) {
 			Defineable *def = &c->info.defineables[i];
 			if (def->name == name) {
@@ -4376,6 +4376,7 @@ int main(int arg_count, char const **arg_ptr) {
 
 	TIME_SECTION("init args");
 	map_init(&build_context.defined_values);
+	map_init(&build_context.used_defined_values);
 	build_context.extra_packages.allocator = heap_allocator();
 	build_context.sandbox_roots.allocator  = heap_allocator();
 	build_context.export_semantics_for.allocator = heap_allocator();
