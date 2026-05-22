@@ -632,7 +632,7 @@ gb_internal i32 linker_stage(LinkerData *gen, String verify_image = {}, String v
 					continue;
 				}
 
-				if (!string_ends_with(lib, str_lit(".o"))) {
+				if (!is_wasm_foreign_library_file_path(lib)) {
 					continue;
 				}
 
