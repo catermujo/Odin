@@ -4862,16 +4862,26 @@ gb_internal isize add_soa_columns(CheckerContext *ctx, Type *soa, Scope *scope, 
 	return count;
 }
 
-gb_internal Type *make_soa_struct_internal(CheckerContext *ctx, Ast *array_typ_expr, Ast *elem_expr, Type *elem, i64 count, Type *generic_type, StructSoaKind soa_kind) {
+gb_internal Type *make_soa_struct_internal(CheckerContext *ctx, Ast *array_typ_expr, Ast *elem_expr, Type *elem, i64 count, Type *generic_type, StructSoaKind soa_kind, Type *index_type = nullptr) {
 	Type *bt_elem = base_type(elem);
 
 	bool is_polymorphic = is_type_polymorphic(elem);
 	bool is_small_array = is_type_array(elem) && bt_elem->Array.count <= 4;
+	bool is_dense_enumerated_array = false;
+	if (is_type_enumerated_array(elem)) {
+		Type *old_ea = base_type(elem);
+		Type *old_et = base_type(old_ea->EnumeratedArray.index);
+		is_dense_enumerated_array = !old_ea->EnumeratedArray.is_sparse &&
+		                            old_et != nullptr &&
+		                            old_et->kind == Type_Enum &&
+		                            old_ea->EnumeratedArray.count == old_et->Enum.fields.count;
+	}
 	bool is_quaternion = is_type_quaternion(elem);
+	bool is_slice = is_type_slice(elem);
 
-	if (!is_polymorphic && !is_type_struct(elem) && !is_type_raw_union(elem) && !is_small_array && !is_quaternion) {
+	if (!is_polymorphic && !is_type_struct(elem) && !is_type_raw_union(elem) && !is_small_array && !is_dense_enumerated_array && !is_quaternion && !is_slice) {
 		gbString str = type_to_string(elem);
-		error(elem_expr, "Invalid type for an #soa array, expected a struct, quaternion, or array of length 4 or below, got '%s'", str);
+		error(elem_expr, "Invalid type for an #soa array, expected a struct, quaternion, array of length 4 or below, or a dense non-sparse enumerated array, got '%s'", str);
 		gb_string_free(str);
 		return alloc_type_array(elem, count, generic_type);
 	}
@@ -4904,6 +4914,7 @@ gb_internal Type *make_soa_struct_internal(CheckerContext *ctx, Ast *array_typ_e
 	soa_struct->Struct.soa_kind = soa_kind;
 	soa_struct->Struct.soa_elem = elem;
 	soa_struct->Struct.soa_generic_count = generic_type;
+	soa_struct->Struct.soa_index = index_type;
 	soa_struct->Struct.is_polymorphic = is_polymorphic;
 	soa_struct->Struct.node = array_typ_expr;
 
@@ -4929,7 +4940,7 @@ gb_internal Type *make_soa_struct_internal(CheckerContext *ctx, Ast *array_typ_e
 		is_complete = true;
 
 	} else if (soa_split_types_complete(elem)) {
-		GB_ASSERT(is_type_array(elem) || is_type_struct(elem) || is_quaternion);
+		GB_ASSERT(is_small_array || is_type_struct(elem) || is_quaternion || is_dense_enumerated_array || is_slice);
 		GB_ASSERT(!soa_has_inline_fields(soa_struct) || count >= 0);
 
 		field_count = add_soa_columns(ctx, soa_struct, scope, extra_field_count);
@@ -4981,17 +4992,17 @@ gb_internal Type *make_soa_struct_internal(CheckerContext *ctx, Ast *array_typ_e
 }
 
 
-gb_internal Type *make_soa_struct_fixed(CheckerContext *ctx, Ast *array_typ_expr, Ast *elem_expr, Type *elem, i64 count, Type *generic_type) {
-	return make_soa_struct_internal(ctx, array_typ_expr, elem_expr, elem, count, generic_type, StructSoa_Fixed);
+gb_internal Type *make_soa_struct_fixed(CheckerContext *ctx, Ast *array_typ_expr, Ast *elem_expr, Type *elem, i64 count, Type *generic_type, Type *index_type) {
+	return make_soa_struct_internal(ctx, array_typ_expr, elem_expr, elem, count, generic_type, StructSoa_Fixed, index_type);
 }
 
 gb_internal Type *make_soa_struct_slice(CheckerContext *ctx, Ast *array_typ_expr, Ast *elem_expr, Type *elem) {
-	return make_soa_struct_internal(ctx, array_typ_expr, elem_expr, elem, -1, nullptr, StructSoa_Slice);
+	return make_soa_struct_internal(ctx, array_typ_expr, elem_expr, elem, -1, nullptr, StructSoa_Slice, nullptr);
 }
 
 
 gb_internal Type *make_soa_struct_dynamic_array(CheckerContext *ctx, Ast *array_typ_expr, Ast *elem_expr, Type *elem) {
-	return make_soa_struct_internal(ctx, array_typ_expr, elem_expr, elem, -1, nullptr, StructSoa_Dynamic);
+	return make_soa_struct_internal(ctx, array_typ_expr, elem_expr, elem, -1, nullptr, StructSoa_Dynamic, nullptr);
 }
 
 gb_internal Type *make_soa_struct_fixed_capacity_dynamic_array(CheckerContext *ctx, Ast *array_typ_expr, Ast *elem_expr, Type *elem, i64 capacity, Type *generic_type) {
@@ -5075,6 +5086,20 @@ gb_internal void check_array_type_internal(CheckerContext *ctx, Ast *e, Type **t
 				}
 			}
 
+			if (at->tag != nullptr) {
+				GB_ASSERT(at->tag->kind == Ast_BasicDirective);
+				String name = at->tag->BasicDirective.name.string;
+				if (name == "soa") {
+					i64 enum_range_count = 1 + exact_value_to_i64(exact_value_sub(*bt->Enum.max_value, *bt->Enum.min_value));
+					if (enum_range_count != bt->Enum.fields.count) {
+						error(at->count, "Non-contiguous enumeration cannot be used as #soa length");
+						return;
+					}
+					*type = make_soa_struct_fixed(ctx, e, at->elem, elem, cast(i64)bt->Enum.fields.count, nullptr, index);
+					return;
+				}
+			}
+
 			Type *t = alloc_type_enumerated_array(elem, index, bt->Enum.min_value, bt->Enum.max_value, bt->Enum.fields.count, Token_Invalid);
 
 			bool is_sparse = false;
@@ -5122,7 +5147,7 @@ gb_internal void check_array_type_internal(CheckerContext *ctx, Ast *e, Type **t
 			GB_ASSERT(at->tag->kind == Ast_BasicDirective);
 			String name = at->tag->BasicDirective.name.string;
 			if (name == "soa") {
-				*type = make_soa_struct_fixed(ctx, e, at->elem, elem, count, generic_type);
+				*type = make_soa_struct_fixed(ctx, e, at->elem, elem, count, generic_type, nullptr);
 			} else if (name == "simd") {
 				if (!is_type_valid_vector_elem(elem) && !is_type_polymorphic(elem)) {
 					gbString str = type_to_string(elem);

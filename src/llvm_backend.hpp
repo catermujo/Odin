@@ -47,6 +47,11 @@ enum lbAddrKind {
 	lbAddr_BitField,
 };
 
+enum lbSoaVariableMode : u8 {
+	lbSoaVariable_OuterIndex,
+	lbSoaVariable_InnerSliceRowIndex,
+};
+
 struct lbAddr {
 	lbAddrKind kind;
 	lbValue addr;
@@ -64,6 +69,8 @@ struct lbAddr {
 			Ast *index_expr;
 			i32 column; // the first column of a `#soa_split` field's value, e.g. `s[i].pos`
 			Type *elem; // the type of that value, or nullptr for the whole element
+			Type *result_type;
+			lbSoaVariableMode mode;
 		} soa;
 		struct {
 			lbValue index;

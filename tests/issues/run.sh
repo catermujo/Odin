@@ -12,6 +12,9 @@ COMMON_NO_FILE="-define:ODIN_TEST_FANCY=false -vet -strict-style -ignore-unused-
 
 set -x
 
+$ODIN run ../test_issue_soa_scalar_swizzle_assign.odin -file $COMMON
+
+
 $ODIN check ../test_issue_build_tag_define_pkg_order -no-entry-point $COMMON_NO_FILE
 $ODIN check ../test_issue_deferred_build_tag_imported_constant/entry -no-entry-point $COMMON_NO_FILE
 $ODIN check ../test_issue_deferred_build_tag_imported_constant/entry -no-entry-point -define:ODIN_TEST_IMPORTED_TAG=false $COMMON_NO_FILE
