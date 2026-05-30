@@ -154,6 +154,7 @@ struct TypeStruct {
 
 	Type *          soa_elem;
 	Type *          soa_generic_count; // `$N` in `#soa[$N]T`
+	Type *          soa_index;
 	i32             soa_count;
 	StructSoaKind   soa_kind;
 	Wait_Signal     fields_wait_signal;
@@ -2145,6 +2146,12 @@ gb_internal i32 soa_split_column_count(Type *t) {
 	if (t->kind == Type_Array) {
 		return cast(i32)t->Array.count;
 	}
+	if (t->kind == Type_EnumeratedArray) {
+		return cast(i32)t->EnumeratedArray.count;
+	}
+	if (t->kind == Type_Slice) {
+		return 2;
+	}
 	if (is_type_quaternion(t)) {
 		return 4;
 	}
@@ -2158,10 +2165,7 @@ gb_internal i32 soa_split_column_count(Type *t) {
 // The first of the #soa columns of field (or lane) `index` of the split value of type `t`
 gb_internal i32 soa_split_column_offset(Type *t, i32 index) {
 	t = base_type(t);
-	if (t->kind == Type_Array) {
-		return index;
-	}
-	if (is_type_quaternion(t)) {
+	if (t->kind != Type_Struct) {
 		return index;
 	}
 	i32 offset = 0;
@@ -2226,13 +2230,30 @@ gb_internal void soa_columns_of(Type *soa, Scope *scope, Type *t, String prefix,
 
 	t = base_type(t);
 	bool is_quaternion = is_type_quaternion(t);
-	isize count = is_quaternion ? 4 : t->kind == Type_Array ? cast(isize)t->Array.count : t->Struct.fields.count;
+	isize count = t->kind == Type_Struct ? t->Struct.fields.count : soa_split_column_count(t);
+	TEMPORARY_ALLOCATOR_GUARD();
+	Token *enum_names = nullptr;
+	if (t->kind == Type_EnumeratedArray) {
+		Type *et = base_type(t->EnumeratedArray.index);
+		enum_names = temporary_alloc_array<Token>(count);
+		for (Entity *f : et->Enum.fields) {
+			i64 position = exact_value_to_i64(exact_value_sub(f->Constant.value, *et->Enum.min_value));
+			GB_ASSERT(0 <= position && position < count);
+			enum_names[position] = f->token;
+		}
+	}
 	for (isize i = 0; i < count; i++) {
 		Token token = {};
 		Type *type  = nullptr;
 		if (t->kind == Type_Array || is_quaternion) {
 			token = make_token_ident(soa_column_name(prefix, lanes[i]));
 			type  = is_quaternion ? base_complex_elem_type(t) : t->Array.elem;
+		} else if (t->kind == Type_EnumeratedArray) {
+			token = enum_names[i];
+			type  = t->EnumeratedArray.elem;
+		} else if (t->kind == Type_Slice) {
+			token = make_token_ident(i == 0 ? str_lit("data") : str_lit("len"));
+			type  = i == 0 ? alloc_type_pointer(t->Slice.elem) : t_int;
 		} else {
 			Entity *f = t->Struct.fields[i];
 			token = f->token;

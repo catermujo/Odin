@@ -1193,7 +1193,7 @@ gb_internal LLVMValueRef lb_const_soa_column_value(lbModule *m, Type *elem, LLVM
 	for (;;) {
 		Type *t = base_type(elem);
 		// the element constant carries llvm padding members; remap the Odin field index
-		if (t->kind == Type_Array || is_type_quaternion(t)) {
+		if (t->kind != Type_Struct) {
 			return llvm_const_extract_value(m, v, cast(unsigned)lb_convert_struct_index(m, t, column));
 		}
 		i32 i = soa_split_column_field(t, &column);

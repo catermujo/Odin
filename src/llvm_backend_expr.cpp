@@ -5927,7 +5927,72 @@ gb_internal lbAddr lb_build_addr_index_expr(lbProcedure *p, Ast *expr) {
 		}
 
 		lbValue index = lb_build_expr(p, ie->index);
-		return lb_addr_soa_variable(val, index, ie->index);
+		Type *result_type = type_of_expr(expr);
+		lbSoaVariableMode soa_mode = lbSoaVariable_OuterIndex;
+
+		Type *elem_type = base_type(t->Struct.soa_elem);
+		Type *bt_result = base_type(type_deref(result_type));
+		if (t->Struct.soa_kind == StructSoa_Fixed &&
+		    is_type_enum(t->Struct.soa_index) &&
+		    elem_type != nullptr && elem_type->kind == Type_Slice &&
+		    bt_result != nullptr && bt_result->kind == Type_EnumeratedArray &&
+		    are_types_identical(bt_result->EnumeratedArray.index, t->Struct.soa_index) &&
+		    are_types_identical(bt_result->EnumeratedArray.elem, elem_type->Slice.elem)) {
+			soa_mode = lbSoaVariable_InnerSliceRowIndex;
+		}
+
+		return lb_addr_soa_variable(val, index, ie->index, result_type, soa_mode);
+	}
+
+	if (ie->expr->tav.mode == Addressing_SoaVariable) {
+		Type *soa_var_type = base_type(type_of_expr(ie->expr));
+		if (!is_type_multi_pointer(type_of_expr(ie->expr)) &&
+		    soa_var_type->kind == Type_EnumeratedArray) {
+			// Indexing into a single #soa element component, e.g. `soa[i][k]`.
+			lbAddr base_addr = lb_build_addr(p, ie->expr);
+			GB_ASSERT(base_addr.kind == lbAddr_SoaVariable);
+
+			auto index_tv = type_and_value_of_expr(ie->index);
+			if (index_tv.mode != Addressing_Constant) {
+				GB_PANIC("TODO(bill): indexing #soa array-like elements requires a constant component index");
+			}
+
+			ExactValue adjusted_index = index_tv.value;
+			if (compare_exact_values(Token_NotEq, *soa_var_type->EnumeratedArray.min_value, exact_value_i64(0))) {
+				adjusted_index = exact_value_sub(adjusted_index, *soa_var_type->EnumeratedArray.min_value);
+			}
+			i64 field_index = exact_value_to_i64(adjusted_index);
+			GB_ASSERT(0 <= field_index && field_index < soa_var_type->EnumeratedArray.count);
+
+			Type *soa_type = base_type(type_deref(base_addr.addr.type));
+			GB_ASSERT(is_type_soa_struct(soa_type));
+
+			if (base_addr.soa.mode == lbSoaVariable_InnerSliceRowIndex) {
+				Type *elem_type = base_type(soa_type->Struct.soa_elem);
+				GB_ASSERT(elem_type->kind == Type_Slice);
+
+				lbValue inner_index = lb_emit_conv(p, base_addr.soa.index, t_int);
+				lbValue data_fields = lb_emit_struct_ep(p, base_addr.addr, 0);
+				lbValue len_fields  = lb_emit_struct_ep(p, base_addr.addr, 1);
+
+				lbValue len_ptr = lb_emit_array_epi(p, len_fields, field_index);
+				lbValue len = lb_emit_load(p, len_ptr);
+				if (base_addr.soa.index_expr != nullptr) {
+					lb_emit_bounds_check(p, ast_token(base_addr.soa.index_expr), inner_index, len);
+				}
+
+				lbValue data_ptr_ptr = lb_emit_array_epi(p, data_fields, field_index);
+				lbValue data_ptr = lb_emit_load(p, data_ptr_ptr);
+				lbValue elem = lb_emit_ptr_offset(p, data_ptr, inner_index);
+				elem.type = alloc_type_multi_pointer_to_pointer(elem.type);
+			return lb_addr(elem);
+			}
+
+			lb_emit_soa_index_bounds_check(p, base_addr.addr, base_addr.soa.index, base_addr.soa.index_expr);
+			lbValue elem = lb_soa_field_elem_ptr(p, base_addr.addr, base_addr.soa.column + cast(i32)field_index, base_addr.soa.index);
+			return lb_addr_soa_field_elem(elem);
+			}
+
 	}
 
 	GB_ASSERT_MSG(is_type_indexable(t), "%s %s", type_to_string(t), expr_to_string(expr));
@@ -6460,6 +6525,28 @@ gb_internal lbAddr lb_build_addr_slice_expr(lbProcedure *p, Ast *expr) {
 
 		if (!low_const || !high_const) {
 			if (!no_indices && !proven) {
+				lb_emit_slice_bounds_check(p, se->open, low, high, len, se->low != nullptr);
+			}
+		}
+		lbValue elem    = lb_emit_ptr_offset(p, lb_array_elem(p, lb_addr_get_ptr(p, addr)), low);
+		lbValue new_len = lb_emit_arith(p, Token_Sub, high, low, t_int);
+
+		lbAddr slice = lb_add_local_generated(p, slice_type, false);
+		lb_fill_slice(p, slice, elem, new_len);
+		return slice;
+	}
+
+	case Type_EnumeratedArray: {
+		Type *slice_type = alloc_type_slice(type->EnumeratedArray.elem);
+		lbValue len = lb_const_int(p->module, t_int, type->EnumeratedArray.count);
+
+		if (high.value == nullptr) high = len;
+
+		bool low_const  = type_and_value_of_expr(se->low).mode  == Addressing_Constant;
+		bool high_const = type_and_value_of_expr(se->high).mode == Addressing_Constant;
+
+		if (!low_const || !high_const) {
+			if (!no_indices) {
 				lb_emit_slice_bounds_check(p, se->open, low, high, len, se->low != nullptr);
 			}
 		}
