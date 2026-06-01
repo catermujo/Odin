@@ -137,6 +137,7 @@ Token_Kind :: enum u32 {
 		With,        // with
 		Return,      // return
 		Proc,        // proc
+		Lambda,      // lambda
 		Struct,      // struct
 		Union,       // union
 		Enum,        // enum
@@ -273,6 +274,7 @@ tokens := [Token_Kind.COUNT]string {
 	"with",
 	"return",
 	"proc",
+	"lambda",
 	"struct",
 	"union",
 	"enum",
