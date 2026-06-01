@@ -363,6 +363,7 @@ gb_internal void lb_set_procedure_body_attributes(lbProcedure *p) {
 }
 
 gb_internal lbProcedure *lb_create_procedure(lbModule *m, Entity *entity, bool ignore_body) {
+	entity = strip_entity_wrapping(entity);
 	GB_ASSERT(entity != nullptr);
 	GB_ASSERT(entity->kind == Entity_Procedure);
 
