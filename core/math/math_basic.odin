@@ -1,3 +1,4 @@
+#+no-instrumentation
 package math
 
 import "base:intrinsics"
