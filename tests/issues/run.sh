@@ -12,6 +12,10 @@ COMMON_NO_FILE="-define:ODIN_TEST_FANCY=false -vet -strict-style -ignore-unused-
 
 set -x
 
+$ODIN run ../test_issue_soa_contextless_footer.odin -file $COMMON
+$ODIN run ../test_issue_map_no_instrumentation.odin -file $COMMON
+
+
 $ODIN run ../test_issue_soa_scalar_swizzle_assign.odin -file $COMMON
 
 
