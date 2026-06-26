@@ -11,6 +11,8 @@ import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:time"
+_ :: reflect
+_ :: strings
 
 @(private="file")
 _cleanup_thread_event_loop :: proc() {

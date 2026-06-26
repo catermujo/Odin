@@ -2,7 +2,7 @@ package libc
 
 import "core:c"
 
-#assert(!ODIN_NO_CRT, `"core:c/libc" cannot be imported when '-no-crt' is used`)
+#assert(!ODIN_NO_CRT, `"core:c/libc" cannot be imported when '-no-crt' is used`, #trigger_location)
 
 // glibc on 32-bit Linux, as C gets it with `_TIME_BITS=64`: 64-bit `off_t` and `time_t`.
 // The time functions need glibc 2.34.
