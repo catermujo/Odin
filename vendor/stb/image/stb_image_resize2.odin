@@ -27,10 +27,10 @@ RESIZE_LIB :: (
 when RESIZE_LIB != "" {
 	when !#exists(RESIZE_LIB) {
 		when ODIN_PLATFORM_SUBTARGET == .Android {
-			#panic("Could not find the compiled STB libraries for Android, they can be compiled by running `\"" + ODIN_ROOT + "vendor/stb/src/build_stb_android.sh\"` (or `build_stb_android.bat` on Windows) with ODIN_ANDROID_NDK set")
+			#panic("Could not find the compiled STB libraries for Android, they can be compiled by running `\"" + ODIN_ROOT + "vendor/stb/src/build_stb_android.sh\"` (or `build_stb_android.bat` on Windows, #trigger_location) with ODIN_ANDROID_NDK set")
 		} else {
 			// The STB libraries are shipped with the compiler on Windows so a Windows specific message should not be needed.
-			#panic("Could not find the compiled STB libraries, they can be compiled by running `\"" + ODIN_ROOT + "vendor/stb/src/build_stb.sh\"`")
+			#panic("Could not find the compiled STB libraries, they can be compiled by running `\"" + ODIN_ROOT + "vendor/stb/src/build_stb.sh\"`", #trigger_location)
 		}
 	}
 }
