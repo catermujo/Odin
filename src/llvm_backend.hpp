@@ -203,6 +203,7 @@ struct lbModule {
 	i32 internal_type_level;
 
 	RwMutex values_mutex;
+	RecursiveMutex procedure_mutex;
 
 	PtrMap<Entity *, lbValue> values;
 	PtrMap<Entity *, lbAddr>  soa_values;
