@@ -3743,6 +3743,7 @@ gb_internal void lb_generate_no_alias_split(lbModule *m, lbProcedure *p, unsigne
 }
 
 gb_internal void lb_generate_procedure(lbModule *m, lbProcedure *p) {
+	MUTEX_GUARD(&m->procedure_mutex);
 	if (p->is_done.load(std::memory_order_relaxed)) {
 		return;
 	}
