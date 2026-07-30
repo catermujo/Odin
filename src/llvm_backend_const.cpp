@@ -549,18 +549,34 @@ gb_internal lbValue lb_expr_untyped_const_to_typed(lbModule *m, Ast *expr, Type 
 }
 
 
+gb_internal lbValue lb_const_source_code_location_const(lbModule *m, String const &procedure_, TokenPos const &pos) {
+	auto site = lb_source_location(pos, procedure_, m->pkg ? m->pkg->name : String{});
+	LLVMValueRef fields[5] = {};
+	fields[0]/*file*/      = lb_find_or_add_entity_string(m, site.file, false).value;
+	fields[1]/*line*/      = lb_const_int(m, t_i32, site.line).value;
+	fields[2]/*column*/    = lb_const_int(m, t_i32, site.column).value;
+	fields[3]/*procedure*/ = lb_find_or_add_entity_string(m, site.procedure, false).value;
+	fields[4]/*package*/   = lb_find_or_add_entity_string(m, site.package_name, false).value;
+
+	lbValue res = {};
+	res.value = llvm_const_named_struct(m, t_source_code_location, fields, gb_count_of(fields));
+	res.type = t_source_code_location;
+	return res;
+}
+
 gb_internal char const *lb_exact_location_name(lbModule *m, LLVMValueRef loc) {
 	auto indices = lb_get_struct_remapping(m, t_source_code_location);
 	String file = lb_get_const_string(m, {llvm_const_extract_value(m, loc, indices[0]), t_string});
 	i64 line = LLVMConstIntGetSExtValue(llvm_const_extract_value(m, loc, indices[1]));
 	i64 column = LLVMConstIntGetSExtValue(llvm_const_extract_value(m, loc, indices[2]));
 	String procedure = lb_get_const_string(m, {llvm_const_extract_value(m, loc, indices[3]), t_string});
+	String package_name = lb_get_const_string(m, {llvm_const_extract_value(m, loc, indices[4]), t_string});
 
 	// Paths can contain arbitrary punctuation. Keep the symbol safe for the assembler.
-	char *name = gb_alloc_array(temporary_allocator(), char, 64 + 2*(file.len + procedure.len));
+	char *name = gb_alloc_array(temporary_allocator(), char, 64 + 2*(file.len + procedure.len + package_name.len));
 	char *p = name + gb_snprintf(name, 64, "scl$exact$%d$%d", cast(i32)line, cast(i32)column) - 1;
 	char const *hex = "0123456789abcdef";
-	String strings[] = {file, procedure};
+	String strings[] = {file, procedure, package_name};
 	for (String s : strings) {
 		*p++ = '$';
 		for (isize i = 0; i < s.len; i++) {
@@ -594,12 +610,13 @@ gb_internal void lb_use_exact_location_names(lbModule *m) {
 gb_internal lbValue lb_const_source_code_location_as_global_ptr(lbModule *m, String const &procedure, TokenPos const &pos) {
 	TEMPORARY_ALLOCATOR_GUARD();
 
-	auto site = lb_source_location(pos, procedure);
+	auto site = lb_source_location(pos, procedure, m->pkg ? m->pkg->name : String{});
 	LLVMValueRef fields[] = {
 		lb_find_or_add_entity_string(m, site.file, false).value,
 		lb_const_int(m, t_i32, site.line).value,
 		lb_const_int(m, t_i32, site.column).value,
 		lb_find_or_add_entity_string(m, site.procedure, false).value,
+		lb_find_or_add_entity_string(m, site.package_name, false).value,
 	};
 	LLVMValueRef loc = llvm_const_named_struct(m, t_source_code_location, fields, gb_count_of(fields));
 
@@ -609,12 +626,13 @@ gb_internal lbValue lb_const_source_code_location_as_global_ptr(lbModule *m, Str
 	if (!m->exact_location_names) {
 		SipHashContext sip = {};
 		sip_hash128_init(&sip);
-		u64 lengths[] = {cast(u64)site.file.len, cast(u64)site.procedure.len};
+		u64 lengths[] = {cast(u64)site.file.len, cast(u64)site.procedure.len, cast(u64)site.package_name.len};
 		sip_hash_update(&sip, lengths, gb_size_of(lengths));
 		sip_hash_update(&sip, site.file.text, site.file.len);
 		sip_hash_update(&sip, &site.line, gb_size_of(site.line));
 		sip_hash_update(&sip, &site.column, gb_size_of(site.column));
 		sip_hash_update(&sip, site.procedure.text, site.procedure.len);
+		sip_hash_update(&sip, site.package_name.text, site.package_name.len);
 		u64 hash[2];
 		sip_hash128_fini(&sip, hash);
 		gb_snprintf(short_name, gb_size_of(short_name), "scl$%016llx%016llx", cast(unsigned long long)hash[0], cast(unsigned long long)hash[1]);

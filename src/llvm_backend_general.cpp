@@ -1322,10 +1322,17 @@ struct lbSourceLocation {
 	i32    line;
 	i32    column;
 	String procedure;
+	String package_name;
 };
 
-gb_internal lbSourceLocation lb_source_location(TokenPos pos, String procedure = {}) {
+gb_internal lbSourceLocation lb_source_location(TokenPos pos, String procedure = {}, String package_name = {}) {
 	String file = get_file_path_string(pos.file_id);
+	if (pos.file_id != 0) {
+		AstFile *ast_file = thread_safe_get_ast_file_from_id(pos.file_id);
+		if (ast_file != nullptr && ast_file->pkg != nullptr) {
+			package_name = ast_file->pkg->name;
+		}
+	}
 	switch (build_context.source_code_location_info) {
 	case SourceCodeLocationInfo_Normal:
 		file = path_prefix_map_apply(file);
@@ -1333,6 +1340,7 @@ gb_internal lbSourceLocation lb_source_location(TokenPos pos, String procedure =
 	case SourceCodeLocationInfo_Obfuscated:
 		file = obfuscate_string(file, "F");
 		procedure = obfuscate_string(procedure, "P");
+		package_name = obfuscate_string(package_name, "N");
 		pos.line = obfuscate_i32(pos.line);
 		pos.column = obfuscate_i32(pos.column);
 		break;
@@ -1340,9 +1348,9 @@ gb_internal lbSourceLocation lb_source_location(TokenPos pos, String procedure =
 		file = last_path_element(file);
 		break;
 	case SourceCodeLocationInfo_None:
-		return {str_lit(""), 0, 0, str_lit("")};
+		return {str_lit(""), 0, 0, str_lit(""), str_lit("")};
 	}
-	return {file, pos.line, pos.column, procedure};
+	return {file, pos.line, pos.column, procedure, package_name};
 }
 
 gb_internal void lb_set_file_line_col(lbProcedure *p, Array<lbValue> arr, TokenPos pos) {
