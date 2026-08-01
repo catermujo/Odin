@@ -106,10 +106,11 @@ gb_global Timings global_timings = {0};
 #include "bundle_command.cpp"
 #endif
 
+
+#include "codegen_plan.hpp"
+#include "codegen_plan.cpp"
 #ifndef CLANGD_TU_llvm_backend
-
 #include "llvm_backend.cpp"
-
 #endif
 
 #ifndef CLANGD_TU_bug_report
@@ -4930,6 +4931,7 @@ int main(int arg_count, char const **arg_ptr) {
 	Parser * parser  = permanent_alloc_item<Parser>();
 	Checker *checker = permanent_alloc_item<Checker>();
 	bool failed_to_cache_parsing = false;
+	CodeGenGlobalPlan codegen_plan = {};
 
 	TIME_SECTION("init asm tables");
 	init_asm_tables(build_context.metrics.ptr_size);
@@ -5061,6 +5063,8 @@ int main(int arg_count, char const **arg_ptr) {
 		failed_to_cache_parsing = true;
 	}
 
+	codegen_build_global_plan(&codegen_plan, &checker->info, permanent_allocator());
+
 	{
 		lbGenerator *gen = permanent_alloc_item<lbGenerator>();
 		if (!lb_init_generator(gen, checker)) {
@@ -5072,7 +5076,7 @@ int main(int arg_count, char const **arg_ptr) {
 			label_code_gen = gb_string_append_fmt(label_code_gen, " ( %4td modules )", gen->modules.count);
 		}
 		MAIN_TIME_SECTION_WITH_LEN(label_code_gen, gb_string_length(label_code_gen));
-		if (lb_generate_code(gen)) {
+		if (lb_generate_code(gen, codegen_plan)) {
 			switch (build_context.build_mode) {
 			case BuildMode_Executable:
 			case BuildMode_StaticLibrary:
