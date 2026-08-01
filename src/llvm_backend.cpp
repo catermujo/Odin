@@ -17,7 +17,6 @@
 
 #define LLVM_SET_INTERNAL_WEAK_LINKAGE(value) LLVMSetLinkage(value, USE_SEPARATE_MODULES ? LLVMWeakAnyLinkage : LLVMInternalLinkage);
 
-
 #include "llvm_backend.hpp"
 #ifndef CLANGD_TU_llvm_abi
 #include "llvm_abi.cpp"
@@ -2732,20 +2731,6 @@ gb_internal lbProcedure *lb_create_cleanup_runtime(lbModule *main_module) { // C
 }
 
 
-gb_internal WORKER_TASK_PROC(lb_generate_procedures_and_types_per_module) {
-	lbModule *m = cast(lbModule *)data;
-	for (Entity *e : m->global_types_to_create) {
-		(void)lb_get_entity_name(m, e);
-		(void)lb_type(m, e->type);
-	}
-
-	for (Entity *e : m->global_procedures_to_create) {
-		(void)lb_get_entity_name(m, e);
-		mpsc_enqueue(&m->procedures_to_generate, lb_create_procedure(m, e));
-	}
-	return 0;
-}
-
 gb_internal GB_COMPARE_PROC(llvm_global_entity_cmp) {
 	Entity *x = *cast(Entity **)a;
 	Entity *y = *cast(Entity **)b;
@@ -2756,8 +2741,7 @@ gb_internal GB_COMPARE_PROC(llvm_global_entity_cmp) {
 		return cast(i32)(x->kind - y->kind);
 	}
 
-	i32 cmp = 0;
-	cmp = token_pos_cmp(x->token.pos, y->token.pos);
+	i32 cmp = token_pos_cmp(x->token.pos, y->token.pos);
 	if (cmp) {
 		return cmp;
 	}
@@ -2769,104 +2753,81 @@ gb_internal GB_COMPARE_PROC(llvm_global_entity_cmp) {
 
 gb_internal Array<lbModule *> lb_modules_by_cost(lbGenerator *gen);
 
-gb_internal void lb_create_global_procedures_and_types(lbGenerator *gen, CheckerInfo *info, bool do_threading) {
-	for (Entity *e : info->entities) {
-		String  name  = e->token.string;
-		Scope * scope = e->scope;
+gb_internal void lb_create_global_procedures_and_types(lbGenerator *gen, CodeGenGlobalPlan const &plan) {
+	lb_procedure_import_preflight_finished.store(false, std::memory_order_relaxed);
 
-		if ((scope->flags & ScopeFlag_File) == 0) {
-			if (e->kind != Entity_Procedure || (e->flags & EntityFlag_PolyConstArg) == 0) {
-				continue;
-			}
-		} else {
-			GB_ASSERT(scope->parent->flags & ScopeFlag_Pkg);
+	for (Entity *library : plan.foreign_libraries) {
+		lb_add_foreign_library_path(&gen->default_module, library);
+	}
+
+	if (build_context.ODIN_DEBUG) {
+		for (Entity *e : plan.constants) {
+			lb_add_debug_info_for_global_constant_from_entity(gen, e);
 		}
+	}
 
-		switch (e->kind) {
-		case Entity_Variable:
-			// NOTE(bill): Handled above as it requires a specific load order
-			continue;
-		case Entity_ProcGroup:
-			continue;
-
-		case Entity_TypeName:
-		case Entity_Procedure:
-			break;
-		case Entity_Constant:
-			if (build_context.ODIN_DEBUG) {
-				lb_add_debug_info_for_global_constant_from_entity(gen, e);
-			}
-			break;
-		}
-
-		bool polymorphic_struct = false;
-		if (e->type != nullptr && e->kind == Entity_TypeName) {
-			Type *bt = base_type(e->type);
-			if (bt->kind == Type_Struct) {
-				polymorphic_struct = is_type_polymorphic(bt);
-			}
-		}
-
-		if (!polymorphic_struct && e->min_dep_count.load(std::memory_order_relaxed) == 0) {
-			// NOTE(bill): Nothing depends upon it so doesn't need to be built
-			continue;
-		}
-
-		// if (!polymorphic_struct && !ptr_set_exists(min_dep_set, e)) {
-		// 	// NOTE(bill): Nothing depends upon it so doesn't need to be built
-		// 	continue;
-		// }
-
-		Entity *codegen_entity = e;
-		if (e->kind == Entity_Procedure) {
-			codegen_entity = strip_entity_wrapping(e);
-			if (codegen_entity == nullptr) {
-				continue;
-			}
-		}
+	for (Entity *e : plan.global_entities) {
 
 		lbModule *m = &gen->default_module;
 		if (USE_SEPARATE_MODULES) {
-			m = lb_module_of_entity(gen, codegen_entity, m);
+			m = lb_module_of_entity(gen, e, m);
 		}
 		GB_ASSERT(m != nullptr);
-
-		if (e->kind == Entity_Procedure) {
-			if (e->Procedure.is_foreign && e->Procedure.is_objc_impl_or_import) {
-				// Track usage of Objective-C frameworks when an imported Objective-C method is used.
-				lb_add_foreign_library_path(m, e->Procedure.foreign_library);
-
-				// Do not generate declarations for foreign Objective-C methods. These are called indirectly through the Objective-C runtime.
-				continue;
-			}
-
-			array_add(&m->global_procedures_to_create, codegen_entity);
-		} else if (e->kind == Entity_TypeName) {
+		switch (e->kind) {
+		case Entity_TypeName:
 			array_add(&m->global_types_to_create, e);
+			break;
+		case Entity_Procedure:
+			array_add(&m->global_procedures_to_create, e);
+			break;
+		default:
+			GB_PANIC("unexpected global entity kind");
 		}
 	}
 
 	for (auto const &entry : gen->modules) {
 		lbModule *m = entry.value;
-		array_sort(m->global_types_to_create, llvm_global_entity_cmp);
-		array_sort(m->global_procedures_to_create, llvm_global_entity_cmp);
+		array_sort(m->global_types_to_create, codegen_global_entity_cmp);
+		array_sort(m->global_procedures_to_create, codegen_global_entity_cmp);
 		m->estimated_cost = m->global_types_to_create.count + m->global_procedures_to_create.count;
+
+		for (Entity *e : m->global_types_to_create) {
+			(void)lb_get_entity_name(m, e);
+		}
+		for (Entity *e : m->global_procedures_to_create) {
+			(void)lb_get_entity_name(m, e);
+		}
 	}
 
 	gen->modules_in_parallel = true;
-	if (do_threading) {
-		for (lbModule *m : lb_modules_by_cost(gen)) {
-			thread_pool_add_task(lb_generate_procedures_and_types_per_module, m);
-		}
-	} else {
-		for (auto const &entry : gen->modules) {
-			lbModule *m = entry.value;
-			lb_generate_procedures_and_types_per_module(m);
+	for (auto const &entry : gen->modules) {
+		lbModule *m = entry.value;
+		for (Entity *e : m->global_types_to_create) {
+			(void)lb_type(m, e->type);
 		}
 
+		for (Entity *e : m->global_procedures_to_create) {
+			(void)lb_create_procedure(m, e);
+		}
 	}
 
-	thread_pool_wait();
+	for (CodeGenProcedureImport const &import : plan.procedure_imports) {
+		lbModule *requester_module = lb_module_of_entity(gen, import.requester, &gen->default_module);
+		lbModule *procedure_module = lb_module_of_entity(gen, import.procedure, &gen->default_module);
+		if (requester_module != procedure_module) {
+			(void)lb_create_procedure(requester_module, import.procedure, true);
+		}
+	}
+
+	for (Entity *e : plan.initial_procedure_bodies) {
+		lbModule *m = &gen->default_module;
+		if (USE_SEPARATE_MODULES) {
+			m = lb_module_of_entity(gen, e, m);
+		}
+		mpsc_enqueue(&m->procedures_to_generate, lb_create_procedure(m, e));
+	}
+	lb_procedure_import_preflight_finished.store(true, std::memory_order_relaxed);
+	debugf("Procedure import preflight complete\n");
 }
 
 gb_internal void lb_generate_procedure(lbModule *m, lbProcedure *p);
@@ -3857,7 +3818,7 @@ gb_internal void lb_verify_generated_procedures(lbGenerator *gen, bool do_thread
 }
 
 
-gb_internal bool lb_generate_code(lbGenerator *gen) {
+gb_internal bool lb_generate_code(lbGenerator *gen, CodeGenGlobalPlan const &plan) {
 	TIME_SECTION("LLVM Initializtion");
 
 	isize thread_count = gb_max(build_context.thread_count, 1);
@@ -4378,7 +4339,7 @@ gb_internal bool lb_generate_code(lbGenerator *gen) {
 	}
 
 	TIME_SECTION("LLVM Global Procedures and Types");
-	lb_create_global_procedures_and_types(gen, info, do_threading);
+	lb_create_global_procedures_and_types(gen, plan);
 
 	TIME_SECTION("LLVM Procedure Generation");
 	lb_generate_procedures(gen, do_threading);
