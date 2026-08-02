@@ -951,6 +951,11 @@ try_cross_linking:;
 			#endif
 				has_odin_clang_path_env = false;
 			}
+			#if defined(GB_SYSTEM_OSX) && defined(ODIN_LLVM_CLANG_PATH)
+				if (!has_odin_clang_path_env && build_context.sanitizer_flags != SanitizerFlag_NONE) {
+					clang_path = ODIN_LLVM_CLANG_PATH;
+				}
+			#endif
 
 			gbString lib_str = gb_string_make(heap_allocator(), "");
 			defer (gb_string_free(lib_str));
