@@ -2987,15 +2987,41 @@ gb_internal bool lb_emit_to_file(lbModule *m) {
 	return ok;
 }
 
+struct lbLLVMEmitWorker {
+	String filepath_obj;
+	lbModule *m;
+	bool profile_enabled;
+	u64 profile_ticks;
+};
+
+gb_internal bool lb_llvm_profile_enabled(void) {
+	gbAllocator a = heap_allocator();
+	char const *profile = gb_get_env("ODIN_LLVM_PROFILE", a);
+	defer (gb_free(a, cast(void *)profile));
+	return profile != nullptr;
+}
+
+gb_internal GB_COMPARE_PROC(lb_llvm_emit_worker_profile_cmp) {
+	auto const *x = *cast(lbLLVMEmitWorker *const *)a;
+	auto const *y = *cast(lbLLVMEmitWorker *const *)b;
+	if (x->profile_ticks != y->profile_ticks) {
+		return x->profile_ticks > y->profile_ticks ? -1 : 1;
+	}
+	return string_compare(x->filepath_obj, y->filepath_obj);
+}
+
 gb_internal WORKER_TASK_PROC(lb_llvm_emit_worker_proc) {
 	GB_ASSERT(MULTITHREAD_OBJECT_GENERATION);
 
-	lbModule *m = cast(lbModule *)data;
-	if (!lb_emit_to_file(m)) {
+	auto wd = cast(lbLLVMEmitWorker *)data;
+	u64 start = wd->profile_enabled ? time_stamp_time_now() : 0;
+	if (!lb_emit_to_file(wd->m)) {
 		lb_record_worker_failure();
 		return 1;
 	}
-
+	if (wd->profile_enabled) {
+		wd->profile_ticks = time_stamp_time_now()-start;
+	}
 	return 0;
 }
 
@@ -3733,14 +3759,40 @@ gb_internal bool lb_llvm_object_generation(lbGenerator *gen, bool do_threading) 
 	TIME_SECTION_WITH_LEN(label, gb_string_length(label));
 
 	if (do_threading) {
+		bool profile_enabled = lb_llvm_profile_enabled();
+		Array<lbLLVMEmitWorker *> profile_workers = {};
+		if (profile_enabled) {
+			array_init(&profile_workers, heap_allocator());
+		}
+		defer (array_free(&profile_workers));
 		for (lbModule *m : lb_modules_by_cost(gen)) {
 			if (m->object_path.len != 0) {
-				thread_pool_add_task(lb_llvm_emit_worker_proc, m);
+				auto *wd = permanent_alloc_item<lbLLVMEmitWorker>();
+				wd->filepath_obj = m->object_path;
+				wd->m = m;
+				wd->profile_enabled = profile_enabled;
+				if (profile_enabled) {
+					array_add(&profile_workers, wd);
+				}
+				thread_pool_add_task(lb_llvm_emit_worker_proc, wd);
 			}
 		}
 
 		thread_pool_wait(&global_thread_pool);
 		lb_exit_if_worker_failed();
+		if (profile_enabled) {
+			array_sort(profile_workers, lb_llvm_emit_worker_profile_cmp);
+			f64 milliseconds_per_tick = 1000.0/cast(f64)time_stamp__freq();
+			isize count = gb_min(profile_workers.count, 20);
+			for (isize i = 0; i < count; i++) {
+				lbLLVMEmitWorker *wd = profile_workers[i];
+				String short_name = remove_directory_from_path(wd->filepath_obj);
+				gb_printf_err("LLVM object worker rank=%td ms=%.3f name=%.*s\n",
+					i+1,
+					cast(f64)wd->profile_ticks*milliseconds_per_tick,
+					LIT(short_name));
+			}
+		}
 	} else {
 		for (lbModule *m : modules) {
 			if (m->object_path.len == 0) {
