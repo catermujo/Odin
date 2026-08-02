@@ -1297,6 +1297,11 @@ try_cross_linking:;
 			// Link using `clang`, unless overridden by `ODIN_CLANG_PATH` environment variable.
 			bool has_odin_clang_path_env = gb_get_env("ODIN_CLANG_PATH", permanent_allocator()) != nullptr;
 			const char *clang_path = cast(char const *)quote_arg(permanent_allocator(), link_tool_path(&build_context, LinkTool_clang)).text;
+			#if defined(GB_SYSTEM_OSX) && defined(ODIN_LLVM_CLANG_PATH)
+				if (!has_odin_clang_path_env && build_context.sanitizer_flags != SanitizerFlag_NONE) {
+					clang_path = ODIN_LLVM_CLANG_PATH;
+				}
+			#endif
 
 			gbString lib_str = gb_string_make(heap_allocator(), "");
 			defer (gb_string_free(lib_str));
