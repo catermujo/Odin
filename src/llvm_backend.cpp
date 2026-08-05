@@ -2435,7 +2435,7 @@ gb_internal void lb_create_global_variable(lbModule *m, lbGlobalVariable *var) {
 
 					ExactValue v = tav.value;
 					m->curr_global = var;
-					lbValue init = lb_const_value(m, e->type, v, cc);
+					lbValue init = lb_const_value(m, e->type, v, tav.type, cc, decl->init_expr);
 					m->curr_global = nullptr;
 
 					LLVMDeleteGlobal(g.value);
