@@ -18,6 +18,44 @@
 #define LLVM_SET_INTERNAL_WEAK_LINKAGE(value) LLVMSetLinkage(value, USE_SEPARATE_MODULES ? LLVMWeakAnyLinkage : LLVMInternalLinkage);
 
 #include "llvm_backend.hpp"
+
+gb_internal bool lb_environment_flag_enabled(char const *name) {
+		gbAllocator a = heap_allocator();
+		char const *value = gb_get_env(name, a);
+		defer (gb_free(a, cast(void *)value));
+		return value != nullptr;
+	}
+
+gb_internal String lb_force_inline_filter(void) {
+	static String filter = []() -> String {
+		gbAllocator a = heap_allocator();
+		char const *value = gb_get_env("ODIN_DISABLE_FORCE_INLINE_MATCH", a);
+		defer (gb_free(a, cast(void *)value));
+		if (value == nullptr) {
+			return {};
+		}
+		return copy_string(permanent_allocator(), make_string_c(value));
+	}();
+	return filter;
+}
+
+gb_internal bool lb_force_inline_name_disabled(String name) {
+	String filter = lb_force_inline_filter();
+	return filter.len > 0 && string_contains_string(name, filter);
+}
+
+gb_internal bool lb_force_inline_function_disabled(void) {
+	static bool disabled = lb_environment_flag_enabled("ODIN_DISABLE_FORCE_INLINE") ||
+	                       lb_environment_flag_enabled("ODIN_DISABLE_FORCE_INLINE_FUNCTION");
+	return disabled;
+}
+
+gb_internal bool lb_force_inline_callsite_disabled(void) {
+	static bool disabled = lb_environment_flag_enabled("ODIN_DISABLE_FORCE_INLINE") ||
+	                       lb_environment_flag_enabled("ODIN_DISABLE_FORCE_INLINE_CALLSITE");
+	return disabled;
+}
+
 #ifndef CLANGD_TU_llvm_abi
 #include "llvm_abi.cpp"
 #endif
@@ -477,7 +515,9 @@ gb_internal lbValue lb_simple_compare_hash(lbProcedure *p, Type *type, lbValue d
 }
 
 gb_internal void lb_add_callsite_force_inline(lbProcedure *p, lbValue ret_value) {
-	LLVMAddCallSiteAttribute(ret_value.value, LLVMAttributeIndex_FunctionIndex, lb_create_enum_attribute(p->module->ctx, "alwaysinline"));
+	if (!lb_force_inline_callsite_disabled() && !lb_force_inline_name_disabled(p->name)) {
+		LLVMAddCallSiteAttribute(ret_value.value, LLVMAttributeIndex_FunctionIndex, lb_create_enum_attribute(p->module->ctx, "alwaysinline"));
+	}
 }
 
 gb_internal lbValue lb_hasher_proc_for_type(lbModule *m, Type *type) {
@@ -2984,14 +3024,58 @@ void lb_remove_unused_functions_and_globals(lbGenerator *gen) {
 	}
 }
 
+gb_internal String lb_filepath_obj_for_module(lbModule *m);
+
 struct lbLLVMModulePassWorkerData {
 	lbModule *m;
 	LLVMTargetMachineRef target_machine;
 	bool do_threading;
+	bool profile_enabled;
+	u64 profile_ticks;
+	String filepath_obj;
+	isize function_count;
+	isize global_count;
+	isize basic_block_count;
+	isize instruction_count;
 };
+
+gb_internal void lb_llvm_profile_module_stats(LLVMModuleRef mod, isize *function_count, isize *global_count, isize *basic_block_count, isize *instruction_count) {
+	isize functions = 0;
+	isize globals = 0;
+	isize basic_blocks = 0;
+	isize instructions = 0;
+
+	for (auto fn = LLVMGetFirstFunction(mod); fn != nullptr; fn = LLVMGetNextFunction(fn)) {
+		functions += 1;
+		for (auto block = LLVMGetFirstBasicBlock(fn); block != nullptr; block = LLVMGetNextBasicBlock(block)) {
+			basic_blocks += 1;
+			for (auto inst = LLVMGetFirstInstruction(block); inst != nullptr; inst = LLVMGetNextInstruction(inst)) {
+				instructions += 1;
+			}
+		}
+	}
+	for (auto global = LLVMGetFirstGlobal(mod); global != nullptr; global = LLVMGetNextGlobal(global)) {
+		globals += 1;
+	}
+
+	*function_count = functions;
+	*global_count = globals;
+	*basic_block_count = basic_blocks;
+	*instruction_count = instructions;
+}
+
+gb_internal GB_COMPARE_PROC(lb_llvm_module_pass_worker_profile_cmp) {
+	auto const *x = *cast(lbLLVMModulePassWorkerData *const *)a;
+	auto const *y = *cast(lbLLVMModulePassWorkerData *const *)b;
+	if (x->profile_ticks != y->profile_ticks) {
+		return x->profile_ticks > y->profile_ticks ? -1 : 1;
+	}
+	return string_compare(x->filepath_obj, y->filepath_obj);
+}
 
 gb_internal WORKER_TASK_PROC(lb_llvm_module_pass_worker_proc) {
 	auto wd = cast(lbLLVMModulePassWorkerData *)data;
+	u64 start = wd->profile_enabled ? time_stamp_time_now() : 0;
 
 	LLVMPassManagerRef module_pass_manager = LLVMCreatePassManager();
 	LLVMRunPassManager(module_pass_manager, wd->m->mod);
@@ -3090,6 +3174,14 @@ gb_internal WORKER_TASK_PROC(lb_llvm_module_pass_worker_proc) {
 		lb_pad_zero_sized_globals(wd->m);
 	}
 
+	if (wd->profile_enabled) {
+		wd->profile_ticks = time_stamp_time_now()-start;
+		lb_llvm_profile_module_stats(wd->m->mod,
+			&wd->function_count,
+			&wd->global_count,
+			&wd->basic_block_count,
+			&wd->instruction_count);
+	}
 	if (LLVM_IGNORE_VERIFICATION) {
 		return 0;
 	}
@@ -3236,12 +3328,24 @@ gb_internal void lb_llvm_function_passes(lbGenerator *gen, bool do_threading) {
 
 
 gb_internal void lb_llvm_module_passes_and_verification(lbGenerator *gen, bool do_threading) {
+	bool profile_enabled = lb_llvm_profile_enabled();
+	Array<lbLLVMModulePassWorkerData *> profile_workers = {};
+	if (profile_enabled) {
+		array_init(&profile_workers, heap_allocator());
+	}
+	defer (array_free(&profile_workers));
+
 	if (do_threading) {
 		for (lbModule *m : lb_modules_by_cost(gen)) {
 			auto wd = permanent_alloc_item<lbLLVMModulePassWorkerData>();
 			wd->m = m;
 			wd->target_machine = m->target_machine;
 			wd->do_threading = true;
+			wd->profile_enabled = profile_enabled;
+			if (profile_enabled) {
+				wd->filepath_obj = lb_filepath_obj_for_module(m);
+				array_add(&profile_workers, wd);
+			}
 
 			thread_pool_add_task(lb_llvm_module_pass_worker_proc, wd);
 		}
@@ -3253,11 +3357,34 @@ gb_internal void lb_llvm_module_passes_and_verification(lbGenerator *gen, bool d
 			wd->m = m;
 			wd->target_machine = m->target_machine;
 			wd->do_threading = false;
+			wd->profile_enabled = profile_enabled;
+			if (profile_enabled) {
+				wd->filepath_obj = lb_filepath_obj_for_module(m);
+				array_add(&profile_workers, wd);
+			}
 			lb_llvm_module_pass_worker_proc(wd);
 		}
 	}
 
 	lb_exit_if_worker_failed();
+
+	if (profile_enabled) {
+		array_sort(profile_workers, lb_llvm_module_pass_worker_profile_cmp);
+		f64 milliseconds_per_tick = 1000.0/cast(f64)time_stamp__freq();
+		isize count = gb_min(profile_workers.count, 20);
+		for (isize i = 0; i < count; i++) {
+			lbLLVMModulePassWorkerData *wd = profile_workers[i];
+			String short_name = remove_directory_from_path(wd->filepath_obj);
+			gb_printf_err("LLVM module pass worker rank=%td ms=%.3f functions=%td globals=%td blocks=%td instructions=%td name=%.*s\n",
+				i+1,
+				cast(f64)wd->profile_ticks*milliseconds_per_tick,
+				wd->function_count,
+				wd->global_count,
+				wd->basic_block_count,
+				wd->instruction_count,
+				LIT(short_name));
+		}
+	}
 }
 
 gb_internal String lb_filepath_ll_for_module(lbModule *m) {
