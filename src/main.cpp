@@ -513,6 +513,8 @@ enum BuildFlagKind {
 	BuildFlag_EmitDowncastAssert,
 	BuildFlag_NoBoundsCheck,
 	BuildFlag_NoInstrumentationForceInline,
+	BuildFlag_WarnExcessiveInlining,
+	BuildFlag_NoWarnExcessiveInlining,
 	BuildFlag_WebkitSwitchWorkaround,
 	BuildFlag_NoTypeAssert,
 	BuildFlag_LifetimeMarkers,
@@ -722,6 +724,8 @@ gb_internal bool parse_build_flags(Array<String> args) {
 	add_flag(&build_flags, BuildFlag_EmitDowncastAssert,      str_lit("emit-downcast-assert"),      BuildFlagParam_None,    Command__does_check);
 	add_flag(&build_flags, BuildFlag_NoBoundsCheck,           str_lit("no-bounds-check"),           BuildFlagParam_None,    Command__does_check);
 	add_flag(&build_flags, BuildFlag_NoInstrumentationForceInline, str_lit("no-instrumentation-force-inline"), BuildFlagParam_None, Command__does_check);
+	add_flag(&build_flags, BuildFlag_WarnExcessiveInlining,      str_lit("warn-excessive-inlining"),      BuildFlagParam_None, Command__does_check);
+	add_flag(&build_flags, BuildFlag_NoWarnExcessiveInlining,      str_lit("no-warn-excessive-inlining"),      BuildFlagParam_None, Command__does_check);
 	add_flag(&build_flags, BuildFlag_WebkitSwitchWorkaround,  str_lit("webkit-switch-workaround"),  BuildFlagParam_None,    Command__does_check);
 	add_flag(&build_flags, BuildFlag_NoTypeAssert,            str_lit("no-type-assert"),            BuildFlagParam_None,    Command__does_check);
 	add_flag(&build_flags, BuildFlag_LifetimeMarkers,         str_lit("lifetime-markers"),          BuildFlagParam_None,    Command__does_build);
@@ -1513,6 +1517,12 @@ gb_internal bool parse_build_flags(Array<String> args) {
 							break;
 						case BuildFlag_NoInstrumentationForceInline:
 							build_context.no_instrumentation_force_inline = true;
+							break;
+						case BuildFlag_WarnExcessiveInlining:
+							build_context.warn_excessive_inlining = true;
+							break;
+						case BuildFlag_NoWarnExcessiveInlining:
+							build_context.warn_excessive_inlining = false;
 							break;
 						case BuildFlag_WebkitSwitchWorkaround:
 							build_context.webkit_switch_workaround = true;
@@ -3499,13 +3509,21 @@ gb_internal int print_show_help(String const arg0, String command, String option
 		}
 	}
 
-	if (run_or_build) {
+	if (run_or_build || check) {
 		if (print_flag("-no-bounds-check")) {
 			print_usage_line(2, "Disables bounds checking program wide.");
 		}
 
 		if (print_flag("-no-instrumentation-force-inline")) {
 			print_usage_line(2, "Skips instrumentation for procedures marked '#force_inline'.");
+		}
+
+		if (print_flag("-warn-excessive-inlining")) {
+			print_usage_line(2, "Reports procedures whose forced inline expansion is large.");
+		}
+
+		if (print_flag("-no-warn-excessive-inlining")) {
+			print_usage_line(2, "Disables warnings for procedures whose '#force_inline' expansion is large.");
 		}
 
 		if (print_flag("-webkit-switch-workaround")) {
@@ -4984,11 +5002,10 @@ int main(int arg_count, char const **arg_ptr) {
 		print_all_errors();
 		return 1;
 	}
-	if (any_warnings()) {
-		print_all_errors();
-	}
-
 	if (build_context.command_kind == Command_test && checker->info.testing_procedures.count == 0) {
+		if (any_warnings()) {
+			print_all_errors();
+		}
 		gb_printf_err("Cannot test package; no procedures with @(test) attribute found.\n");
 		return 1;
 	}

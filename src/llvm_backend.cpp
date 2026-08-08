@@ -3291,6 +3291,269 @@ gb_internal void lb_generate_queued_procedures(lbGenerator *gen, bool do_threadi
 	}
 }
 
+struct lbExcessiveInliningWarning {
+	Token token;
+	String name;
+	isize body_instruction_count;
+	isize call_count;
+	isize estimated_instruction_count;
+	isize instance_count;
+	isize non_inlined_call_count;
+	bool  has_branching;
+	bool  has_pointer_or_memory_access;
+};
+
+struct lbLLVMFunctionMetrics {
+	isize instruction_count;
+	isize non_inlined_call_count;
+	bool  has_branching;
+	bool  has_pointer_or_memory_access;
+};
+
+gb_internal lbLLVMFunctionMetrics lb_llvm_function_metrics(LLVMValueRef function) {
+	lbLLVMFunctionMetrics metrics = {};
+	for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(function);
+	     block != nullptr;
+	     block = LLVMGetNextBasicBlock(block)) {
+		for (LLVMValueRef instruction = LLVMGetFirstInstruction(block);
+		     instruction != nullptr;
+		     instruction = LLVMGetNextInstruction(instruction)) {
+			metrics.instruction_count += 1;
+
+			LLVMOpcode opcode = LLVMGetInstructionOpcode(instruction);
+			switch (opcode) {
+			case LLVMBr:
+			case LLVMSwitch:
+			case LLVMIndirectBr:
+			case LLVMInvoke:
+			case LLVMCallBr:
+				metrics.has_branching = true;
+				break;
+			default:
+				break;
+			}
+
+			switch (opcode) {
+			case LLVMCall:
+			case LLVMInvoke:
+			case LLVMCallBr:
+				metrics.non_inlined_call_count += 1;
+				break;
+			default:
+				break;
+			}
+
+			switch (opcode) {
+			case LLVMLoad:
+			case LLVMStore:
+			case LLVMFence:
+			case LLVMAtomicRMW:
+			case LLVMAtomicCmpXchg:
+				metrics.has_pointer_or_memory_access = true;
+				break;
+			default:
+				break;
+			}
+		}
+	}
+	return metrics;
+}
+
+gb_internal void lb_collect_llvm_call_counts(lbModule *m, StringMap<isize> *call_counts) {
+	for (LLVMValueRef function = LLVMGetFirstFunction(m->mod);
+	     function != nullptr;
+	     function = LLVMGetNextFunction(function)) {
+		for (LLVMBasicBlockRef block = LLVMGetFirstBasicBlock(function);
+		     block != nullptr;
+		     block = LLVMGetNextBasicBlock(block)) {
+			for (LLVMValueRef instruction = LLVMGetFirstInstruction(block);
+			     instruction != nullptr;
+			     instruction = LLVMGetNextInstruction(instruction)) {
+				LLVMOpcode opcode = LLVMGetInstructionOpcode(instruction);
+				if (opcode != LLVMCall && opcode != LLVMInvoke && opcode != LLVMCallBr) {
+					continue;
+				}
+
+				LLVMValueRef called_value = LLVMGetCalledValue(instruction);
+				if (called_value == nullptr) {
+					continue;
+				}
+
+				size_t name_len = 0;
+				char const *name = LLVMGetValueName2(called_value, &name_len);
+				if (name == nullptr || name_len == 0) {
+					continue;
+				}
+
+				String call_name = make_string(cast(u8 const *)name, cast(isize)name_len);
+				isize *count = string_map_get(call_counts, call_name);
+				if (count != nullptr) {
+					*count += 1;
+				} else {
+					isize one = 1;
+					string_map_set(call_counts, call_name, one);
+				}
+			}
+		}
+	}
+}
+
+gb_internal void lb_snapshot_force_inline_call_counts(lbGenerator *gen) {
+	for (auto const &entry : gen->modules) {
+		lbModule *m = entry.value;
+		StringMap<isize> call_counts = {};
+		string_map_init(&call_counts, 256);
+		lb_collect_llvm_call_counts(m, &call_counts);
+
+		for (auto const &procedure_entry : m->procedures) {
+			lbProcedure *p = procedure_entry.value;
+			if (p == nullptr) {
+				continue;
+			}
+			p->force_inline_call_count = 0;
+			if (isize *count = string_map_get(&call_counts, p->name)) {
+				p->force_inline_call_count = *count;
+			}
+		}
+
+		string_map_destroy(&call_counts);
+	}
+}
+
+gb_internal GB_COMPARE_PROC(lb_excessive_inline_warning_cmp) {
+	auto const *x = cast(lbExcessiveInliningWarning const *)a;
+	auto const *y = cast(lbExcessiveInliningWarning const *)b;
+	if (x->estimated_instruction_count != y->estimated_instruction_count) {
+		return x->estimated_instruction_count > y->estimated_instruction_count ? -1 : 1;
+	}
+	if (x->body_instruction_count != y->body_instruction_count) {
+		return x->body_instruction_count > y->body_instruction_count ? -1 : 1;
+	}
+	return string_compare(x->name, y->name);
+}
+
+gb_internal void lb_warn_excessive_force_inline(lbGenerator *gen) {
+	if (!build_context.warn_excessive_inlining) {
+		return;
+	}
+
+	// These thresholds describe generated LLVM IR, not source lines. Small leaf
+	// helpers can be called many times intentionally; warn only when a body is
+	// large and has structural cost that makes forced inlining expensive.
+	enum {
+		MinimumInstructionThreshold = 256,
+		MinimumCallSiteCount        = 2,
+		NonInlinedCallThreshold     = 2,
+	};
+
+	TEMPORARY_ALLOCATOR_GUARD();
+	Array<lbExcessiveInliningWarning> warnings = {};
+	array_init(&warnings, temporary_allocator());
+	StringMap<isize> warning_indices = {};
+	string_map_init(&warning_indices, 64);
+	defer (string_map_destroy(&warning_indices));
+
+	for (auto const &entry : gen->modules) {
+		lbModule *m = entry.value;
+		// Resolve each procedure again after the module pass. LLVM may replace
+		// the original LLVMValueRef while retaining the function's link name.
+		for (auto const &procedure_entry : m->procedures) {
+			lbProcedure *p = procedure_entry.value;
+			if (p == nullptr || p->entity == nullptr) {
+				continue;
+			}
+			if (p->entity->Procedure.no_warn_excessive_inlining) {
+				continue;
+			}
+			LLVMValueRef function = LLVMGetNamedFunction(m->mod,
+				alloc_cstring(temporary_allocator(), p->name));
+			if (function == nullptr) {
+				continue;
+			}
+			if (!lb_proc_has_attribute(m, function, "alwaysinline")) {
+				continue;
+			}
+			if (LLVMGetFirstBasicBlock(function) == nullptr) {
+				continue;
+			}
+			if (lb_force_inline_function_disabled() || lb_force_inline_callsite_disabled()) {
+				continue;
+			}
+			if (lb_force_inline_name_disabled(p->name)) {
+				continue;
+			}
+
+			lbLLVMFunctionMetrics metrics = lb_llvm_function_metrics(function);
+			isize body_instruction_count = metrics.instruction_count;
+			isize call_count = p->force_inline_call_count;
+			if (call_count == 0) {
+				continue;
+			}
+			isize estimated_instruction_count = body_instruction_count * call_count;
+
+			Token token = p->body != nullptr ? ast_token(p->body) : p->entity->token;
+			if (token.pos.file_id == 0) {
+				token = p->entity->token;
+			}
+			if (token.pos.file_id == 0) {
+				continue;
+			}
+			TokenPos pos = token.pos;
+			String file_path = get_file_path_string(pos.file_id);
+			gbString key_buffer = gb_string_make(temporary_allocator(), "");
+			key_buffer = gb_string_append_fmt(key_buffer, "%.*s:%d:%d", LIT(file_path), pos.line, pos.column);
+			String key = copy_string(temporary_allocator(), make_string(cast(u8 *)key_buffer, gb_string_length(key_buffer)));
+			isize *warning_index = string_map_get(&warning_indices, key);
+			if (warning_index != nullptr) {
+				lbExcessiveInliningWarning &existing = warnings[*warning_index];
+				existing.body_instruction_count = gb_max(existing.body_instruction_count, body_instruction_count);
+				existing.call_count += call_count;
+				existing.estimated_instruction_count += estimated_instruction_count;
+				existing.instance_count += 1;
+				existing.non_inlined_call_count = gb_max(existing.non_inlined_call_count, metrics.non_inlined_call_count);
+				existing.has_branching |= metrics.has_branching;
+				existing.has_pointer_or_memory_access |= metrics.has_pointer_or_memory_access;
+				continue;
+			}
+
+			lbExcessiveInliningWarning warning = {};
+			warning.token = token;
+			warning.name = p->entity->token.string;
+			warning.body_instruction_count = body_instruction_count;
+			warning.call_count = call_count;
+			warning.estimated_instruction_count = estimated_instruction_count;
+			warning.instance_count = 1;
+			warning.non_inlined_call_count = metrics.non_inlined_call_count;
+			warning.has_branching = metrics.has_branching;
+			warning.has_pointer_or_memory_access = metrics.has_pointer_or_memory_access;
+			string_map_set(&warning_indices, key, cast(isize)warnings.count);
+			array_add(&warnings, warning);
+		}
+	}
+
+	array_sort(warnings, lb_excessive_inline_warning_cmp);
+	isize report_order = warnings.count;
+	for (lbExcessiveInliningWarning const &item : warnings) {
+		if (item.call_count < MinimumCallSiteCount ||
+		    item.body_instruction_count < MinimumInstructionThreshold ||
+		    (!item.has_branching &&
+		     !item.has_pointer_or_memory_access &&
+		     item.non_inlined_call_count <= NonInlinedCallThreshold)) {
+			continue;
+		}
+		warning_with_sort(item.token, report_order--,
+			"#force_inline procedure '%.*s' has %td LLVM instructions after module optimization and %td pre-module call sites (estimated %td expanded instructions across %td generated instance(s)); final IR structural cost: branching=%s, pointer/memory access=%s, %td non-inlined call(s); remove '#force_inline' if this is not intentional, use '@(no_warn_excessive_inlining)' for a known false positive, or use '-no-warn-excessive-inlining'",
+			LIT(item.name),
+			item.body_instruction_count,
+			item.call_count,
+			item.estimated_instruction_count,
+			item.instance_count,
+			item.has_branching ? "yes" : "no",
+			item.has_pointer_or_memory_access ? "yes" : "no",
+			item.non_inlined_call_count);
+	}
+}
+
 gb_internal WORKER_TASK_PROC(lb_debug_info_finalize_worker_proc) {
 	lbModule *m = cast(lbModule *)data;
 	if (m->debug_builder != nullptr) {
@@ -4677,8 +4940,16 @@ gb_internal bool lb_generate_code(lbGenerator *gen, CodeGenGlobalPlan const &pla
 	TIME_SECTION("LLVM Remove Unused Functions and Globals");
 	lb_remove_unused_functions_and_globals(gen);
 
+	TIME_SECTION("LLVM Force-Inline Call Counts");
+	if (build_context.warn_excessive_inlining) {
+		lb_snapshot_force_inline_call_counts(gen);
+	}
+
 	TIME_SECTION("LLVM Module Pass and Verification");
 	lb_llvm_module_passes_and_verification(gen, do_threading);
+
+	TIME_SECTION("LLVM Excessive Force-Inline Warnings");
+	lb_warn_excessive_force_inline(gen);
 
 	TIME_SECTION("LLVM Correct Entity Linkage");
 	lb_correct_entity_linkage(gen);
