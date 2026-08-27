@@ -25,6 +25,7 @@ const ENUMS = {
 	MipmapFilterMode: [undefined, "nearest", "linear", ],
 	CompareFunction: [undefined, "never", "less", "equal", "less-equal", "greater", "not-equal", "greater-equal", "always", ],
 	TextureDimension: [undefined, "1d", "2d", "3d", ],
+	ErrorFilter: [undefined, "validation", "out-of-memory", "internal", ],
 	ErrorType: [undefined, "no-error", "validation", "out-of-memory", "internal", "unknown", ],
 	WGSLLanguageFeatureName: [undefined, "readonly_and_readwrite_storage_textures", "packed_4x8_integer_dot_product", "unrestricted_pointer_parameters", "pointer_composite_access", "uniform_buffer_standard_layout", "subgroup_id", "texture_and_sampler_let", "subgroup_uniformity", "texture_formats_tier1", "linear_indexing" ],
 	PowerPreference: [undefined, "low-power", "high-performance", ],
@@ -36,12 +37,14 @@ const ENUMS = {
 	TextureAspect: [undefined, "all", "stencil-only", "depth-only"],
 	DeviceLostReason: [undefined, "unknown", "destroyed", "callback-cancelled", "failed-creation"],
 	BufferMapState: [undefined, "unmapped", "pending", "mapped"],
+	CompilationMessageType: [undefined, "error", "warning", "info"],
 	OptionalBool: [false, true, undefined],
 	ComponentSwizzle: [undefined, "0", "1", "r", "g", "b", "a"],
 	PredefinedColorSpace: [undefined, "srgb", "display-p3"],
 	ToneMappingMode: [undefined, "standard", "extended"],
 	FeatureLevel: [undefined, "compatibility", "core"],
 	TextureViewDimensions: [undefined, "1d", "2d", "2d-array", "cube", "cube-array", "3d"],
+	SurfaceGetCurrentTextureStatus: [undefined, "SuccessOptimal", "SuccessSuboptimal", "Timeout", "Outdated", "Lost", "Error"],
 
 	// WARN: used with indexOf to pass to WASM, if we would pass to JS, this needs to use official naming convention (not like Odin enums) like the ones above.
 	BackendType: [undefined, null, "WebGPU", "D3D11", "D3D12", "Metal", "Vulkan", "OpenGL", "OpenGLES"],
@@ -379,8 +382,8 @@ class WebGPUInterface {
 		off(4); // vendorID
 		off(4); // deviceID
 
-		this.mem.storeI32(off(4), info.subgroupMinSize);
-		this.mem.storeI32(off(4), info.subgroupMaxSize);
+		this.mem.storeI32(off(4), info.subGroupMinSize);
+		this.mem.storeI32(off(4), info.subGroupMaxSize);
 
 		return STATUS_SUCCESS;
 	}
@@ -411,15 +414,7 @@ class WebGPUInterface {
 			return undefined;
 		}
 
-		// Leave out the limits that weren't asked for. The spec allows undefined values, but
-		// Firefox refuses the whole device request when it gets one.
-		const limits = this.Limits(start);
-		for (const key of Object.keys(limits)) {
-			if (limits[key] === undefined) {
-				delete limits[key];
-			}
-		}
-		return limits;
+		return this.Limits(start + 8);
 	}
 
 	/**
@@ -1101,11 +1096,19 @@ class WebGPUInterface {
 		}
 
 		this.zeroMessageAddr = this.mem.exports.wgpu_alloc(this.sizes.StringView[0]);
+		this.mem.storeI32(this.zeroMessageAddr, 0);
+		this.mem.storeUint(this.zeroMessageAddr + this.mem.intSize, 0);
 		return this.zeroMessageAddr;
 	}
 
+	releaseMessageArg(messageAddr) {
+		if (messageAddr !== 0 && messageAddr !== this.zeroMessageAddr) {
+			this.mem.exports.wgpu_free(messageAddr);
+		}
+	}
+
 	makeMessageArg(message) {
-			if (!message) {
+			if (message.length == 0) {
 				return this.zeroMessageArg();
 			}
 
@@ -1122,18 +1125,6 @@ class WebGPUInterface {
 			this.mem.storeString(messageAddr, message);
 
 			return addr;
-	}
-
-	/**
-	 * Frees a message from `makeMessageArg`, unless it is the shared empty message, which is
-	 * handed out again.
-	 *
-	 * @param {number} addr
-	 */
-	freeMessageArg(addr) {
-		if (addr != 0 && addr != this.zeroMessageAddr) {
-			this.mem.exports.wgpu_free(addr);
-		}
 	}
 
 	getInterface() {
@@ -1203,8 +1194,7 @@ class WebGPUInterface {
 			 * @returns {number}
 			 */
 			wgpuAdapterGetInfo: (adapterIdx, infoPtr) => {
-				const adapter = this.adapters.get(adapterIdx);
-				return this.genericGetAdapterInfo(infoPtr, adapter.info);
+				return this.genericGetAdapterInfo(infoPtr);
 			},
 
 			/**
@@ -1264,7 +1254,7 @@ class WebGPUInterface {
 					.then((device) => {
 						const deviceIdx = this.devices.create(device);
 
-						if (deviceLostCallbackInfo.callback !== null) {
+						if (deviceLostCallbackInfo.callback != null) {
 							device.lost.then((info) => {
 								const reason = ENUMS.DeviceLostReason.indexOf(info.reason);
 
@@ -1275,11 +1265,11 @@ class WebGPUInterface {
 								this.callCallback(deviceLostCallbackInfo, [devicePtr, reason, messageAddr]);
 
 								this.mem.exports.wgpu_free(devicePtr);
-								this.freeMessageArg(messageAddr);
+								this.releaseMessageArg(messageAddr);
 							});
 						}
 
-						if (uncapturedErrorCallbackInfo.callback !== null) {
+						if (uncapturedErrorCallbackInfo.callback != null) {
 							device.onuncapturederror = (ev) => {
 								let status;
 								if (ev.error instanceof GPUValidationError) {
@@ -1292,14 +1282,12 @@ class WebGPUInterface {
 									status = ENUMS.ErrorType.indexOf("unknown");
 								}
 
+								const messageAddr = this.makeMessageArg(ev.error.message);
 								const devicePtr = this.mem.exports.wgpu_alloc(4);
 								this.mem.storeI32(devicePtr, deviceIdx);
-
-								const messageAddr = this.makeMessageArg(ev.error.message);
 								this.callCallback(uncapturedErrorCallbackInfo, [devicePtr, status, messageAddr]);
-
 								this.mem.exports.wgpu_free(devicePtr);
-								this.freeMessageArg(messageAddr);
+								this.releaseMessageArg(messageAddr);
 							};
 						}
 
@@ -1307,7 +1295,7 @@ class WebGPUInterface {
 					}, (e) => {
 						const messageAddr = this.makeMessageArg(e.message);
 						this.callCallback(callbackInfo, [ENUMS.RequestDeviceStatus.indexOf("Error"), 0, messageAddr]);
-						this.freeMessageArg(messageAddr);
+						this.releaseMessageArg(messageAddr);
 					});
 
 				// TODO: returning a future? WARN that requires refactor removing await
@@ -1320,16 +1308,7 @@ class WebGPUInterface {
 			 * @param {number} infoPtr
 			 */
 			wgpuAdapterInfoFreeMembers: (infoPtr) => {
-				// Free the strings genericGetAdapterInfo allocated: vendor, architecture, device
-				// and description.
-				const off = this.struct(infoPtr);
-				off(4); // nextInChain
-				for (let i = 0; i < 4; i += 1) {
-					const strAddr = this.mem.loadPtr(off(this.sizes.StringView));
-					if (strAddr != 0) {
-						this.mem.exports.wgpu_free(strAddr);
-					}
-				}
+				// NOTE: nothing to free.
 			},
 
 			/* ---------------------- BindGroup ---------------------- */
@@ -1446,7 +1425,7 @@ class WebGPUInterface {
 					}, (e) => {
 						const messageAddr = this.makeMessageArg(e.message);
 						this.callCallback(callbackInfo, [ENUMS.MapAsyncStatus.indexOf("Error"), messageAddr]);
-						this.freeMessageArg(messageAddr);
+						this.releaseMessageArg(messageAddr);
 					});
 
 				// TODO: returning a future? WARN that requires refactor removing await
@@ -1967,7 +1946,7 @@ class WebGPUInterface {
 
 				/** @type {GPUCommandEncoderDescriptor} */
 				let descriptor;
-				if (descriptor != 0) {
+				if (descriptorPtr != 0) {
 					descriptor = {
 						label: this.StringView(descriptorPtr + 4),
 					};
@@ -2005,11 +1984,9 @@ class WebGPUInterface {
 						const pipelineIdx = this.computePipelines.create(computePipeline);
 						this.callCallback(callbackInfo, [ENUMS.CreatePipelineAsyncStatus.indexOf("Success"), pipelineIdx, this.zeroMessageArg()]);
 					}, (e) => {
-						// A GPUPipelineError's reason is "validation" or "internal".
-						const status = e.reason === "internal" ? "InternalError" : "ValidationError";
 						const messageAddr = this.makeMessageArg(e.message);
-						this.callCallback(callbackInfo, [ENUMS.CreatePipelineAsyncStatus.indexOf(status), 0, messageAddr]);
-						this.freeMessageArg(messageAddr);
+						this.callCallback(callbackInfo, [ENUMS.CreatePipelineAsyncStatus.indexOf("ValidationError"), 0, messageAddr]);
+						this.releaseMessageArg(messageAddr);
 					});
 
 				// TODO: returning futures?
@@ -2126,11 +2103,9 @@ class WebGPUInterface {
 						const renderPipelineIdx = this.renderPipelines.create(renderPipeline);
 						this.callCallback(callbackInfo, [ENUMS.CreatePipelineAsyncStatus.indexOf("Success"), renderPipelineIdx, this.zeroMessageArg()]);
 					}, (e) => {
-						// A GPUPipelineError's reason is "validation" or "internal".
-						const status = e.reason === "internal" ? "InternalError" : "ValidationError";
 						const messageAddr = this.makeMessageArg(e.message);
-						this.callCallback(callbackInfo, [ENUMS.CreatePipelineAsyncStatus.indexOf(status), 0, messageAddr]);
-						this.freeMessageArg(messageAddr);
+						this.callCallback(callbackInfo, [ENUMS.CreatePipelineAsyncStatus.indexOf("ValidationError"), 0, messageAddr]);
+						this.releaseMessageArg(messageAddr);
 					});
 
 				// TODO: returning futures?
@@ -2249,8 +2224,7 @@ class WebGPUInterface {
 			 * @returns {number}
 			 */
 			wgpuDeviceGetAdapterInfo: (deviceIdx, infoPtr) => {
-				const device = this.devices.get(deviceIdx);
-				return this.genericGetAdapterInfo(infoPtr, device.adapterInfo);
+				return this.genericGetAdapterInfo(infoPtr);
 			},
 
 			/**
@@ -2329,11 +2303,11 @@ class WebGPUInterface {
 
 						const messageAddr = this.makeMessageArg(error.message);
 						this.callCallback(callbackInfo, [ENUMS.PopErrorScopeStatus.indexOf("Success"), status, messageAddr]);
-						this.freeMessageArg(messageAddr);
+						this.releaseMessageArg(messageAddr);
 					}, (e) => {
 						const messageAddr = this.makeMessageArg(e.message);
 						this.callCallback(callbackInfo, [ENUMS.PopErrorScopeStatus.indexOf("Error"), ENUMS.ErrorType.indexOf("unknown"), messageAddr]);
-						this.freeMessageArg(messageAddr);
+						this.releaseMessageArg(messageAddr);
 					});
 
 				// TODO: futures?
@@ -2477,21 +2451,13 @@ class WebGPUInterface {
 				const callbackInfo = this.CallbackInfo(callbackInfoPtr);
 				navigator.gpu.requestAdapter(options)
 					.then((adapter) => {
-						// The browser resolves to null when it has no adapter to give.
-						if (!adapter) {
-							const messageAddr = this.makeMessageArg("no WebGPU adapter is available");
-							this.callCallback(callbackInfo, [ENUMS.RequestAdapterStatus.indexOf("Unavailable"), null, messageAddr]);
-							this.freeMessageArg(messageAddr);
-							return;
-						}
-
 						const adapterIdx = this.adapters.create(adapter);
 
 						this.callCallback(callbackInfo, [ENUMS.RequestAdapterStatus.indexOf("Success"), adapterIdx, this.zeroMessageArg()]);
 					}, (e) => {
 						const messageAddr = this.makeMessageArg(e.message);
-						this.callCallback(callbackInfo, [ENUMS.RequestAdapterStatus.indexOf("Error"), null, messageAddr]);
-						this.freeMessageArg(messageAddr);
+						this.callCallback(callbackInfo, [ENUMS.RequestAdapterStatus.indexOf("Error"), 0, messageAddr]);
+						this.releaseMessageArg(messageAddr);
 					});
 
 				// TODO: futures?
@@ -2557,7 +2523,7 @@ class WebGPUInterface {
 						console.warn(e);
 						const messageAddr = this.makeMessageArg(e.message);
 						this.callCallback(callbackInfo, [ENUMS.QueueWorkDoneStatus.indexOf("Error"), messageAddr]);
-						this.freeMessageArg(messageAddr);
+						this.releaseMessageArg(messageAddr);
 					});
 
 				// TODO: futures?
@@ -3128,7 +3094,7 @@ class WebGPUInterface {
 						ptrsToFree.forEach(ptr => this.mem.exports.wgpu_free(ptr));
 					}, (e) => {
 						console.warn(e);
-						this.callCallback(callbackInfo, [ENUMS.CompilationInfoRequestStatus.indexOf("CallbackCancelled"), null]);
+						this.callCallback(callbackInfo, [ENUMS.CompilationInfoRequestStatus.indexOf("CallbackCancelled"), 0]);
 					});
 
 				// TODO: futures?
@@ -3260,9 +3226,11 @@ class WebGPUInterface {
 				const texture = context.getCurrentTexture();
 
 				const textureIdx = this.textures.create(texture);
+				this.mem.storeI32(texturePtr, 0);
 				this.mem.storeI32(texturePtr + 4, textureIdx);
+				this.mem.storeI32(texturePtr + 8, ENUMS.SurfaceGetCurrentTextureStatus.indexOf("SuccessOptimal"));
 
-				// TODO: determine status somehow?
+				return STATUS_SUCCESS;
 			},
 
 			/**
@@ -3270,6 +3238,7 @@ class WebGPUInterface {
 			 */
 			wgpuSurfacePresent: (surfaceIdx) => {
 				// NOTE: Not really anything to do here.
+				return STATUS_SUCCESS;
 			},
 
 			/**
