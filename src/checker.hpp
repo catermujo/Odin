@@ -808,6 +808,17 @@ struct PolyProcLookup {
 	Slice<Type *>                type_info_deps;
 };
 
+struct ProcGroupCallCacheEntry {
+	Entity *       proc_group;
+	Entity *       entity;
+	Type *         type;
+	Slice<Operand> positional_operands;
+	Slice<Operand> named_operands;
+	Slice<String>  named_argument_names;
+	isize          candidate_count;
+	bool           variadic_expand;
+};
+
 struct GenProcsData {
 	Array<Entity *>        procs;
 	Array<u64>             hashes; // `proc_type_identity_hash` of each of `procs`
@@ -960,6 +971,7 @@ struct CheckerInfo {
 	Entity *instrumentation_enter_entity;
 	Entity *instrumentation_exit_entity;
 
+	PtrMap<u64, ProcGroupCallCacheEntry *> proc_group_call_cache;
 
 	BlockingMutex                       load_directory_mutex;
 	StringMap<LoadDirectoryCache *>     load_directory_cache;
