@@ -719,6 +719,7 @@ struct BuildContext {
 	Array<String> sandbox_roots;
 
 	bool      test_all_packages;
+	bool      include_test_files;
 
 	gbAffinity affinity;
 	isize      thread_count;
@@ -847,6 +848,9 @@ gb_internal bool collect_procedure_profiles() {
 	return build_context.internal_profile_procedures || build_context.overlay_mode != OverlayMode_Disabled;
 }
 
+gb_internal bool is_test_context(void) {
+	return build_context.command_kind == Command_test || build_context.include_test_files;
+}
 gb_internal bool IS_ODIN_DEBUG(void) {
 	return build_context.ODIN_DEBUG;
 }
