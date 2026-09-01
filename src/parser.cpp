@@ -7017,6 +7017,60 @@ gb_internal AstPackage *try_add_import_path(Parser *p, String path, String const
 		return nullptr;
 	}
 
+	// A staged directory can contain only symlinks into one original package.
+	// Alias its directory identity without changing the path used to read sources.
+	TEMPORARY_ALLOCATOR_GUARD();
+	String physical_package_path = {};
+	for (FileInfo const &fi : list) {
+		if (fi.is_dir || path_extension(fi.name) != FILE_EXT) {
+			continue;
+		}
+		ConfineHandle h = CONFINE_NO_HANDLE;
+		bool is_dir = false;
+		if (confine_open(fi.fullpath, CONFINE_ANY, &h, &is_dir) != Confine_Ok) {
+			physical_package_path = {};
+			break;
+		}
+		String file_path = {};
+		bool resolved = false;
+	#if defined(GB_SYSTEM_WINDOWS)
+		resolved = confine__final_path(h, &file_path);
+		if (resolved) {
+			String owned = file_path;
+			file_path = copy_string(temporary_allocator(), owned);
+			gb_free(heap_allocator(), owned.text);
+		}
+	#else
+		file_path = path_to_fullpath(temporary_allocator(), fi.fullpath, &resolved);
+	#endif
+		confine_close(h);
+		if (!resolved || is_dir) {
+			physical_package_path = {};
+			break;
+		}
+		String dir = directory_from_path(file_path);
+		if (physical_package_path.len == 0) {
+			physical_package_path = dir;
+		} else if (physical_package_path != dir) {
+			physical_package_path = {};
+			break;
+		}
+	}
+	if (physical_package_path.len != 0) {
+		String physical_key = package_identity_key(temporary_allocator(), physical_package_path);
+		if (physical_key != key) {
+			MUTEX_GUARD_BLOCK(&p->imported_files_mutex) {
+				if (AstPackage **found = string_map_get(&p->imported_files, physical_key)) {
+					AstPackage *canonical = *found;
+					if (package_path) *package_path = canonical->fullpath;
+					string_map_set(&p->imported_files, key, canonical);
+					return nullptr;
+				}
+				string_map_set(&p->imported_files, copy_string(permanent_allocator(), physical_key), pkg);
+			}
+		}
+	}
+
 	isize files_with_ext = 0;
 	isize files_to_reserve = 1; // always reserve 1
 	for (FileInfo fi : list) {
@@ -7480,12 +7534,16 @@ gb_internal void parse_setup_file_decls(Parser *p, AstFile *f, String const &bas
 				continue;
 			}
 			import_path = string_trim_whitespace(import_path);
+			while (import_path.len > 1 && (import_path[import_path.len-1] == '/' || import_path[import_path.len-1] == '\\')) {
+				import_path.len -= 1;
+			}
 
-			id->fullpath = import_path;
 			if (is_package_name_reserved(import_path)) {
+				id->fullpath = import_path;
 				continue;
 			}
 			try_add_import_path(p, import_path, original_string, ast_token(node).pos);
+			id->fullpath = import_path;
 		} else if (node->kind == Ast_ForeignImportDecl) {
 			ast_node(fl, ForeignImportDecl, node);
 			if (!resolve_imports) {
