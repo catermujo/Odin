@@ -6,10 +6,11 @@ package thread
 	Made available under Odin's license.
 */
 
-import "base:intrinsics"
-import "core:sync"
-import "core:mem"
 import "core:container/queue"
+import "core:mem"
+import "core:sync"
+
+import "base:intrinsics"
 
 Task_Proc :: #type proc(task: Task)
 
@@ -48,7 +49,7 @@ Pool :: struct {
 
 	is_running: bool,
 
-	threads: []^Thread,
+	threads: []Pool_Thread,
 
 
 	tasks:      queue.Queue(Task),
@@ -61,35 +62,61 @@ Pool_Thread_Data :: struct {
 	abandoned: bool,
 }
 
+Pool_Thread :: struct {
+	thread: ^Thread,
+	data:   ^Pool_Thread_Data,
+}
+
 @(private="file")
 pool_thread_runner :: proc(t: ^Thread) {
 	data := cast(^Pool_Thread_Data)t.data
-	pool := data.pool
-
-	if pool.thread_init_proc != nil {
-		pool.thread_init_proc(t, pool.thread_init_data)
+	pool_thread_initialize(t, data)
+	if pool_thread_run(data) {
+		pool_thread_finalize(t, data)
 	}
+}
 
+@(private="file")
+pool_thread_initialize :: proc(thread: ^Thread, data: ^Pool_Thread_Data) {
+	pool := data.pool
+	if pool.thread_init_proc != nil {
+		pool.thread_init_proc(thread, pool.thread_init_data)
+	}
+}
+
+@(private="file")
+pool_thread_run :: proc(data: ^Pool_Thread_Data) -> bool {
+	pool := data.pool
 	for intrinsics.atomic_load(&pool.is_running) {
 		sync.wait(&pool.sem_available)
-
-		if task, ok := pool_pop_waiting(pool); ok {
-			data.task = task
-			{
-				context.allocator = task.allocator
-				task.procedure(task)
-			}
-			sync.guard(&pool.mutex)
-			if data.abandoned {
-				return
-			}
-			pool_task_done(pool, task)
-			data.task = {}
+		if !pool_thread_run_one(data) {
+			return false
 		}
 	}
+	return true
+}
 
+@(private="file")
+pool_thread_run_one :: proc(data: ^Pool_Thread_Data) -> bool {
+	pool := data.pool
+	if task, ok := pool_pop_waiting(pool); ok {
+		data.task = task
+		pool_execute_task(task)
+		sync.guard(&pool.mutex)
+		if data.abandoned {
+			return false
+		}
+		pool_record_done_locked(pool, task)
+		data.task = {}
+	}
+	return true
+}
+
+@(private="file")
+pool_thread_finalize :: proc(thread: ^Thread, data: ^Pool_Thread_Data) {
+	pool := data.pool
 	if pool.thread_fini_proc != nil {
-		pool.thread_fini_proc(t, pool.thread_fini_data)
+		pool.thread_fini_proc(thread, pool.thread_fini_data)
 	}
 
 	sync.post(&pool.sem_available, 1)
@@ -112,7 +139,7 @@ pool_init :: proc(
 	pool.allocator = allocator
 	queue.init(&pool.tasks)
 	pool.tasks_done = make([dynamic]Task)
-	pool.threads    = make([]^Thread, max(thread_count, 1))
+	pool.threads    = make([]Pool_Thread, max(thread_count, 1))
 
 	pool.thread_init_proc = init_proc
 	pool.thread_fini_proc = fini_proc
@@ -121,27 +148,25 @@ pool_init :: proc(
 
 	pool.is_running = true
 
-	for _, i in pool.threads {
-		t := create(pool_thread_runner)
-		data := new(Pool_Thread_Data)
-		data.pool = pool
-		t.user_index = i
-		t.data = data
-		pool.threads[i] = t
+	for i in 0..<len(pool.threads) {
+		pool_thread := &pool.threads[i]
+		pool_thread.thread = create(pool_thread_runner)
+		pool_thread.data = new(Pool_Thread_Data, allocator)
+		pool_thread.data.pool = pool
+		pool_thread.thread.user_index = i
+		pool_thread.thread.data = pool_thread.data
 	}
 }
 
 @(synchronizes=.Acquire)
 pool_destroy :: proc(pool: ^Pool) {
-	queue.destroy(&pool.tasks)
-	delete(pool.tasks_done)
-
-	for &t in pool.threads {
-		data := cast(^Pool_Thread_Data)t.data
-		free(data, pool.allocator)
-		destroy(t)
+	for &pool_thread in pool.threads {
+		destroy(pool_thread.thread)
+		free(pool_thread.data, pool.allocator)
 	}
 
+	queue.destroy(&pool.tasks)
+	delete(pool.tasks_done)
 	delete(pool.threads, pool.allocator)
 	pool^ = {}
 }
@@ -149,7 +174,7 @@ pool_destroy :: proc(pool: ^Pool) {
 @(synchronizes=.Release)
 pool_start :: proc(pool: ^Pool) {
 	for t in pool.threads {
-		start(t)
+		start(t.thread)
 	}
 }
 
@@ -164,8 +189,8 @@ pool_join :: proc(pool: ^Pool) {
 	yield()
 
 	unstarted_count: int
-	for t in pool.threads {
-		flags := intrinsics.atomic_load(&t.flags)
+	for pool_thread in pool.threads {
+		flags := intrinsics.atomic_load(&pool_thread.thread.lifecycle.flags)
 		if .Started not_in flags {
 			unstarted_count += 1
 		}
@@ -180,12 +205,12 @@ pool_join :: proc(pool: ^Pool) {
 	started_count: int
 	for started_count < len(pool.threads) {
 		started_count = 0
-		for t in pool.threads {
-			flags := intrinsics.atomic_load(&t.flags)
+		for pool_thread in pool.threads {
+			flags := intrinsics.atomic_load(&pool_thread.thread.lifecycle.flags)
 			if .Started in flags {
 				started_count += 1
 				if .Joined not_in flags {
-					join(t)
+					join(pool_thread.thread)
 				}
 			}
 		}
@@ -229,8 +254,8 @@ pool_add_task :: proc(pool: ^Pool, allocator: mem.Allocator, procedure: Task_Pro
 pool_stop_task :: proc(pool: ^Pool, user_index: int, exit_code: int = 1) -> bool {
 	sync.guard(&pool.mutex)
 
-	for t, i in pool.threads {
-		data := cast(^Pool_Thread_Data)t.data
+	for i in 0..<len(pool.threads) {
+		data := pool.threads[i].data
 		if data.task.user_index == user_index && data.task.procedure != nil {
 			pool_abandon_thread(pool, i, exit_code)
 			return true
@@ -246,8 +271,8 @@ pool_stop_task :: proc(pool: ^Pool, user_index: int, exit_code: int = 1) -> bool
 pool_stop_all_tasks :: proc(pool: ^Pool, exit_code: int = 1) {
 	sync.guard(&pool.mutex)
 
-	for t, i in pool.threads {
-		data := cast(^Pool_Thread_Data)t.data
+	for i in 0..<len(pool.threads) {
+		data := pool.threads[i].data
 		if data.task.procedure != nil {
 			pool_abandon_thread(pool, i, exit_code)
 		}
@@ -256,11 +281,12 @@ pool_stop_all_tasks :: proc(pool: ^Pool, exit_code: int = 1) {
 
 @(private="file")
 pool_abandon_thread :: proc(pool: ^Pool, index: int, exit_code: int) {
-	t := pool.threads[index]
-	data := cast(^Pool_Thread_Data)t.data
+	worker := &pool.threads[index]
+	t := worker.thread
+	data := worker.data
 
 	terminate(t, exit_code)
-	pool_task_done(pool, data.task)
+	pool_record_done_locked(pool, data.task)
 
 	// Leaked on purpose: the cancelled thread may still be running (the BSDs
 	// and Darwin only cancel at a cancellation point), so its `Thread` can't
@@ -273,17 +299,9 @@ pool_abandon_thread :: proc(pool: ^Pool, index: int, exit_code: int) {
 	replacement := create(pool_thread_runner)
 	replacement.user_index = t.user_index
 	replacement.data = replacement_data
-	pool.threads[index] = replacement
+	worker^ = {thread = replacement, data = replacement_data}
 
 	start(replacement)
-}
-
-@(private="file")
-pool_task_done :: proc(pool: ^Pool, task: Task) {
-	append(&pool.tasks_done, task)
-	intrinsics.atomic_add(&pool.num_done, 1)
-	intrinsics.atomic_sub(&pool.num_outstanding, 1)
-	intrinsics.atomic_sub(&pool.num_in_processing, 1)
 }
 
 // Force the pool to stop all of its threads and put it into a state where
@@ -294,15 +312,13 @@ pool_shutdown :: proc(pool: ^Pool, exit_code: int = 1) {
 	intrinsics.atomic_store(&pool.is_running, false)
 	sync.guard(&pool.mutex)
 
-	for t in pool.threads {
+	for i in 0..<len(pool.threads) {
+		t := pool.threads[i].thread
 		terminate(t, exit_code)
 
-		data := cast(^Pool_Thread_Data)t.data
+		data := pool.threads[i].data
 		if data.task.procedure != nil {
-			append(&pool.tasks_done, data.task)
-			intrinsics.atomic_add(&pool.num_done, 1)
-			intrinsics.atomic_sub(&pool.num_outstanding, 1)
-			intrinsics.atomic_sub(&pool.num_in_processing, 1)
+			pool_record_done_locked(pool, data.task)
 		}
 	}
 }
@@ -376,16 +392,26 @@ pool_pop_done :: proc(pool: ^Pool) -> (task: Task, got_task: bool) {
 	return
 }
 
+@(private="file")
+pool_execute_task :: proc(task: Task) {
+	context.allocator = task.allocator
+	task.procedure(task)
+}
+
+@(private="file")
+pool_record_done_locked :: proc(pool: ^Pool, task: Task) {
+	append(&pool.tasks_done, task)
+	intrinsics.atomic_add(&pool.num_done, 1)
+	intrinsics.atomic_sub(&pool.num_outstanding, 1)
+	intrinsics.atomic_sub(&pool.num_in_processing, 1)
+}
+
 // Mostly for internal use.
 @(synchronizes=.Release)
 pool_do_work :: proc(pool: ^Pool, task: Task) {
-	{
-		context.allocator = task.allocator
-		task.procedure(task)
-	}
-
+	pool_execute_task(task)
 	sync.guard(&pool.mutex)
-	pool_task_done(pool, task)
+	pool_record_done_locked(pool, task)
 }
 
 // Process the rest of the tasks, also use this thread for processing, then join
