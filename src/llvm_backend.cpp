@@ -4885,7 +4885,11 @@ gb_internal void lb_init_ir_modules(lbGenerator *gen, bool do_threading, String 
 			gbString split_name = gb_string_make(temporary_allocator(), "");
 
 			LLVMBool is_optimized = build_context.optimization_level > 0;
-			LLVMMetadataRef init_file_metadata = lb_get_file_metadata(m, lb_debug_compile_unit_file(m), true);
+			AstFile *init_file = lb_debug_compile_unit_file(m);
+			if (init_file == nullptr) {
+				continue;
+			}
+			LLVMMetadataRef init_file_metadata = lb_get_file_metadata(m, init_file, true);
 
 			LLVMBool split_debug_inlining = build_context.build_mode == BuildMode_Assembly;
 			LLVMBool debug_info_for_profiling = false;
