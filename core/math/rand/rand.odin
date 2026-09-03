@@ -36,14 +36,14 @@ Returns:
 */
 default_random_generator :: runtime.default_random_generator
 
-@(require_results)
+@(no_instrumentation, require_results)
 create_u64 :: proc(seed: u64) -> (state: Default_Random_State) {
 	seed := seed
 	runtime.default_random_generator_proc(&state, .Reset, ([^]byte)(&seed)[:size_of(seed)])
 	return
 }
 
-@(require_results)
+@(no_instrumentation, require_results)
 create_bytes :: proc(seed: []byte) -> (state: Default_Random_State) {
 	runtime.default_random_generator_proc(&state, .Reset, seed)
 	return
@@ -78,14 +78,17 @@ reset :: proc {
 	reset_bytes,
 }
 
+@(no_instrumentation)
 reset_u64 :: proc(seed: u64, gen := context.random_generator) {
 	runtime.random_generator_reset_u64(gen, seed)
 }
 
+@(no_instrumentation)
 reset_bytes :: proc(bytes: []byte, gen := context.random_generator) {
 	runtime.random_generator_reset_bytes(gen, bytes)
 }
 
+@(no_instrumentation)
 query_info :: proc(gen := context.random_generator) -> Generator_Query_Info {
 	return runtime.random_generator_query_info(gen)
 }
@@ -111,7 +114,7 @@ Possible Output:
 	389
 
 */
-@(require_results)
+@(no_instrumentation, require_results)
 uint32 :: proc(gen := context.random_generator) -> (val: u32) {#no_downcast_assert return u32(uint64(gen))}
 
 /*
@@ -134,7 +137,7 @@ Possible Output:
 	389
 
 */
-@(require_results)
+@(no_instrumentation, require_results)
 uint64 :: proc(gen := context.random_generator) -> (val: u64) {
 	ok := runtime.random_generator_read_ptr(gen, &val, size_of(val))
 	assert(ok, "uninitialized gen/context.random_generator")
@@ -161,7 +164,7 @@ Possible Output:
 	389
 
 */
-@(require_results)
+@(no_instrumentation, require_results)
 uint128 :: proc(gen := context.random_generator) -> (val: u128) {
 	a := u128(uint64(gen))
 	b := u128(uint64(gen))
@@ -189,7 +192,7 @@ Possible Output:
 	389
 
 */
-@(require_results) int31  :: proc(gen := context.random_generator) -> (val: i32)  { return i32(uint32(gen) << 1 >> 1) }
+@(no_instrumentation, require_results) int31 :: proc(gen := context.random_generator) -> (val: i32)  { #no_downcast_assert return i32(uint32(gen) << 1 >> 1) }
 
 /*
 Generates a random 63 bit value using the provided random number generator. If no generator is provided the global random number generator will be used.
@@ -212,7 +215,7 @@ Possible Output:
 	389
 
 */
-@(require_results) int63  :: proc(gen := context.random_generator) -> (val: i64)  { return i64(uint64(gen) << 1 >> 1) }
+@(no_instrumentation, require_results) int63 :: proc(gen := context.random_generator) -> (val: i64)  { return i64(uint64(gen) << 1 >> 1) }
 
 /*
 Generates a random 127 bit value using the provided random number generator. If no generator is provided the global random number generator will be used.
@@ -235,7 +238,7 @@ Possible Output:
 	389
 
 */
-@(require_results) int127 :: proc(gen := context.random_generator) -> (val: i128) { return i128(uint128(gen) << 1 >> 1) }
+@(no_instrumentation, require_results) int127 :: proc(gen := context.random_generator) -> (val: i128) { return i128(uint128(gen) << 1 >> 1) }
 
 /*
 Generates a random 31 bit value in the range `[0, n)` using the provided random number generator. If no generator is provided the global random number generator will be used.
@@ -911,7 +914,7 @@ Possible Output:
 	0.511
 
 */
-@(require_results) float32 :: proc(gen := context.random_generator) -> (val: f32) {#no_downcast_assert return f32(int31_max(1<<24, gen)) / (1 << 24) }
+@(no_instrumentation, require_results) float32 :: proc(gen := context.random_generator) -> (val: f32) {#no_downcast_assert return f32(int31_max(1<<24, gen)) / (1 << 24) }
 
 /*
 Generates a random double floating point value in the range `[low, high)` using the provided random number generator. If no generator is provided the global random number generator will be used.
@@ -1022,7 +1025,7 @@ Possible Output:
 	[32, 4, 59, 7, 1, 2, 2, 119]
 
 */
-@(require_results)
+@(no_instrumentation, require_results)
 read :: proc(p: []byte, gen := context.random_generator) -> (n: int) {
 	if !runtime.random_generator_read_bytes(gen, p) {return 0}
 	return len(p)
@@ -1141,7 +1144,7 @@ Possible Output:
 	4
 
 */
-@(require_results)
+@(no_instrumentation, require_results)
 choice :: proc(array: $T/[]$E, gen := context.random_generator) -> (res: E) {
 	n := i64(len(array))
 	if n < 1 {
