@@ -1392,7 +1392,7 @@ try_cross_linking:;
 								LIT(build_context.metrics.target_triplet),
 								LIT(build_context.extra_assembler_flags)
 							);
-						} else if (is_osx) {
+						} else if (is_osx || !is_arch_x86()) {
 							// `as` comes with MacOS.
 							result = system_exec_command_line_app("as",
 								"%.*s %.*s "
@@ -1418,6 +1418,7 @@ try_cross_linking:;
 								LIT(build_context.extra_assembler_flags)
 							);
 						} else {
+							// `nasm` only compiles x86 assembly.
 							// Note(Jeroen): nasm is not bundled on unix-likes, `link_tool_require` checks for it.
 							// Shipping binaries on unix-likes gets into the weird territorry of
 							// "which version of glibc" is it linked with.
