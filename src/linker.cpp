@@ -1363,7 +1363,10 @@ try_cross_linking:;
 					}
 				}
 				platform_lib_str = gb_string_appendc(platform_lib_str, "--sysroot ");
-				platform_lib_str = append_quoted(platform_lib_str, make_string(cast(u8 *)darwin_sdk_path, gb_string_length(darwin_sdk_path)));
+				String sdk = make_string(cast(u8 *)darwin_sdk_path, gb_string_length(darwin_sdk_path));
+				platform_lib_str = append_quoted(platform_lib_str, sdk);
+				platform_lib_str = gb_string_appendc(platform_lib_str, " -L");
+				platform_lib_str = append_quoted(platform_lib_str, concatenate_strings(temporary_allocator(), sdk, str_lit("/usr/lib")));
 				platform_lib_str = gb_string_appendc(platform_lib_str, " ");
 
 				platform_lib_str = gb_string_appendc(platform_lib_str, "-L/usr/local/lib ");
