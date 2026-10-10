@@ -982,6 +982,18 @@ gb_internal lbModule *lb_module_of_entity(lbGenerator *gen, Entity *e) {
 	lbModule *m = nullptr;
 	if (e->kind == Entity_Procedure && e->decl_info != nullptr) {
 		m = e->decl_info->proc->code_gen_module.load(std::memory_order_relaxed);
+		if (m == nullptr || m->gen != gen) {
+			// A nested procedure is emitted with its enclosing procedure, so inherit its module owner.
+			for (DeclInfo *parent = e->decl_info->parent; parent != nullptr; parent = parent->parent) {
+				if (parent->proc_lit == nullptr) {
+					continue;
+				}
+				Entity *parent_entity = parent->entity.load(std::memory_order_relaxed);
+				if (parent_entity != nullptr) {
+					return lb_module_of_entity(gen, parent_entity);
+				}
+			}
+		}
 	}
 	// A retry may have repartitioned this procedure.
 	if (m == nullptr || m->gen != gen) {
