@@ -7971,37 +7971,6 @@ gb_internal BuildTagConditionValue evaluate_when_tag_expr(WhenExpr *expr, WhenEx
 	return BuildTagCondition_Unknown;
 }
 
-gb_internal ExactValue define_text_to_number(String text, bool *is_float_);
-
-gb_internal ExactValue when_tag_define_value(String text) {
-	if (str_eq_ignore_case(text, str_lit("t")) || str_eq_ignore_case(text, str_lit("true"))) {
-		return exact_value_bool(true);
-	}
-	if (str_eq_ignore_case(text, str_lit("f")) || str_eq_ignore_case(text, str_lit("false"))) {
-		return exact_value_bool(false);
-	}
-	bool is_float = false;
-	ExactValue number = define_text_to_number(text, &is_float);
-	if (number.kind != ExactValue_Invalid) {
-		return number;
-	}
-	if (text.len >= 2 && text[0] == '\'' && text[text.len-1] == '\'') {
-		text = substring(text, 1, text.len-1);
-	}
-	return exact_value_string(text);
-}
-
-gb_internal BuildTagConditionValue parser_when_expr_resolver(void *user_data, TokenPos pos, String name, ExactValue *value) {
-	GB_ASSERT(user_data == nullptr);
-	char const *key = string_intern_cstring(name);
-	if (String const *v = map_get(&build_context.defined_values, key)) {
-		map_set(&build_context.used_defined_values, key, true);
-		*value = when_tag_define_value(*v);
-		return BuildTagCondition_True;
-	}
-	return BuildTagCondition_Unknown;
-}
-
 gb_internal String build_tag_get_token(String s, String *out) {
 	s = string_trim_whitespace(s);
 	isize n = 0;
@@ -8607,7 +8576,9 @@ gb_internal bool parse_file_tag(const String &lc, const Token &tok, AstFile *f) 
 		}
 
 		ExactValue when_val = {};
-		BuildTagConditionValue result = evaluate_when_tag_expr(expr, parser_when_expr_resolver, nullptr, &when_val);
+		// DUMBAI: Identifiers stay unknown here; a package constant must win over a define of the same name, and only the
+		// checker can see package constants.
+		BuildTagConditionValue result = evaluate_when_tag_expr(expr, nullptr, nullptr, &when_val);
 		if (result == BuildTagCondition_False) {
 			return false;
 		}
