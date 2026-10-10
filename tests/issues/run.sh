@@ -12,6 +12,11 @@ COMMON_NO_FILE="-define:ODIN_TEST_FANCY=false -vet -strict-style -ignore-unused-
 
 set -x
 
+$ODIN check ../test_issue_when_constant_over_define -no-entry-point $COMMON_NO_FILE -define:ODIN_TEST_WHEN_GATE=true -define:ODIN_TEST_WHEN_DEFINE_ONLY=true
+$ODIN check ../test_issue_deferred_gate_when_constant -no-entry-point $COMMON_NO_FILE
+
+$ODIN check ../test_issue_deferred_build_tag_import_order/entry -collection:deferred_backend=../test_issue_deferred_build_tag_import_order/backend -no-entry-point $COMMON_NO_FILE
+
 # DUMBAI: Keep the byte-sensitive package split intact; COMMON's -file and style flags change this repro.
 $ODIN build ../test_duplicate_nested_proc_modules -o:minimal -out:duplicate_nested_proc_modules
 ./duplicate_nested_proc_modules
@@ -157,6 +162,9 @@ fi
 $ODIN run ../test_issue_soa_contextless_footer.odin -file $COMMON
 $ODIN run ../test_issue_map_no_instrumentation.odin -file $COMMON
 
+
+$ODIN check ../test_issue_deferred_build_tag_imported_constant/deferred_entry -no-entry-point $COMMON_NO_FILE
+$ODIN check ../test_issue_deferred_build_tag_imported_constant/deferred_entry -no-entry-point -define:ODIN_TEST_IMPORTED_TAG=false $COMMON_NO_FILE
 
 $ODIN run ../test_issue_soa_scalar_swizzle_assign.odin -file $COMMON
 
