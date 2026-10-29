@@ -1016,7 +1016,7 @@ gb_internal LLVMValueRef lb_fill_fixed_capacity_dynamic_array(lbModule *m, i64 e
 // built from one has to be peeled back to the variant the checker resolved it to
 gb_internal Type *lb_build_expr_original_const_type(Ast *expr);
 
-gb_internal lbValue lb_const_value_bit_field(lbModule *m, Type *type, Ast *value_compound) {
+gb_internal lbValue lb_const_value_bit_field(lbModule *m, Type *type, Ast *value_compound, Type *lookup_type=nullptr, Selection const *selection_prefix=nullptr) {
 	ast_node(cl, CompoundLit, value_compound);
 
 	TEMPORARY_ALLOCATOR_GUARD();
@@ -1036,13 +1036,28 @@ gb_internal lbValue lb_const_value_bit_field(lbModule *m, Type *type, Ast *value
 	for (Ast *elem : cl->elems) {
 		ast_node(fv, FieldValue, elem);
 		InternedString interned = fv->field->Ident.interned;
-		Selection sel = lookup_field(bt, interned, false);
+		Selection sel = lookup_field(lookup_type != nullptr ? lookup_type : bt, interned, false);
+		if (selection_prefix != nullptr) {
+			if (!sel.is_bit_field || sel.index.count != selection_prefix->index.count+1) {
+				continue;
+			}
+			bool matches_prefix = true;
+			for_array(i, selection_prefix->index) {
+				if (sel.index[i] != selection_prefix->index[i]) {
+					matches_prefix = false;
+					break;
+				}
+			}
+			if (!matches_prefix) {
+				continue;
+			}
+		}
 		GB_ASSERT(sel.is_bit_field);
 		GB_ASSERT(!sel.indirect);
-		GB_ASSERT(sel.index.count == 1);
+		GB_ASSERT(selection_prefix != nullptr || sel.index.count == 1);
 		GB_ASSERT(sel.entity != nullptr);
 
-		i64 index = sel.index[0];
+		i64 index = sel.index[sel.index.count-1];
 		Entity *f = bt->BitField.fields[index];
 		GB_ASSERT(f == sel.entity);
 		i64 bit_offset = bt->BitField.bit_offsets[index];
