@@ -2861,6 +2861,24 @@ gb_internal ExactValue define_text_to_number(String text, bool *is_float_) {
 	return v;
 }
 
+gb_internal ExactValue when_tag_define_value(String text) {
+	if (str_eq_ignore_case(text, str_lit("t")) || str_eq_ignore_case(text, str_lit("true"))) {
+		return exact_value_bool(true);
+	}
+	if (str_eq_ignore_case(text, str_lit("f")) || str_eq_ignore_case(text, str_lit("false"))) {
+		return exact_value_bool(false);
+	}
+	bool is_float = false;
+	ExactValue number = define_text_to_number(text, &is_float);
+	if (number.kind != ExactValue_Invalid) {
+		return number;
+	}
+	if (text.len >= 2 && text[0] == '\'' && text[text.len-1] == '\'') {
+		text = substring(text, 1, text.len-1);
+	}
+	return exact_value_string(text);
+}
+
 gb_internal bool check_config_define_value(Operand *o, Ast *arg, String name, String text, Type *type) {
 	o->mode  = Addressing_Constant;
 	o->expr  = arg;
