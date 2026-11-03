@@ -185,6 +185,14 @@ $ODIN check ../test_issue_deferred_build_tag_imported_constant/deferred_entry -n
 $ODIN check ../test_issue_deferred_build_tag_imported_constant/deferred_entry -no-entry-point -define:ODIN_TEST_IMPORTED_TAG=false $COMMON_NO_FILE
 
 $ODIN run ../test_issue_soa_scalar_swizzle_assign.odin -file $COMMON
+$ODIN test ../test_issue_soa_enumerated_array_field_projection.odin -file $COMMON -o:none
+$ODIN test ../test_issue_soa_enumerated_array_field_projection.odin -file $COMMON -o:speed
+if [[ $($ODIN test ../test_issue_soa_enum_index_reject.odin -file $COMMON_CHECK 2>&1 >/dev/null | grep -c "Error:") -eq 1 ]]; then
+	echo "SUCCESSFUL 1/1"
+else
+	echo "SUCCESSFUL 0/1"
+	exit 1
+fi
 
 
 $ODIN check ../test_issue_build_tag_define_pkg_order -no-entry-point $COMMON_NO_FILE
