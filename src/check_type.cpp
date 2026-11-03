@@ -2670,7 +2670,7 @@ gb_internal Type *subst_apply(CheckerContext *c, Type *pattern, Type *source, Po
 			count = poly_binding_count(b);
 		}
 		switch (pattern->Struct.soa_kind) {
-		case StructSoa_Fixed:   return make_soa_struct_fixed(c, nullptr, pattern->Struct.node, elem, count, nullptr);
+		case StructSoa_Fixed:   return make_soa_struct_fixed(c, nullptr, pattern->Struct.node, elem, count, nullptr, pattern->Struct.soa_index);
 		case StructSoa_Slice:   return make_soa_struct_slice(c, nullptr, pattern->Struct.node, elem);
 		case StructSoa_Dynamic: return make_soa_struct_dynamic_array(c, nullptr, pattern->Struct.node, elem);
 		case StructSoa_FixedCapacityDynamic: return make_soa_struct_fixed_capacity_dynamic_array(c, nullptr, pattern->Struct.node, elem, count, nullptr);
