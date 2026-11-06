@@ -44,7 +44,7 @@ find_data_to_file_info :: proc(base_path: string, wbase_path: []u16, d: ^win32.W
 	handle := win32.CreateFileW(
 		cstring16(raw_data(wpath)),
 		win32.FILE_GENERIC_READ,
-		win32.FILE_SHARE_READ | win32.FILE_SHARE_WRITE,
+		win32.FILE_SHARE_READ | win32.FILE_SHARE_WRITE | win32.FILE_SHARE_DELETE,
 		nil,
 		win32.OPEN_EXISTING,
 		win32.FILE_ATTRIBUTE_NORMAL | win32.FILE_FLAG_BACKUP_SEMANTICS,
