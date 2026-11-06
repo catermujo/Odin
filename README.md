@@ -24,3 +24,5 @@ try out ideas that work well for math-heavy code while getting as much safety as
 - Policy-driven scope exits (replaces `@(deferred_*)`): `.explicit` needs to create a scope with either `if`, `for` or
   `with` (new). `.implicit` keeps current behavior.
 - Many fixes, see tree from `upstream/master..origin/master`.
+- On Windows, long paths ending in a dot or space keep that literal spelling. Directory entries under that
+  component carry an extended `File_Info.fullpath` so callers can reopen the same file.
