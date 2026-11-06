@@ -323,7 +323,7 @@ _get_executable_path :: proc(allocator: runtime.Allocator) -> (path: string, err
 
 
 @(require_results)
-_fix_long_path_slice :: proc(path: string, allocator: runtime.Allocator) -> (fixed: []u16, err: runtime.Allocator_Error) {
+_fix_long_path_slice :: proc(path: string, allocator: runtime.Allocator) -> (fixed: []u16, err: Error) {
 	wide := win32_utf8_to_utf16(path, allocator) or_return
 	fixed, err = _fix_long_path_wide(path, wide, allocator)
 	if err != nil || raw_data(fixed) != raw_data(wide) {
@@ -333,68 +333,20 @@ _fix_long_path_slice :: proc(path: string, allocator: runtime.Allocator) -> (fix
 }
 
 @(require_results)
-_fix_long_path :: proc(path: string, allocator: runtime.Allocator) -> (win32.wstring, runtime.Allocator_Error) {
+_fix_long_path :: proc(path: string, allocator: runtime.Allocator) -> (win32.wstring, Error) {
 	fixed, err := _fix_long_path_slice(path, allocator)
 	return cstring16(raw_data(fixed)), err
 }
 
 @(require_results)
-_fix_long_path_wide :: proc(path: string, wide: []u16, allocator: runtime.Allocator) -> (fixed: []u16, err: runtime.Allocator_Error) {
-	// When using win32 to create a directory, the path
-	// cannot be too long that you cannot append an 8.3
-	// file name, because MAX_PATH is 260, 260-12 = 248
-	if len(path) < 248 {
+_fix_long_path_wide :: proc(path: string, wide: []u16, allocator: runtime.Allocator) -> (fixed: []u16, err: Error) {
+	// Creating a directory reserves twelve characters for an 8.3 child name.
+	if len(path) < 248 || _is_verbatim_path_u16(wide) || strings.has_prefix(path, `\\.\`) {
 		return wide, nil
 	}
-
-	// UNC paths do not need to be modified
-	if len(path) >= 2 && path[:2] == `\\` {
-		return wide, nil
-	}
-
-	if !_is_absolute_path(path) { // relative path
-		return wide, nil
-	}
-
-	if len(wide) == 0 {
-		return wide, nil
-	}
-
-	PREFIX :: [3]u16{'\\', '\\', '?'}
-	n := len(wide)
-	fixed = make([]u16, len(PREFIX)+n+2, allocator) or_return
-	prefix := PREFIX
-	copy(fixed, prefix[:])
-	r, w := 0, len(PREFIX)
-	for r < n {
-		switch {
-		case _is_path_separator_u16(wide[r]):
-			r += 1
-		case wide[r] == '.' && (r+1 == n || _is_path_separator_u16(wide[r+1])):
-			// \.\
-			r += 1
-		case r+1 < n && wide[r] == '.' && wide[r+1] == '.' && (r+2 == n || _is_path_separator_u16(wide[r+2])):
-			// Skip \..\ paths
-			delete(fixed, allocator)
-			return wide, nil
-		case:
-			fixed[w] = '\\'
-			w += 1
-			for r < n && !_is_path_separator_u16(wide[r]) {
-				fixed[w] = wide[r]
-				r += 1
-				w += 1
-			}
-		}
-	}
-
-	// Root directories require a trailing \
-	if w == len(`\\?\c:`) {
-		fixed[w] = '\\'
-		w += 1
-	}
-
-	return fixed[:w], nil
+	temp_allocator := TEMP_ALLOCATOR_GUARD({allocator})
+	full := _full_path_wide(wide, temp_allocator) or_return
+	return _extended_path_wide(full, allocator)
 }
 
 _are_paths_identical :: strings.equal_fold
