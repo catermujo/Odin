@@ -69,6 +69,8 @@ File_Flag :: enum {
 	Inheritable,
 	Non_Blocking,
 	Unbuffered_IO,
+	// DUMBAI: Windows metadata snapshots may allow pathname replacement without changing ordinary handle protection.
+	Share_Delete,
 }
 
 O_RDONLY  :: File_Flags{.Read}
@@ -382,6 +384,21 @@ remove :: proc(name: string) -> Error {
 */
 rename :: proc(old_path, new_path: string) -> Error {
 	return _rename(old_path, new_path)
+}
+
+/*
+	DUMBAI: Atomically replace a same-volume pathname without invalidating existing readers of its previous file.
+	The final source entry is renamed without following a symbolic link. Directory moves retain native restrictions;
+	an existing directory destination is not promised replaceable. On Windows, existing readers must share delete
+	access and the filesystem must support POSIX rename semantics.
+	Unsupported operations return an error; this does not retry, copy across volumes, or flush file contents.
+*/
+rename_atomic :: proc(old_path, new_path: string) -> Error {
+	when ODIN_OS == .Windows {
+		return _rename_atomic(old_path, new_path)
+	} else {
+		return _rename(old_path, new_path)
+	}
 }
 
 /*
