@@ -1,3 +1,4 @@
+#+test
 // Tests "path.odin" in "core:path/filepath".
 package test_core_filepath
 
@@ -154,7 +155,11 @@ test_dir :: proc(t: ^testing.T) {
 	}
 
 	for d in dirs {
-		testing.expect_value(t, filepath.dir(d[0]), d[1])
+		parent := filepath.dir(d[0])
+		testing.expect_value(t, parent, d[1])
+		if d[0] != "" {
+			testing.expect(t, raw_data(parent) == raw_data(d[0]))
+		}
 	}
 	for d in os_dirs {
 		testing.expect_value(t, filepath.dir(d[0]), d[1])
