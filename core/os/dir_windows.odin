@@ -214,7 +214,9 @@ _read_directory_iterator_init :: proc(it: ^Read_Directory_Iterator, f: ^File) {
 	}
 
 	err: Error
-	it.impl.path, err = win32_utf16_to_utf8(full, file_allocator())
+	// A non-verbatim spelling would normalize the dotted directory when reopening an entry.
+	entry_parent := wpath if _long_path_has_literal_leaf(impl.name, wide) else full
+	it.impl.path, err = win32_utf16_to_utf8(entry_parent, file_allocator())
 	if err != nil {
 		read_directory_iterator_set_error(it, impl.name, err)
 	}

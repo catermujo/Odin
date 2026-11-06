@@ -431,6 +431,9 @@ test_utf16_read_directory_long_path_trailing_dot :: proc(t: ^testing.T) {
 		n += 1
 		testing.expect_value(t, fi.name, "in dotted ü")
 		testing.expect_value(t, fi.size, 2)
+		contents, read_err := os.read_entire_file(fi.fullpath, context.temp_allocator)
+		testing.expect_value(t, read_err, nil)
+		testing.expect_value(t, len(contents), 2)
 		id, id_ok := utf16_file_id(utf16_join(dotted, "in dotted ü"))
 		testing.expect(t, id_ok)
 		testing.expect_value(t, fi.inode, id)
