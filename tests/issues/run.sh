@@ -35,7 +35,7 @@ $ODIN check ../test_issue_deferred_gate_when_constant -no-entry-point $COMMON_NO
 
 $ODIN check ../test_issue_deferred_build_tag_import_order/entry -collection:deferred_backend=../test_issue_deferred_build_tag_import_order/backend -no-entry-point $COMMON_NO_FILE
 
-# DUMBAI: Keep the byte-sensitive package split intact; COMMON's -file and style flags change this repro.
+# Keep the byte-sensitive package split intact; COMMON's -file and style flags change this repro.
 $ODIN build ../test_duplicate_nested_proc_modules -o:minimal -out:duplicate_nested_proc_modules
 ./duplicate_nested_proc_modules
 
