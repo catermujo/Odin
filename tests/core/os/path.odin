@@ -911,7 +911,7 @@ when ODIN_OS == .Windows {
 		second, second_error := os.join_path({first, component}, context.temp_allocator)
 		testing.expect_value(t, second_error, nil)
 		if second_error != nil do return
-		// DUMBAI: Build the fixture with explicit native paths so the regression reaches ordinary file API handling.
+		// Build the fixture with explicit native paths so the regression reaches ordinary file API handling.
 		first_native := fmt.tprintf(`\\?\%s`, first)
 		second_native := fmt.tprintf(`\\?\%s`, second)
 		first_created := os.make_directory(first_native)
@@ -956,7 +956,7 @@ when ODIN_OS == .Windows {
 		testing.expect_value(t, relative_error, nil)
 		if relative_error != nil do return
 		testing.expect(t, len(relative) >= 248)
-		// DUMBAI: These names must read the same file without losing the current drive or parent components.
+		// These names must read the same file without losing the current drive or parent components.
 		for alias in ([2]string{renamed[len(os.volume_name(renamed)):], relative}) {
 			alias_data, alias_error := os.read_entire_file(alias, context.temp_allocator)
 			testing.expect_value(t, alias_error, nil)
