@@ -2290,7 +2290,7 @@ gb_internal void lb_build_nested_proc(lbProcedure *p, AstProcLit *pd, Entity *e)
 	if (USE_SEPARATE_MODULES && (e->flags & EntityFlag_PolyConstArg) != 0 && lb_module_of_entity(m->gen, e) != m) {
 		return;
 	}
-	// DUMBAI: Keep nested definitions in their inherited module and import them elsewhere.
+	// Keep nested definitions in their inherited module and import them elsewhere.
 	if (lb_module_of_entity(m->gen, e, m) != m) {
 		(void)lb_find_procedure_value_from_entity(m, e);
 		return;

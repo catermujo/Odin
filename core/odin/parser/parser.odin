@@ -3511,7 +3511,7 @@ is_literal_missing_open_brace :: proc(p: ^Parser, type: ^ast.Expr) -> bool {
 		return false
 	}
 
-	// DUMBAI: a block or case body opened earlier on the line, as in `proc() { x := f()` or `case 1: x := f()`, is what
+	// a block or case body opened earlier on the line, as in `proc() { x := f()` or `case 1: x := f()`, is what
 	// indents the next line
 	t: tokenizer.Tokenizer
 	tokenizer.init(&t, p.tok.src[line_start:int(type.pos.offset)], "", nil)
