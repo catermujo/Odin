@@ -107,6 +107,9 @@ jobs:
         run: python3 tests/defer_diverging_exit.py
       - name: Test ordinary range loop costing
         run: python3 tests/llvm_range_unroll.py
+      - name: Objective-C block layout
+        if: matrix.os == 'macos-latest'
+        run: python3 tests/objc_block_layout.py
       - name: Odin version
         run: ./odin version
       - name: Odin report
