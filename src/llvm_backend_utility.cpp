@@ -3067,7 +3067,9 @@ gb_internal lbValue lb_handle_objc_block(lbProcedure *p, Ast *expr) {
 		array_add(&fields, lb_type_i32);     // flags
 		array_add(&fields, lb_type_i32);     // reserved
 		array_add(&fields, lb_type_rawptr);  // invoke
-		array_add(&fields, block_desc_type); // descriptor
+		// The Block ABI holds the descriptor by pointer. A descriptor struct by value here made the
+		// global literal's initializer ill-typed, which the bitcode reader rejects in LTO builds.
+		array_add(&fields, lb_type_rawptr);  // descriptor
 
 		if (user_proc.calling_convention == ProcCC_Odin) {
 			array_add(&fields, lb_type(m, t_context)); // context
