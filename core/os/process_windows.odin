@@ -449,7 +449,9 @@ _process_open :: proc(pid: int, flags: Process_Open_Flags) -> (process: Process,
 	}
 	// `OpenProcess` returns NULL on failure, not `INVALID_HANDLE_VALUE`.
 	if handle == nil {
-		if win32.GetLastError() == win32.ERROR_INVALID_PARAMETER do return {}, .Not_Exist
+		if win32.GetLastError() == win32.ERROR_INVALID_PARAMETER {
+			return {}, .Not_Exist
+		}
 		err = _get_platform_error()
 	} else {
 		process = {pid = pid, handle = uintptr(handle)}
