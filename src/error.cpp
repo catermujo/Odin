@@ -1082,7 +1082,7 @@ gb_internal void syntax_error_with_verbose(TokenPos pos, TokenPos end, char cons
 
 
 gb_internal void compiler_error(char const *fmt, ...) {
-	if (any_errors() || any_warnings()) {
+	if (any_errors()) {
 		print_all_errors();
 	}
 
@@ -1119,7 +1119,7 @@ gb_internal void release_held_errors(void) {
 }
 
 gb_internal void exit_with_errors(void) {
-	if (any_errors() || any_warnings()) {
+	if (any_errors()) {
 		print_all_errors();
 	}
 	gb_exit(1);
@@ -1179,7 +1179,7 @@ gb_internal gbString json_escape_char(gbString res, u8 c) {
 
 gb_internal void print_all_errors(void) {
 	if (errors_already_printed) {
-		if (global_error_collector.warning_count.load() == global_error_collector.error_values.count) {
+		if (!any_errors() && global_error_collector.warning_count.load() == global_error_collector.error_values.count) {
 			for (ErrorValue &ev : global_error_collector.error_values) {
 				array_free(&ev.msg);
 			}
@@ -1190,6 +1190,20 @@ gb_internal void print_all_errors(void) {
 	}
 
 	GB_ASSERT(any_errors() || any_warnings());
+
+	if (any_errors() && any_warnings()) {
+		// Drop warnings before merging diagnostics that share a source position.
+		auto &values = global_error_collector.error_values;
+		isize error_count = 0;
+		for (ErrorValue &value : values) {
+			if (value.kind == ErrorValue_Warning) {
+				array_free(&value.msg);
+			} else {
+				values[error_count++] = value;
+			}
+		}
+		values.count = error_count;
+	}
 
 	// stable, so that of the errors at the same position, the first reported is kept, see the merging below
 	natural_merge_sort(global_error_collector.error_values.data, global_error_collector.error_values.count, [](ErrorValue const &x, ErrorValue const &y) -> int {
