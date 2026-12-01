@@ -67,9 +67,8 @@ main :: proc() {
             "unicode é 日本",
         ):
             with self.subTest(value=value):
-                expected = value[1:-1] if value.startswith("'") else value
                 actual, args = self.invoke([*self.command, f"-define:VALUE={value}"])
-                self.assertEqual(actual, expected)
+                self.assertEqual(actual, value)
                 self.assertEqual(args, [])
 
     def test_run_preserves_raw_argument_tail(self):
