@@ -10,7 +10,7 @@ import "core:sys/info"
 // SHA-512 vector extensions are exposed by CPUID.07H.01H:EAX[0].
 is_hardware_accelerated_512 :: proc "contextless" () -> bool {
 	req_features :: info.CPU_Features{.avx2, .sha512}
-	return intrinsics.has_target_feature("avx2,sha512") && info.cpu_features() >= req_features
+	return intrinsics.has_target_feature("avx,avx2,sha512") && info.cpu_features() >= req_features
 }
 
 @(private = "file")
@@ -37,7 +37,7 @@ K_512 :: [80]u64{
 	0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
 }
 
-@(private, enable_target_feature="avx2,sha512")
+@(private, enable_target_feature="avx,avx2,sha512")
 sha512_transf_hw :: proc "contextless" (ctx: ^Context_512, data: []byte) #no_bounds_check {
 	state := ctx.h
 	k := K_512
