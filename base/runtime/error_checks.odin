@@ -430,9 +430,9 @@ when ODIN_NO_RTTI {
 			if ti := type_info_core(type_info_of(from)); ti != nil {
 				bit_count = int(8 * ti.size)
 				#partial switch v in ti.variant {
-				case Type_Info_Integer:
+				case ^Type_Info_Integer:
 					is_signed = v.signed
-				case Type_Info_Rune:
+				case ^Type_Info_Rune:
 					is_signed = true
 				}
 			}
