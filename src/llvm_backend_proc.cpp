@@ -2037,6 +2037,9 @@ gb_internal lbValue lb_emit_call(lbProcedure *p, lbValue value, Array<lbValue> c
 					: result_values[binding.index];
 				if (binding.by_pointer) {
 					value = lb_address_from_load_or_generate_local(p, value);
+				} else if (lb_is_plain_load(m, value.value)) {
+					// Capture the value when it is evaluated, before either call can change its storage.
+					lb_copy_loaded_value_to_local(p, &value, false);
 				}
 				array_add(&result_as_args, value);
 			}
