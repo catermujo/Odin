@@ -1220,7 +1220,9 @@ runner :: proc(internal_tests: []Internal_Test) -> bool {
 	// At the time of writing, the thread library is undergoing a rewrite that
 	// should solve this problem; it is not an issue with the test runner itself.
 	pool_join(&pool)
-	when ODIN_OS == .Windows do _teardown_signal_handler()
+	when ODIN_OS == .Windows {
+		_teardown_signal_handler()
+	}
 
 	finished_in := time.since(start_time)
 
