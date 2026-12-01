@@ -8,6 +8,7 @@ import win32 "core:sys/windows"
 _Path_Separator        :: '\\'
 _Path_Separator_String :: "\\"
 _Path_List_Separator   :: ';'
+_Long_Path_Threshold   :: 248 // CreateDirectoryW reserves twelve characters for an 8.3 child name.
 
 _is_path_separator :: proc(c: byte) -> bool {
 	return c == '\\' || c == '/'
@@ -338,13 +339,32 @@ _fix_long_path :: proc(path: string, allocator: runtime.Allocator) -> (win32.wst
 	return cstring16(raw_data(fixed)), err
 }
 
+_long_path_has_literal_leaf :: proc(path: string, wide: []u16) -> bool {
+	if len(path) < _Long_Path_Threshold || len(wide) == 0 || _is_verbatim_path_u16(wide) || strings.has_prefix(path, `\\.\`) {
+		return false
+	}
+	last := wide[len(wide)-1]
+	if last != '.' && last != ' ' {
+		return false
+	}
+	leaf := basename(path)
+	return leaf != "." && leaf != ".."
+}
+
 @(require_results)
 _fix_long_path_wide :: proc(path: string, wide: []u16, allocator: runtime.Allocator) -> (fixed: []u16, err: Error) {
-	// Creating a directory reserves twelve characters for an 8.3 child name.
-	if len(path) < 248 || _is_verbatim_path_u16(wide) || strings.has_prefix(path, `\\.\`) {
+	if len(path) < _Long_Path_Threshold || _is_verbatim_path_u16(wide) || strings.has_prefix(path, `\\.\`) {
 		return wide, nil
 	}
 	temp_allocator := TEMP_ALLOCATOR_GUARD({allocator})
+	if _long_path_has_literal_leaf(path, wide) {
+		// GetFullPathNameW strips the leaf's trailing dots and spaces. Keep them inside the name until the path is extended.
+		marked := make([]u16, len(wide)+2, temp_allocator) or_return
+		copy(marked, wide)
+		marked[len(wide)] = '_'
+		full := _full_path_wide(marked[:len(wide)+1], temp_allocator) or_return
+		return _extended_path_wide(full[:len(full)-1], allocator)
+	}
 	full := _full_path_wide(wide, temp_allocator) or_return
 	return _extended_path_wide(full, allocator)
 }

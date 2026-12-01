@@ -35,3 +35,5 @@ try out ideas that work well for math-heavy code while getting as much safety as
   Native entry coverage verifies nonempty directory moves and file, dangling and directory symlinks with unchanged referents.
   Optional native symlink regression coverage requires existing symlink-creation privileges and is requested with
   `-define:TEST_WINDOWS_SYMLINK_RENAME=true`; unavailable privilege is a reported failure, never a skipped pass.
+- On Windows, long paths ending in a dot or space keep that literal spelling. Directory entries under that
+  component carry an extended `File_Info.fullpath` so callers can reopen the same file.
