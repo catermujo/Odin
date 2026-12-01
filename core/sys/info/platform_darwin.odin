@@ -23,8 +23,8 @@ NSOperatingSystemVersion :: struct #align(8) {
 	patchVersion: int,
 }
 
-@(private="file", deferred_out=autoreleasepool_drain)
-scoped_autoreleasepool :: proc "contextless" () -> ^NSAutoreleasePool {
+@(private="file")
+scoped_autoreleasepool :: proc "contextless" () -> (result: ^NSAutoreleasePool) #scope_exit(.implicit, autoreleasepool_drain(result)) {
 	pool := intrinsics.objc_send(^NSAutoreleasePool, NSAutoreleasePool, "alloc")
 	return intrinsics.objc_send(^NSAutoreleasePool, pool, "init")
 }
