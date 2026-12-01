@@ -5022,9 +5022,6 @@ int main(int arg_count, char const **arg_ptr) {
 		return 1;
 	}
 	if (build_context.command_kind == Command_test && checker->info.testing_procedures.count == 0) {
-		if (any_warnings()) {
-			print_all_errors();
-		}
 		gb_printf_err("Cannot test package; no procedures with @(test) attribute found.\n");
 		return 1;
 	}
