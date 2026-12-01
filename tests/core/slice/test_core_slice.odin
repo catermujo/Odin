@@ -867,7 +867,8 @@ test_sort_ordered_stable :: proc(t: ^testing.T) {
 		defer delete(values)
 
 		// The lowest third of the keys become -0.0 or 0.0 at random.
-		lo, hi := slice.min(keys), slice.max(keys)
+		lo, _ := slice.min(keys)
+		hi, _ := slice.max(keys)
 		zero := lo + (hi-lo)/3
 		for &v, i in values {
 			if keys[i] > zero {
