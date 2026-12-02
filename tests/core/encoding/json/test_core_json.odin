@@ -17,7 +17,9 @@ marshal_replaces_invalid_utf8_with_valid_json :: proc(t: ^testing.T) {
 	invalid := transmute(string)invalid_bytes
 	encoded, marshal_error := json.marshal(invalid)
 	testing.expect(t, marshal_error == nil)
-	if marshal_error != nil do return
+	if marshal_error != nil {
+		return
+	}
 	defer delete(encoded)
 	testing.expect_value(t, transmute(string)encoded, `"03@��"`)
 
