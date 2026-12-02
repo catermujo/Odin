@@ -34,13 +34,17 @@ directory_atomic_reader :: proc(worker: ^thread.Thread) {
 test_directory_inventory_allows_atomic_publication :: proc(t: ^testing.T) {
 	root, root_error := os.make_directory_temp("", "directory-atomic-*", context.temp_allocator)
 	testing.expect_value(t, root_error, nil)
-	if root_error != nil do return
+	if root_error != nil {
+		return
+	}
 	defer os.remove_all(root)
 	target := os.join_path({root, "effects.json"}, context.temp_allocator) or_else panic("could not prepare target")
 	reader := Directory_Atomic_Reader{root = root}
 	worker := thread.create(directory_atomic_reader, name = "directory publication reader")
 	testing.expect(t, worker != nil)
-	if worker == nil do return
+	if worker == nil {
+		return
+	}
 	worker.data = &reader
 	thread.start(worker)
 	for sync.atomic_load_explicit(&reader.ready, .Acquire) == 0 do time.sleep(time.Millisecond)
@@ -58,7 +62,9 @@ test_directory_inventory_allows_atomic_publication :: proc(t: ^testing.T) {
 		if close_error != nil { publication_error = close_error; break }
 		testing.expect_value(t, written, len("complete"))
 		publication_error = os.rename_atomic(source, target)
-		if publication_error != nil do break
+		if publication_error != nil {
+			break
+		}
 	}
 	sync.atomic_store_explicit(&reader.stop, 1, .Release)
 	thread.join(worker)
@@ -76,7 +82,9 @@ test_directory_inventory_allows_atomic_publication :: proc(t: ^testing.T) {
 test_share_delete_reader_preserves_atomic_snapshot :: proc(t: ^testing.T) {
 	root, root_error := os.make_directory_temp("", "shared-snapshot-*", context.temp_allocator)
 	testing.expect_value(t, root_error, nil)
-	if root_error != nil do return
+	if root_error != nil {
+		return
+	}
 	defer os.remove_all(root)
 	source := os.join_path({root, "source"}, context.temp_allocator) or_else panic("could not prepare source")
 	target := os.join_path({root, "target"}, context.temp_allocator) or_else panic("could not prepare target")
@@ -87,7 +95,9 @@ test_share_delete_reader_preserves_atomic_snapshot :: proc(t: ^testing.T) {
 		if shared do flags += {.Share_Delete}
 		reader, open_error := os.open(target, flags)
 		testing.expect_value(t, open_error, nil)
-		if open_error != nil do return
+		if open_error != nil {
+			return
+		}
 		{
 			defer os.close(reader)
 			rename_error := os.rename_atomic(source, target)

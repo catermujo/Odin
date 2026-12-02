@@ -14,7 +14,9 @@ import win32 "core:sys/windows"
 test_rename_atomic_windows_open_readers :: proc(t: ^testing.T) {
 	root, root_error := os.make_directory_temp("", "odin-rename-readers-*", context.temp_allocator)
 	testing.expect_value(t, root_error, nil)
-	if root_error != nil do return
+	if root_error != nil {
+		return
+	}
 	defer os.remove_all(root)
 	source := os.join_path({root, "source"}, context.temp_allocator) or_else panic("could not prepare atomic rename fixture path")
 	target := os.join_path({root, "target"}, context.temp_allocator) or_else panic("could not prepare atomic rename fixture path")
@@ -26,7 +28,9 @@ test_rename_atomic_windows_open_readers :: proc(t: ^testing.T) {
 		reader := win32.CreateFileW(win32.LPCWSTR(raw_data(name)), win32.GENERIC_READ, sharing,
 			nil, win32.OPEN_EXISTING, win32.FILE_ATTRIBUTE_NORMAL, nil)
 		testing.expect(t, reader != win32.INVALID_HANDLE_VALUE)
-		if reader == win32.INVALID_HANDLE_VALUE do return
+		if reader == win32.INVALID_HANDLE_VALUE {
+			return
+		}
 		{
 			defer win32.CloseHandle(reader)
 			for value, index in ([2]string{"new-complete-1", "new-complete-2"}) {
@@ -50,7 +54,9 @@ test_rename_atomic_windows_open_readers :: proc(t: ^testing.T) {
 				count: u32
 				testing.expect(t, bool(win32.ReadFile(reader, &buffer[0], u32(len(buffer)), &count, nil)))
 				testing.expect_value(t, string(buffer[:count]), "old-complete")
-				if !share_delete do break
+				if !share_delete {
+					break
+				}
 			}
 		}
 	}
@@ -61,10 +67,14 @@ test_rename_atomic_windows_open_readers :: proc(t: ^testing.T) {
 test_rename_atomic_windows_relative_long_paths :: proc(t: ^testing.T) {
 	current, current_error := os.get_working_directory(context.temp_allocator)
 	testing.expect_value(t, current_error, nil)
-	if current_error != nil do return
+	if current_error != nil {
+		return
+	}
 	root, root_error := os.make_directory_temp(current, "odin-atomic-path-*", context.temp_allocator)
 	testing.expect_value(t, root_error, nil)
-	if root_error != nil do return
+	if root_error != nil {
+		return
+	}
 	defer os.remove_all(root)
 	long_directory := fmt.tprintf("%s\\%s\\%s\\%s", root,
 		strings.repeat("directory", 9, context.temp_allocator),
@@ -97,7 +107,9 @@ rename_atomic_entry_id :: proc(t: ^testing.T, path: string) -> win32.FILE_ID_INF
 	handle := win32.CreateFileW(win32.LPCWSTR(raw_data(name)), 0,
 		win32.FILE_SHARE_READ | win32.FILE_SHARE_WRITE | win32.FILE_SHARE_DELETE,
 		nil, win32.OPEN_EXISTING, win32.FILE_FLAG_OPEN_REPARSE_POINT | win32.FILE_FLAG_BACKUP_SEMANTICS, nil)
-	if !testing.expect(t, handle != win32.INVALID_HANDLE_VALUE) do return {}
+	if !testing.expect(t, handle != win32.INVALID_HANDLE_VALUE) {
+		return {}
+	}
 	defer win32.CloseHandle(handle)
 	info: win32.FILE_ID_INFO
 	testing.expect(t, bool(win32.GetFileInformationByHandleEx(handle, .FileIdInfo, &info, size_of(info))))
