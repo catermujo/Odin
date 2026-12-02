@@ -9,7 +9,9 @@ import "core:testing"
 test_rename_atomic :: proc(t: ^testing.T) {
 	root, root_error := os.make_directory_temp("", "odin-rename-atomic-*", context.temp_allocator)
 	testing.expect_value(t, root_error, nil)
-	if root_error != nil do return
+	if root_error != nil {
+		return
+	}
 	defer os.remove_all(root)
 	source := os.join_path({root, "source"}, context.temp_allocator) or_else panic("could not prepare atomic rename fixture path")
 	target := os.join_path({root, "target"}, context.temp_allocator) or_else panic("could not prepare atomic rename fixture path")
