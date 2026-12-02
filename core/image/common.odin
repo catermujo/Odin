@@ -161,6 +161,9 @@ Option :: enum {
 
 	// SAVE OPTIONS
 	qoi_all_channels_linear,       // QOI, informative only. If not set, defaults to sRGB with linear alpha.
+	// PNG load option. Accept Apple CgBI raw DEFLATE and return the stored channel
+	// values (BGR or premultiplied BGRA) without color conversion.
+	png_cgbi_as_stored,
 }
 Options :: distinct bit_set[Option]
 
