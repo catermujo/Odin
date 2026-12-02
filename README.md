@@ -1,39 +1,41 @@
-# Odin Catermujo fork
+# Catermujo Odin fork
 
-This is an light fork of the compiler. Our goal is to get as much of the mods here merged in one way or the other and
-try out ideas that work well for math-heavy code while getting as much safety as possible in debug builds.
+This fork carries language extensions, correctness fixes, and platform support for the monorepo. We submit independent fixes upstream where possible.
 
-## Features
+## Language extensions
 
-- Reintroduction of #no_copy attribute which vets copying structs at compile-time. Very useful for mutexes and arenas
-  which cannot be safely copied. (Won't be upstreamed)
-- `-emit-downcast-assert` wraps every possible wrong integer cast so you get proper assertions when numbers don't fit
-  nicely (can be bypassed using `#no_downcast_assert`, exports `ODIN_DOWNCAST_ASSERT` constant too).
-- Better array programming: first we avoid copying arrays to the stack when doing broadcasting operations which allows
-  you to use any array size you need. Bonus features: can do array-programming on slices + auto SIMD-unrolls in the compiler.
-- Operator overloading (with `@(operator)` annotation). Supported ops: `+`, `-`, `*`, `/` and container getter `[]`,
-  setter `[]=` and iteration `in`.
-- `#optional_{ok,allocator_error}` emits assertions when the optional parameter is ignored.
-- We completely skip checking `@(disabled)` procs when they are disabled. Allows more confident use of the feature.
-- Clojure support `x: int; y := lambda[&x]() { x += 1 }`
-- Better support for wasm and emscripten.
-- More freedom to slice and do array programming with dense zero-start enum arrays
-- Compile-time `#assert`/`#panic` traces.
-- Minor improvements to comp-time (`where` expressions actually change what can be returned).
-- Generic `#+when` for gating an entire file.
-- Policy-driven scope exits (replaces `@(deferred_*)`): `.explicit` needs to create a scope with either `if`, `for` or
-  `with` (new). `.implicit` keeps current behavior.
-- macOS arm64 builds default to `-microarch:apple-m1`, as clang does: every arm64 Mac has an M1 or newer. iOS keeps
-  `generic`. Darwin LTO links pass the final microarchitecture to the linker (`-Wl,-mcpu,<cpu>`). Without it, ld64 and
-  ld64.lld generate the code for their own default CPU (`cyclone` on arm64), and `-microarch` has no effect on it.
-- Many fixes, see tree from `upstream/master..origin/master`.
-- `core:os.rename_atomic` replaces a same-volume pathname while existing DELETE-sharing Windows readers retain
-  the old file. Windows uses `FileRenameInfoEx` POSIX replacement; unsupported OS/filesystem operations return errors
-  without a retry or classic-rename fallback. This does not flush data. Native coverage currently verifies Windows
-  with NTFS, including open readers, rejected non-DELETE-sharing readers, Unicode relative names, and long paths.
-  The final source entry is opened without following reparse points; directory moves retain native restrictions.
-  Native entry coverage verifies nonempty directory moves and file, dangling and directory symlinks with unchanged referents.
-  Optional native symlink regression coverage requires existing symlink-creation privileges and is requested with
-  `-define:TEST_WINDOWS_SYMLINK_RENAME=true`; unavailable privilege is a reported failure, never a skipped pass.
-- On Windows, long paths ending in a dot or space keep that literal spelling. Directory entries under that
-  component carry an extended `File_Info.fullpath` so callers can reopen the same file.
+- `#no_copy` checks that code does not copy a struct that owns resources, such as a mutex or arena.
+- `-emit-downcast-assert` checks integer casts that can lose data. Use `#no_downcast_assert` for intentional truncation.
+- Fixed arrays use stack-safe lowering and SIMD where applicable. Compound assignments can also operate on slices.
+- Dense enum arrays support additional literals, slicing, and struct-of-arrays operations.
+- A single-result call to a procedure with `#optional_ok` or `#optional_allocator_error` asserts on failure. Read the status result to handle failure.
+- The checker skips signatures, bodies, and call arguments of disabled procedures.
+- A lambda captures values or references. For example, `lambda[&x]() { x += 1 }` captures `x` by reference.
+- `#trigger_location` adds use and import locations to compile-time `#assert` and `#panic` diagnostics.
+- File-level `#+when` conditions can use package constants and imported constants.
+- A `#scope_exit` registers cleanup. Use `.explicit` with an enclosing `if`, `for`, or `with` scope. Use `.implicit` for the current scope.
+
+## Platform support
+
+- The compiler supports the RP2040 subtarget and includes linker and startup tests.
+- macOS arm64 defaults to `-microarch:apple-m1`. iOS keeps the `generic` default. Darwin LTO passes the selected CPU to the linker.
+- Windows directory entries preserve the literal spelling of extended-length paths, including trailing dots or spaces.
+- `core:os.rename_atomic` replaces a same-volume path. On Windows, existing readers that share DELETE access retain the old file. The call opens the final source entry without following reparse points. It returns an error when the file system rejects POSIX replacement. It does not flush file data.
+- The PNG loader can decode Apple CgBI files with `.png_cgbi_as_stored`. This option returns the stored channel values.
+- The fork includes fixes for Wasm foreign imports, startup, and Emscripten allocation.
+
+## Build and test
+
+Use the build instructions for your host. Hydrate Git LFS files when your build uses a bundled library.
+
+On macOS, run:
+
+```sh
+./build_odin.sh release
+./odin test tests/internal -all-packages
+./tests/core/download_assets.sh
+./odin test tests/core/normal.odin -file -all-packages -define:ODIN_TEST_SLIM=true
+```
+
+Set `ODIN_OBJECT_CACHE=1` to reuse object files in separate-module builds on supported hosts.
+The Windows cache is disabled. See the files in `handoff/` for native platform tests.
