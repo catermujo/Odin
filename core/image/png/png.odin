@@ -244,6 +244,9 @@ read_header :: proc(ctx: ^compress.Context, allocator := context.temp_allocator)
 		return {}, e
 	}
 
+	if len(c.data) != image.PNG_IHDR_SIZE {
+		return {}, .IHDR_Corrupt
+	}
 	header := (^image.PNG_IHDR)(raw_data(c.data))^
 	// Validate IHDR
 	if header.width == 0 || header.height == 0 {
@@ -477,6 +480,7 @@ load_from_context :: proc(ctx: ^compress.Context, options := Options{}, allocato
 	// State to ensure correct chunk ordering.
 	seen: Seen_Chunks
 	first := true
+	cgbi := false
 
 	_plte := PLTE{}
 	trns := image.PNG_Chunk{}
@@ -750,13 +754,19 @@ load_from_context :: proc(ctx: ^compress.Context, options := Options{}, allocato
 
 			trns = c
 
-		case .iDOT, .CgBI:
-			/*
-				iPhone PNG bastardization that doesn't adhere to spec with broken IDAT chunk.
-				We're not going to add support for it. If you have the misfortune of coming
-				across one of these files, use a utility to defry it.
-			*/
-			return img, .Image_Does_Not_Adhere_to_Spec
+		case .CgBI:
+			if .png_cgbi_as_stored not_in options || !first || cgbi {
+				return img, .Image_Does_Not_Adhere_to_Spec
+			}
+			_ = read_chunk(ctx) or_return
+			cgbi = true
+			continue // IHDR must still be the first ordinary chunk.
+
+		case .iDOT:
+			if .png_cgbi_as_stored not_in options {
+				return img, .Image_Does_Not_Adhere_to_Spec
+			}
+			_, _ = read_ancillary_chunk(ctx, ch.type) or_return
 
 		case:
 			// Unhandled type
@@ -794,14 +804,19 @@ load_from_context :: proc(ctx: ^compress.Context, options := Options{}, allocato
 	buf: [dynamic]u8
 	reservation := min(u64(expected_size), idat_length * compress.DEFLATE_EXPANSION_MAX, u64(MAX_IDAT_SIZE))
 	non_zero_reserve(&buf, int(reservation)) or_return
-	zlib_error := deflate.decompress_zlib(&buf, idat, expected_size)
+	inflate_error: compress.Error
+	if cgbi {
+		inflate_error = deflate.decompress_raw(&buf, idat, expected_size)
+	} else {
+		inflate_error = deflate.decompress_zlib(&buf, idat, expected_size)
+	}
 	defer delete(buf)
 
-	if zlib_error == compress.General_Error.Size_Mismatch {
+	if inflate_error == compress.General_Error.Size_Mismatch {
 		return {}, .IDAT_Corrupt
 	}
-	if zlib_error != nil {
-		return {}, zlib_error
+	if inflate_error != nil {
+		return {}, inflate_error
 	}
 
 	buf_len := len(buf)
@@ -951,7 +966,7 @@ load_from_context :: proc(ctx: ^compress.Context, options := Options{}, allocato
 			// Gray without Alpha. Might have tRNS alpha.
 			key   := u16(0)
 			if seen_trns {
-				key = mem.slice_data_cast([]u16, trns.data)[0]
+				key = u16(mem.slice_data_cast([]u16be, trns.data)[0])
 			}
 
 			for len(p16) > 0 {
@@ -1032,9 +1047,9 @@ load_from_context :: proc(ctx: ^compress.Context, options := Options{}, allocato
 				We may still have a tRNS chunk or `.alpha_add_if_missing`.
 			*/
 
-			key: []u16
+			key: []u16be
 			if seen_trns {
-				key = mem.slice_data_cast([]u16, trns.data)
+				key = mem.slice_data_cast([]u16be, trns.data)
 			}
 
 			for len(p16) > 0 {
@@ -1045,7 +1060,7 @@ load_from_context :: proc(ctx: ^compress.Context, options := Options{}, allocato
 				alpha := u16(1) // Default to full opaque
 
 				if seen_trns {
-					if r == key[0] && g == key[1] && b == key[2] {
+					if r == u16(key[0]) && g == u16(key[1]) && b == u16(key[2]) {
 						if seen_bkgd {
 							c := img.background.([3]u16)
 							r = c[0]

@@ -3,6 +3,7 @@ package test_core_image
 import "core:hash"
 import "core:image"
 import "core:image/png"
+import "core:mem"
 import "core:testing"
 
 png_chunk_bytes :: proc(buf: ^[dynamic]u8, type: string, data: []u8, corrupt_crc := false) {
@@ -232,4 +233,61 @@ png_ignored_chunks_are_dropped :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, gama, 1)
 	testing.expect_value(t, trns, 1)
+}
+
+@(test)
+png_cgbi_raw_channels :: proc(t: ^testing.T) {
+	buf: [dynamic]u8
+	defer delete(buf)
+	append(&buf, "\x89PNG\r\n\x1a\n")
+	png_chunk_bytes(&buf, "CgBI", {0x40, 0, 0, 0})
+	png_chunk_bytes(&buf, "IHDR", {0,0,0,1, 0,0,0,1, 8,6,0,0,0})
+	// One raw DEFLATE stored block: filter 0, then the four Apple channel bytes.
+	png_chunk_bytes(&buf, "IDAT", {1, 5,0, 0xfa,0xff, 0, 31,49,67,91})
+	png_chunk_bytes(&buf, "IEND", {})
+
+	strict, strict_err := png.load_from_bytes(buf[:])
+	defer png.destroy(strict)
+	testing.expect_value(t, strict_err, image.Error(image.General_Image_Error.Image_Does_Not_Adhere_to_Spec))
+	header, header_err := png.load_from_bytes(buf[:], {.png_cgbi_as_stored, .return_header})
+	defer png.destroy(header)
+	testing.expect_value(t, header_err, nil)
+	if header_err == nil {
+		testing.expect_value(t, [2]int{header.width, header.height}, [2]int{1, 1})
+		testing.expect_value(t, len(header.pixels), 0)
+	}
+	img, err := png.load_from_bytes(buf[:], {.png_cgbi_as_stored})
+	defer png.destroy(img)
+	testing.expect_value(t, err, nil)
+	if err == nil {
+		testing.expect_value(t, string(img.pixels[:]), "\x1f\x31\x43\x5b")
+	}
+}
+
+@(test)
+png_16_bit_transparency_key :: proc(t: ^testing.T) {
+	for channels in ([]int{1, 3}) {
+		src := image.Image{width = 2, height = 1, depth = 16, channels = channels}
+		resize(&src.pixels, src.width * channels * 2)
+		defer delete(src.pixels)
+		samples := mem.slice_data_cast([]u16, src.pixels[:])
+		for i in 0..<channels {
+			samples[i] = 0x1234
+			samples[channels + i] = 0x3412
+		}
+		encoded: [dynamic]u8
+		defer delete(encoded)
+		testing.expect_value(t, png.save_to_buffer(&encoded, &src), nil)
+		key := [6]u8{0x12, 0x34, 0x12, 0x34, 0x12, 0x34}
+		packed := png_insert_after_ihdr(encoded[:], "tRNS", key[:channels * 2], false)
+		defer delete(packed)
+		img, err := png.load_from_bytes(packed[:], {.alpha_add_if_missing})
+		defer png.destroy(img)
+		testing.expect_value(t, err, nil)
+		if err == nil {
+			pixels := mem.slice_data_cast([]u16, img.pixels[:])
+			testing.expect_value(t, pixels[3], u16(0))
+			testing.expect_value(t, pixels[7], u16(65535))
+		}
+	}
 }
