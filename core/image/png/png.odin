@@ -244,6 +244,9 @@ read_header :: proc(ctx: ^compress.Context, allocator := context.temp_allocator)
 		return {}, e
 	}
 
+	if len(c.data) != image.PNG_IHDR_SIZE {
+		return {}, .IHDR_Corrupt
+	}
 	header := (^image.PNG_IHDR)(raw_data(c.data))^
 	// Validate IHDR
 	if header.width == 0 || header.height == 0 {
@@ -951,7 +954,7 @@ load_from_context :: proc(ctx: ^compress.Context, options := Options{}, allocato
 			// Gray without Alpha. Might have tRNS alpha.
 			key   := u16(0)
 			if seen_trns {
-				key = mem.slice_data_cast([]u16, trns.data)[0]
+				key = u16(mem.slice_data_cast([]u16be, trns.data)[0])
 			}
 
 			for len(p16) > 0 {
@@ -1032,9 +1035,9 @@ load_from_context :: proc(ctx: ^compress.Context, options := Options{}, allocato
 				We may still have a tRNS chunk or `.alpha_add_if_missing`.
 			*/
 
-			key: []u16
+			key: []u16be
 			if seen_trns {
-				key = mem.slice_data_cast([]u16, trns.data)
+				key = mem.slice_data_cast([]u16be, trns.data)
 			}
 
 			for len(p16) > 0 {
