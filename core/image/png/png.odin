@@ -96,6 +96,7 @@ load_from_context :: proc(ctx: ^compress.Context, options := Options{}, allocato
 	// State to ensure correct chunk ordering.
 	seen: Seen_Chunks
 	first := true
+	cgbi := false
 
 	_plte := PLTE{}
 	trns := image.PNG_Chunk{}
@@ -366,10 +367,12 @@ load_from_context :: proc(ctx: ^compress.Context, options := Options{}, allocato
 			trns = c
 
 		case .CgBI:
-			// iPhone PNG bastardization that doesn't adhere to spec with broken IDAT chunk.
-			// We're not going to add support for it. If you have the misfortune of coming
-			// across one of these files, use a utility to defry it.
-			return nil, .Image_Does_Not_Adhere_to_Spec
+			if .png_cgbi_as_stored not_in options || !first || cgbi {
+				return nil, .Image_Does_Not_Adhere_to_Spec
+			}
+			_ = read_chunk(ctx) or_return
+			cgbi = true
+			continue // IHDR must still be the first ordinary chunk.
 
 		case:
 			// Unhandled type
@@ -404,7 +407,7 @@ load_from_context :: proc(ctx: ^compress.Context, options := Options{}, allocato
 		return nil, .PLTE_Missing
 	}
 
-	decode_idat(loaded_img, idat, expected_size, &header, options) or_return
+	decode_idat(loaded_img, idat, expected_size, &header, options, cgbi) or_return
 	post_process(loaded_img, &header, &_plte, trns.data, seen, options) or_return
 
 	return loaded_img, nil
@@ -990,18 +993,23 @@ defilter_16 :: proc(params: ^Filter_Params) -> bool {
 }
 
 @(private)
-decode_idat :: proc(img: ^Image, idat: []u8, expected_size: int, header: ^image.PNG_IHDR, options: Options) -> (err: Error) {
+decode_idat :: proc(img: ^Image, idat: []u8, expected_size: int, header: ^image.PNG_IHDR, options: Options, cgbi := false) -> (err: Error) {
 	buf: [dynamic]u8
 	defer delete(buf)
 	reservation := min(u64(expected_size), u64(len(idat)) * compress.DEFLATE_EXPANSION_MAX, u64(MAX_IDAT_SIZE))
 	non_zero_reserve(&buf, int(reservation)) or_return
-	zlib_error := deflate.decompress_zlib(&buf, idat, expected_size)
+	inflate_error: compress.Error
+	if cgbi {
+		inflate_error = deflate.decompress_raw(&buf, idat, expected_size)
+	} else {
+		inflate_error = deflate.decompress_zlib(&buf, idat, expected_size)
+	}
 
-	if zlib_error == compress.General_Error.Size_Mismatch {
+	if inflate_error == compress.General_Error.Size_Mismatch {
 		return .IDAT_Corrupt
 	}
-	if zlib_error != nil {
-		return zlib_error
+	if inflate_error != nil {
+		return inflate_error
 	}
 
 	if expected_size != len(buf) {
