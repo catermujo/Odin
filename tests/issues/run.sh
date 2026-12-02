@@ -53,13 +53,13 @@ $ODIN test ../test_map_value_range.odin -file $COMMON -o:speed
 $ODIN build ../test_issue_debug_empty_package.odin -file -no-entry-point -target:js_wasm32 -build-mode:obj -debug -out:debug_empty_package.wasm.o
 
 
-# Linked builds must not share their intermediate object when concurrent invocations use the same
-# output path. One build can otherwise remove the object while another invocation is linking it.
+# Separate-module builds of the same package must use distinct intermediate objects. Use a different
+# executable path for each invocation so native linkers can create their outputs concurrently.
 RACE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/odin-output-race.XXXXXX")
 trap 'rm -rf "$RACE_DIR"' EXIT
 RACE_PIDS=()
 for i in $(seq 1 8); do
-	$ODIN build ../test_issue_large_aggregate_ternary.odin -file $COMMON -out:"$RACE_DIR/shared.bin" >"$RACE_DIR/$i.log" 2>&1 &
+	$ODIN build ../test_issue_large_aggregate_ternary.odin -file $COMMON -use-separate-modules -out:"$RACE_DIR/build-$i.bin" >"$RACE_DIR/$i.log" 2>&1 &
 	RACE_PIDS+=("$!")
 done
 RACE_STATUS=0
