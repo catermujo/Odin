@@ -8,6 +8,7 @@ import "base:intrinsics"
 /*
 Reduce the amount of dynamically allocated memory held by the current thread as much as possible.
 */
+@(no_sanitize_address)
 compact_local_heap :: proc "contextless" () {
 	if local_heap == nil {
 		return

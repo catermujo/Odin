@@ -1473,10 +1473,10 @@ when VIRTUAL_MEMORY_SUPPORTED {
 			}
 		}
 
-		// Merge while this thread still owns every Segment. After a Segment
-		// is orphaned, another thread may adopt it and change its Slabs.
-		// This merge may also free Segments and remove them from the heap.
-		heap_merge_remote_free_list()
+		// Merge remote frees and release fully free slabs while this thread
+		// still owns every Segment. A partially used slab whose allocations
+		// were all freed would otherwise keep its Segment in the in-use orphan list.
+		compact_local_heap()
 
 		for segment := local_heap.segments; segment != nil; /**/ {
 			next_segment := segment.next_segment

@@ -643,6 +643,36 @@ test_orphaned_huge_segment_with_remote_free :: proc() {
 	log.info("Orphaned huge segment with remote free test succeeded.")
 }
 
+// A short-lived thread can leave a fully free slab that never used every bin.
+// Repeated exits must not accumulate those slabs as in-use orphan segments.
+test_thread_exit_recycles_freed_slabs :: proc() {
+	@(no_sanitize_address)
+	worker :: proc(segments: ^int) {
+		ptr := runtime.heap_alloc(64 * runtime.Kilobyte)
+		expect(ptr != nil)
+		runtime.heap_free(ptr)
+		for segment := runtime.local_heap.segments; segment != nil; segment = segment.next_segment {
+			if segment.slab_size_class == .Large {
+				segments^ += 1
+			}
+		}
+	}
+
+	baseline: int
+	for i in 0..<32 {
+		segments: int
+		t := thread.create_and_start_with_poly_data(&segments, worker)
+		expect(t != nil)
+		thread.join(t)
+		thread.destroy(t)
+		if i == 0 {
+			baseline = segments
+		}
+		expect(segments <= baseline)
+	}
+	log.info("Thread exit recycles freed slabs test succeeded.")
+}
+
 /*
 Workers free memory from the main thread just before they exit, and some of
 them also free their own `Thread` as they exit. Other threads allocate Huge
@@ -1180,6 +1210,7 @@ main :: proc() {
 			// This test must run first in order to guarantee that the
 			// orphanage hasn't been touched yet.
 			test_segment_abandonment_and_reuse()
+			test_thread_exit_recycles_freed_slabs()
 
 			test_parallel_pointer_passing(4)
 			if opt.long {
