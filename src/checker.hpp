@@ -172,6 +172,7 @@ struct AttributeContext {
 	String futex_parameter;
 	u8     synchronizes;        // OdinAtomicMemoryOrder, .Relaxed when it synchronizes nothing
 	bool   synchronizes_shared; // only reads, as a shared lock does
+	Ast *  guarded_by;          // @(guarded_by=...) on globals
 
 	bool   raddbg_type_view;
 	String raddbg_type_view_string;
@@ -946,6 +947,7 @@ struct CheckerInfo {
 
 	PerThreadArray<CheckedAtomic>  checked_atomics_queue;   // for `check_atomics`
 	PerThreadArray<CheckedAddress> checked_addresses_queue; // for `check_atomics`, what has its address taken, by `&` or otherwise
+	PerThreadArray<Entity *>       guarded_entities_queue;  // for `check_atomics`, variables/fields with guarded_by
 
 	BlockingMutex instrumentation_mutex;
 	Entity *instrumentation_enter_entity;

@@ -2037,6 +2037,10 @@ gb_internal void check_global_variable_decl(CheckerContext *ctx, Entity *e, Ast 
 	if (ac.rodata) {
 		e->Variable.is_rodata = true;
 	}
+	if (ac.guarded_by != nullptr) {
+		e->Variable.guarded_by_expr = ac.guarded_by;
+		per_thread_array_add(&ctx->info->guarded_entities_queue, e);
+	}
 	ac.link_name = handle_link_name(ctx, e->token, ac.link_name, ac.link_prefix, ac.link_suffix);
 
 	if (is_arch_wasm() && e->Variable.thread_local_model.len != 0) {

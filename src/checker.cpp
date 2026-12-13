@@ -2464,6 +2464,7 @@ gb_internal void init_checker_info(CheckerInfo *i) {
 	per_thread_array_init(&i->checked_calls_queue,  global_thread_pool.threads.count);
 	per_thread_array_init(&i->checked_atomics_queue,   global_thread_pool.threads.count);
 	per_thread_array_init(&i->checked_addresses_queue, global_thread_pool.threads.count);
+	per_thread_array_init(&i->guarded_entities_queue,  global_thread_pool.threads.count);
 	mpsc_init(&i->required_global_variable_queue, a); // 1<<10);
 	mpsc_init(&i->required_foreign_imports_through_force_queue, a); // 1<<10);
 	mpsc_init(&i->foreign_imports_to_check_fullpaths, a); // 1<<10);
@@ -2506,6 +2507,7 @@ gb_internal void destroy_checker_info(CheckerInfo *i) {
 	per_thread_array_destroy(&i->checked_calls_queue);
 	per_thread_array_destroy(&i->checked_atomics_queue);
 	per_thread_array_destroy(&i->checked_addresses_queue);
+	per_thread_array_destroy(&i->guarded_entities_queue);
 	mpsc_destroy(&i->required_global_variable_queue);
 	mpsc_destroy(&i->required_foreign_imports_through_force_queue);
 	mpsc_destroy(&i->foreign_imports_to_check_fullpaths);
@@ -5593,6 +5595,13 @@ gb_internal DECL_ATTRIBUTE_PROC(var_decl_attribute) {
 			error(elem, "'rodata' does not have any parameters");
 		}
 		ac->rodata = true;
+		return true;
+	} else if (name == "guarded_by") {
+		if (value == nullptr) {
+			error(elem, "Expected a mutex variable for 'guarded_by'");
+		} else {
+			ac->guarded_by = value;
+		}
 		return true;
 	} else if (name == "thread_local") {
 		ExactValue ev = check_decl_attribute_value(c, value);

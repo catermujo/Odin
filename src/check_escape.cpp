@@ -27,19 +27,23 @@ enum EscapeOriginKind : u8 {
 	EscapeOrigin_Outer,     // e.g. a global, named by `obj` and `path` when known
 	EscapeOrigin_Local,
 	EscapeOrigin_Temp,
-	EscapeOrigin_Owned,     // the buffer of a local dynamic array or map, tracked as its contents
+	EscapeOrigin_Owned,       // the buffer of a local dynamic array or map, tracked as its contents
 	EscapeOrigin_Variadic,
-	EscapeOrigin_Param,     // what the pointers a parameter holds at its path point to, which is the caller's
-	EscapeOrigin_ParamLoad, // what the pointers loaded once through them point to
-	EscapeOrigin_ParamDeep, // what is reached by loading through them more than once
+	EscapeOrigin_TempAlloc,   // memory allocated from `context.temp_allocator`
+	EscapeOrigin_TempFreed,   // `context.temp_allocator` memory after `free_all(context.temp_allocator)`
+	EscapeOrigin_Invalidated, // pointer/slice into a dynamic array or map after reallocation or free
+	EscapeOrigin_Param,       // what the pointers a parameter holds at its path point to, which is the caller's
+	EscapeOrigin_ParamLoad,   // what the pointers loaded once through them point to
+	EscapeOrigin_ParamDeep,   // what is reached by loading through them more than once
 };
 
 // what of an argument flows, e.g. what it loads through a dynamic array or map is its buffer
 enum EscapeFlowKind : u8 {
 	EscapeFlow_Invalid,
-	EscapeFlow_Value, // the pointers of the argument, or offsets of them
-	EscapeFlow_Load,  // the pointers loaded once through them
-	EscapeFlow_Write, // of no argument: the callers take what it may write over as cleared
+	EscapeFlow_Value,     // the pointers of the argument, or offsets of them
+	EscapeFlow_Load,      // the pointers loaded once through them
+	EscapeFlow_Write,     // of no argument: the callers take what it may write over as cleared
+	EscapeFlow_TempAlloc, // of no argument: memory allocated from `context.temp_allocator`
 };
 
 enum EscapeFlowTargetKind : u8 {
@@ -210,6 +214,9 @@ enum EscapeReportKind : u8 {
 	EscapeReport_NilDeref,
 	EscapeReport_NilCall,
 	EscapeReport_UninitRead,
+	EscapeReport_Invalidated,
+	EscapeReport_TempFreeUse,
+	EscapeReport_TempGlobal,
 };
 
 struct EscapeReport {
@@ -301,6 +308,9 @@ struct EscapeAnalysis {
 
 	bool                 nil_deref;    // -vet-nil-deref
 	bool                 uninit;       // -vet-uninitialized
+	bool                 has_owned_ref;   // any EscapeOrigin_Owned produced in this procedure
+	bool                 has_temp_alloc;  // any EscapeOrigin_TempAlloc produced in this procedure
+	bool                 has_invalidated; // any container pointer or temp_allocator fact invalidated in this procedure
 	Array<Entity *>      nil_escaped;  // locals whose address was taken, which anything may change from then on
 	Array<Entity *>      uninit_decls; // locals declared with `---`, whose reads are kept
 
@@ -328,6 +338,9 @@ gb_internal EscapeValue        escape_expr         (EscapeAnalysis *ea, Ast *exp
 gb_internal EscapeValue        escape_addr         (EscapeAnalysis *ea, Ast *expr);
 gb_internal EscapeValue        escape_ident_value  (EscapeAnalysis *ea, Entity *e);
 gb_internal Array<EscapeValue> escape_call         (EscapeAnalysis *ea, Ast *call);
+gb_internal void               escape_check_invalidated(EscapeAnalysis *ea, Ast *node, EscapeValue const &ptr);
+gb_internal gbString           escape_expr_to_string(Ast *expr);
+gb_internal void               escape_report       (EscapeAnalysis *ea, Ast *node, String expr_str, EscapeOrigin const &o, EscapeReportKind kind, String held={}, bool self_ref=false);
 gb_internal void               escape_store_through(EscapeAnalysis *ea, Ast *node, EscapeValue const &ptr, EscapeValue const &v, EscapeUpdateKind update);
 gb_internal void               escape_overwrite    (EscapeAnalysis *ea, EscapeLocation const &loc, EscapeOrigin const *dest);
 gb_internal void               escape_overwrite_globals(EscapeAnalysis *ea);
@@ -1274,6 +1287,7 @@ gb_internal EscapeValue escape_load_once(EscapeAnalysis *ea, EscapeValue const &
 		if (own && t != nullptr && (t->kind == Type_DynamicArray || t->kind == Type_Map)) {
 			EscapeOrigin buffer = {EscapeOrigin_Owned, false, o.obj, escape_path_concat(o.path, escape_path_of(EscapeStep_AnyElement))};
 			escape_value_add(&v, {}, buffer, f.definite);
+			ea->has_owned_ref = true;
 			continue;
 		}
 
@@ -1444,6 +1458,7 @@ gb_internal EscapeValue escape_elems_at(EscapeAnalysis *ea, EscapeValue const &a
 		return escape_as_pointer(escape_load(ea, addr, t));
 	case Type_DynamicArray:
 	case Type_Map:
+		ea->has_owned_ref = true;
 		return escape_load_once(ea, addr, t);
 	case Type_Struct:
 		// the columns of `#soa[N]T` and `#soa[dynamic; N]T` are in the array itself, and the others are pointers
@@ -2724,7 +2739,7 @@ gb_internal void escape_scan(EscapeAnalysis *ea, Ast *expr, u8 flags) {
 		// reads only once something is declared with `---`
 		flags &= ~EscapeScan_Nil;
 	}
-	if ((flags & (EscapeScan_Nil|EscapeScan_Bounds)) == 0 || expr == nullptr ||
+	if (((flags & (EscapeScan_Nil|EscapeScan_Bounds)) == 0 && !ea->has_invalidated) || expr == nullptr ||
 	    expr->tav.mode == Addressing_Constant || expr->tav.mode == Addressing_Type) {
 		return;
 	}
@@ -2786,6 +2801,9 @@ gb_internal void escape_scan(EscapeAnalysis *ea, Ast *expr, u8 flags) {
 			if (nil && !addr) {
 				escape_nil_use(ea, se->expr, EscapeReport_NilDeref);
 			}
+			if (ea->has_invalidated && !addr) {
+				escape_check_invalidated(ea, se->expr, escape_expr(ea, se->expr));
+			}
 		} else if (addr || (nil && escape_uninit_read(ea, expr))) {
 			first |= EscapeScan_Addr;
 		}
@@ -2798,12 +2816,17 @@ gb_internal void escape_scan(EscapeAnalysis *ea, Ast *expr, u8 flags) {
 			if (escape_is_inline_array(t) || (t != nullptr && t->kind == Type_Struct)) {
 				first |= EscapeScan_Addr;
 			}
-		} else if (nil) {
-			if (t != nullptr && (t->kind == Type_Pointer || t->kind == Type_MultiPointer)) {
-				escape_nil_use(ea, ie->expr, EscapeReport_NilDeref);
+		} else {
+			if (nil) {
+				if (t != nullptr && (t->kind == Type_Pointer || t->kind == Type_MultiPointer)) {
+					escape_nil_use(ea, ie->expr, EscapeReport_NilDeref);
+				}
+				if (escape_uninit_read(ea, expr)) {
+					first |= EscapeScan_Addr;
+				}
 			}
-			if (escape_uninit_read(ea, expr)) {
-				first |= EscapeScan_Addr;
+			if (ea->has_invalidated && t != nullptr && (t->kind == Type_Pointer || t->kind == Type_MultiPointer || t->kind == Type_Slice)) {
+				escape_check_invalidated(ea, ie->expr, escape_elems_of(ea, ie->expr));
 			}
 		}
 	case_end;
@@ -2813,11 +2836,20 @@ gb_internal void escape_scan(EscapeAnalysis *ea, Ast *expr, u8 flags) {
 			escape_nil_escape(ea, se->expr);
 			first |= EscapeScan_Addr;
 		}
+		if (ea->has_invalidated) {
+			Type *st = base_type(se->expr->tav.type);
+			if (st != nullptr && (st->kind == Type_Pointer || st->kind == Type_MultiPointer || st->kind == Type_Slice)) {
+				escape_check_invalidated(ea, se->expr, escape_elems_of(ea, se->expr));
+			}
+		}
 	case_end;
 
 	case_ast_node(de, DerefExpr, expr);
 		if (nil && !addr) {
 			escape_nil_use(ea, de->expr, EscapeReport_NilDeref);
+		}
+		if (ea->has_invalidated && !addr) {
+			escape_check_invalidated(ea, de->expr, escape_expr(ea, de->expr));
 		}
 	case_end;
 
@@ -2843,6 +2875,28 @@ gb_internal void escape_scan(EscapeAnalysis *ea, Ast *expr, u8 flags) {
 				value &= ~EscapeScan_Fact;
 			}
 			escape_scan(ea, ce->proc, value);
+		}
+		if (ea->has_invalidated && proc->tav.mode != Addressing_Type) {
+			Entity *be = escape_proc_entity(proc);
+			bool skip_call = false;
+			if (be != nullptr && be->kind == Entity_Builtin) {
+				skip_call = be->Builtin.id == BuiltinProc_len || be->Builtin.id == BuiltinProc_cap;
+			} else if (be != nullptr && be->kind == Entity_Procedure && be->pkg != nullptr && be->pkg->kind == Package_Runtime) {
+				String bn = be->token.string;
+				skip_call = bn == "delete_dynamic_array" || bn == "delete_map" || bn == "delete_slice" ||
+				            bn == "delete_string" || bn == "delete_cstring" || bn == "mem_free";
+			}
+			if (!skip_call) {
+				for (Ast *arg : ce->args) {
+					Ast *val = arg->kind == Ast_FieldValue ? arg->FieldValue.value : arg;
+					if (val == nullptr) continue;
+					Type *vt = base_type(val->tav.type);
+					if (vt != nullptr && (vt->kind == Type_DynamicArray || vt->kind == Type_Map)) continue;
+					if (escape_type_has_pointers(val->tav.type)) {
+						escape_check_invalidated(ea, val, escape_expr(ea, val));
+					}
+				}
+			}
 		}
 		first = value;
 	case_end;
@@ -3286,12 +3340,18 @@ gb_internal void escape_call_flows(EscapeAnalysis *ea, Ast *call, Entity *deferr
 	}
 
 	for (EscapeFlow const &flow : flows) {
-		if (flow.kind == EscapeFlow_Write || !given[flow.param]) {
+		if (flow.kind == EscapeFlow_Write) {
+			continue;
+		}
+		if (flow.kind != EscapeFlow_TempAlloc && !given[flow.param]) {
 			continue;
 		}
 		EscapeValue v = {};
 		Type *v_type = nullptr;
-		if (flow.kind == EscapeFlow_Value && escape_path_deref_index(flow.param_path) == flow.param_path.count) {
+		if (flow.kind == EscapeFlow_TempAlloc) {
+			v = escape_value_of(EscapeOrigin_TempAlloc, {nullptr, call}, {}, call);
+			ea->has_temp_alloc = true;
+		} else if (flow.kind == EscapeFlow_Value && escape_path_deref_index(flow.param_path) == flow.param_path.count) {
 			v = escape_value_project(args[flow.param], flow.param_path);
 			v_type = escape_type_within(types[flow.param], flow.param_path);
 		} else {
@@ -3399,6 +3459,202 @@ gb_internal void escape_defer_call(EscapeAnalysis *ea, EscapeDeferredCall *dc, T
 	array_add(&ea->defers[ea->defers.count-1], EscapeDefer{nullptr, dc});
 }
 
+gb_internal bool escape_is_temp_allocator(Ast *expr) {
+	expr = unparen_expr(expr);
+	if (expr == nullptr || expr->kind != Ast_SelectorExpr) {
+		return false;
+	}
+	Ast *lhs = unparen_expr(expr->SelectorExpr.expr);
+	Ast *sel = expr->SelectorExpr.selector;
+	if (lhs == nullptr || lhs->kind != Ast_Implicit || lhs->Implicit.kind != Token_context) {
+		return false;
+	}
+	return sel != nullptr && sel->kind == Ast_Ident && sel->Ident.token.string == "temp_allocator";
+}
+
+gb_internal bool escape_call_uses_temp_allocator(Ast *call, TypeProc *pt) {
+	ast_node(ce, CallExpr, call);
+	for (Ast *arg : ce->args) {
+		Ast *val = arg->kind == Ast_FieldValue ? arg->FieldValue.value : arg;
+		if (escape_is_temp_allocator(val)) {
+			return true;
+		}
+	}
+	if (pt == nullptr || pt->params == nullptr) {
+		return false;
+	}
+	Slice<Entity *> const &params = pt->params->Tuple.variables;
+	for_array(i, params) {
+		Entity *p = params[i];
+		if (p->kind != Entity_Variable || p->Variable.param_value.kind != ParameterValue_Expression) {
+			continue;
+		}
+		if (!escape_is_temp_allocator(p->Variable.param_value.ast_value)) {
+			continue;
+		}
+		// Check whether the caller explicitly supplied this parameter
+		bool passed = false;
+		for_array(j, ce->args) {
+			Ast *arg = ce->args[j];
+			if (arg->kind == Ast_FieldValue) {
+				if (escape_field_index(params, arg->FieldValue.field) == i) {
+					passed = true;
+					break;
+				}
+			} else if (j == i) {
+				passed = true;
+				break;
+			}
+		}
+		if (!passed) {
+			return true;
+		}
+	}
+	return false;
+}
+
+gb_internal bool escape_is_runtime_temp_free_all(Entity *e) {
+	if (e == nullptr || e->kind != Entity_Procedure || e->pkg == nullptr || e->pkg->kind != Package_Runtime) {
+		return false;
+	}
+	return e->token.string == "mem_free_all" || e->token.string == "free_all";
+}
+
+gb_internal bool escape_is_runtime_container_mutator(Entity *e, bool *takes_value) {
+	if (e == nullptr || e->kind != Entity_Procedure || e->pkg == nullptr || e->pkg->kind != Package_Runtime) {
+		return false;
+	}
+	String name = e->token.string;
+	if (name.len == 0) {
+		return false;
+	}
+	switch (name.text[0]) {
+	case 'd':
+		if (name == "delete_dynamic_array" || name == "delete_map") {
+			if (takes_value != nullptr) *takes_value = true;
+			return true;
+		}
+		return false;
+	case 'a':
+		if (name == "append_elem" || name == "append_elems" || name == "append_elem_string" || name == "append_nothing" ||
+		    name == "assign_at_elem" || name == "assign_at_elems" || name == "assign_at_elem_string") {
+			if (takes_value != nullptr) *takes_value = false;
+			return true;
+		}
+		return false;
+	case 'n':
+		if (name == "non_zero_append_elem" || name == "non_zero_append_elems" || name == "non_zero_append_elem_string" ||
+		    name == "non_zero_resize_dynamic_array" || name == "non_zero_reserve_dynamic_array") {
+			if (takes_value != nullptr) *takes_value = false;
+			return true;
+		}
+		return false;
+	case 'r':
+		if (name == "resize_dynamic_array" || name == "reserve_dynamic_array" || name == "reserve_map") {
+			if (takes_value != nullptr) *takes_value = false;
+			return true;
+		}
+		return false;
+	case 's':
+		if (name == "shrink_dynamic_array" || name == "shrink_map") {
+			if (takes_value != nullptr) *takes_value = false;
+			return true;
+		}
+		return false;
+	case 'i':
+		if (name == "inject_at_elem" || name == "inject_at_elems" || name == "inject_at_elem_string") {
+			if (takes_value != nullptr) *takes_value = false;
+			return true;
+		}
+		return false;
+	}
+	return false;
+}
+
+gb_internal void escape_invalidate_container(EscapeAnalysis *ea, EscapeValue const &container_ptr, Ast *site) {
+	if (!ea->has_owned_ref || ea->state.facts.count == 0) {
+		return;
+	}
+	for (EscapeValueFact const &cf : container_ptr) {
+		EscapeOrigin const &co = cf.origin;
+		if (co.kind == EscapeOrigin_Local || co.kind == EscapeOrigin_Temp || co.kind == EscapeOrigin_Owned) {
+			EscapePath prefix = escape_path_concat(co.path, escape_path_of(EscapeStep_AnyElement));
+			for (EscapeFact &f : ea->state.facts) {
+				if (f.origin.kind == EscapeOrigin_Owned &&
+				    escape_eq(f.origin.obj, co.obj) &&
+				    escape_path_has_prefix(f.origin.path, prefix)) {
+					f.origin.kind = EscapeOrigin_Invalidated;
+					f.origin.site = site;
+					ea->has_invalidated = true;
+				}
+			}
+		} else if (co.kind == EscapeOrigin_Param) {
+			for (EscapeFact &f : ea->state.facts) {
+				if (f.origin.kind == EscapeOrigin_ParamLoad &&
+				    escape_eq(f.origin.obj, co.obj) &&
+				    (co.path.count > 0 ? escape_path_has_prefix(f.origin.path, co.path) : f.origin.path.count == 0)) {
+					f.origin.kind = EscapeOrigin_Invalidated;
+					f.origin.site = site;
+					ea->has_invalidated = true;
+				}
+			}
+		}
+	}
+}
+
+gb_internal void escape_invalidate_temp_alloc(EscapeAnalysis *ea, Ast *site) {
+	if (!ea->has_temp_alloc) {
+		return;
+	}
+	for (EscapeFact &f : ea->state.facts) {
+		if (f.origin.kind == EscapeOrigin_TempAlloc) {
+			f.origin.kind = EscapeOrigin_TempFreed;
+			f.origin.site = site;
+			ea->has_invalidated = true;
+		}
+	}
+}
+
+gb_internal void escape_check_invalidated(EscapeAnalysis *ea, Ast *node, EscapeValue const &ptr) {
+	if (!ea->has_invalidated) {
+		return;
+	}
+	for (EscapeValueFact const &f : ptr) {
+		if (f.origin.kind == EscapeOrigin_Invalidated) {
+			gbString str = escape_expr_to_string(node);
+			escape_report(ea, node, make_string_c(str), f.origin, EscapeReport_Invalidated);
+			gb_string_free(str);
+			return;
+		}
+		if (f.origin.kind == EscapeOrigin_TempFreed) {
+			gbString str = escape_expr_to_string(node);
+			escape_report(ea, node, make_string_c(str), f.origin, EscapeReport_TempFreeUse);
+			gb_string_free(str);
+			return;
+		}
+	}
+}
+
+gb_internal void escape_tag_temp_alloc_results(EscapeAnalysis *ea, Ast *call, TypeProc *pt, Array<EscapeValue> *results) {
+	if (pt == nullptr || pt->results == nullptr || pt->result_count == 0) {
+		return;
+	}
+	if (results->count == 0) {
+		*results = array_make<EscapeValue>(temporary_allocator(), pt->result_count);
+		for (EscapeValue &r : *results) {
+			r = escape_value();
+		}
+	}
+	EscapeOrigin origin = {EscapeOrigin_TempAlloc, false, {nullptr, call}, {}, call};
+	for (isize i = 0; i < pt->result_count; i++) {
+		Type *rt = pt->results->Tuple.variables[i]->type;
+		if (escape_type_has_pointers(rt)) {
+			escape_value_add(&(*results)[i], {}, origin);
+			ea->has_temp_alloc = true;
+		}
+	}
+}
+
 gb_internal Array<EscapeValue> escape_call(EscapeAnalysis *ea, Ast *call) {
 	ast_node(ce, CallExpr, call);
 
@@ -3478,6 +3734,11 @@ gb_internal Array<EscapeValue> escape_call(EscapeAnalysis *ea, Ast *call) {
 		dc = escape_deferred_call(ea, call, e);
 	}
 
+	bool container_takes_value = false;
+	bool is_container_mutator = ea->has_owned_ref && escape_is_runtime_container_mutator(e, &container_takes_value);
+	bool is_temp_free_all = ea->has_temp_alloc && escape_is_runtime_temp_free_all(e) && escape_call_uses_temp_allocator(call, pt);
+	bool uses_temp_alloc = !is_temp_free_all && pt != nullptr && pt->result_count > 0 && escape_call_uses_temp_allocator(call, pt);
+
 	if (flows.count == 0 && dc == nullptr) {
 		for (Ast *arg : ce->args) {
 			if (arg->kind == Ast_FieldValue) {
@@ -3490,6 +3751,17 @@ gb_internal Array<EscapeValue> escape_call(EscapeAnalysis *ea, Ast *call) {
 			} else {
 				escape_visit_exits(ea, arg);
 			}
+		}
+		if (is_container_mutator && ce->args.count > 0) {
+			Ast *arg0 = ce->args[0]->kind == Ast_FieldValue ? ce->args[0]->FieldValue.value : ce->args[0];
+			EscapeValue cptr = container_takes_value ? escape_addr(ea, arg0) : escape_as_pointer(escape_expr(ea, arg0));
+			escape_invalidate_container(ea, cptr, call);
+		}
+		if (is_temp_free_all) {
+			escape_invalidate_temp_alloc(ea, call);
+		} else if (uses_temp_alloc) {
+			escape_tag_temp_alloc_results(ea, call, pt, &results);
+			return results;
 		}
 		return {};
 	}
@@ -3582,6 +3854,16 @@ gb_internal Array<EscapeValue> escape_call(EscapeAnalysis *ea, Ast *call) {
 	escape_call_flows(ea, call, nullptr, pt, flows, args, types, given, &results);
 	if (dc != nullptr) {
 		escape_defer_call(ea, dc, pt, args, types, given, results);
+	}
+	if (is_container_mutator && ce->args.count > 0) {
+		Ast *arg0 = ce->args[0]->kind == Ast_FieldValue ? ce->args[0]->FieldValue.value : ce->args[0];
+		EscapeValue cptr = container_takes_value ? escape_addr(ea, arg0) : escape_as_pointer(escape_expr(ea, arg0));
+		escape_invalidate_container(ea, cptr, call);
+	}
+	if (is_temp_free_all) {
+		escape_invalidate_temp_alloc(ea, call);
+	} else if (uses_temp_alloc) {
+		escape_tag_temp_alloc_results(ea, call, pt, &results);
 	}
 	return results;
 }
@@ -3728,7 +4010,9 @@ gb_internal EscapeValue escape_expr(EscapeAnalysis *ea, Ast *expr) {
 			break;
 		}
 		if (is_type_pointer(se->expr->tav.type)) {
-			return escape_load(ea, escape_pointer_offset(escape_expr(ea, se->expr), path), tav.type);
+			EscapeValue ptr = escape_expr(ea, se->expr);
+			escape_check_invalidated(ea, se->expr, ptr);
+			return escape_load(ea, escape_pointer_offset(ptr, path), tav.type);
 		}
 		return escape_value_project(escape_expr(ea, se->expr), path);
 	case_end;
@@ -3749,20 +4033,27 @@ gb_internal EscapeValue escape_expr(EscapeAnalysis *ea, Ast *expr) {
 		case Type_Slice:
 		case Type_MultiPointer: {
 			EscapeValue ptr = escape_elems_of(ea, ie->expr);
+			escape_check_invalidated(ea, ie->expr, ptr);
 			escape_visit_exits(ea, ie->index);
 			return escape_load(ea, ptr, tav.type);
 		}
 		}
 	case_end;
 
-	case_ast_node(de, DerefExpr, expr);
-		return escape_load(ea, escape_expr(ea, de->expr), tav.type);
+	case_ast_node(de, DerefExpr, expr); {
+		EscapeValue ptr = escape_expr(ea, de->expr);
+		escape_check_invalidated(ea, de->expr, ptr);
+		return escape_load(ea, ptr, tav.type);
+	}
 	case_end;
 
-	case_ast_node(se, SliceExpr, expr);
+	case_ast_node(se, SliceExpr, expr); {
 		escape_visit_exits(ea, se->low);
 		escape_visit_exits(ea, se->high);
-		return escape_elems_of(ea, se->expr);
+		EscapeValue ptr = escape_elems_of(ea, se->expr);
+		escape_check_invalidated(ea, se->expr, ptr);
+		return ptr;
+	}
 	case_end;
 
 	case_ast_node(ce, CallExpr, expr);
@@ -4081,6 +4372,34 @@ gb_internal void escape_report_emit(EscapeReport const &r) {
 	case EscapeReport_UninitRead:
 		error(ast_token(node), "Reading '%.*s' before anything is stored in it", LIT(expr_str));
 		return;
+	case EscapeReport_Invalidated: {
+		if (o.site != nullptr) {
+			gbString site_str = escape_expr_to_string(o.site);
+			warning(ast_token(node), "'%.*s' may have been invalidated by '%s' at %s, which can reallocate or free its container",
+			        LIT(expr_str), site_str, token_pos_to_string(ast_token(o.site).pos));
+			gb_string_free(site_str);
+		} else {
+			warning(ast_token(node), "'%.*s' may have been invalidated by a container mutation", LIT(expr_str));
+		}
+		return;
+	}
+	case EscapeReport_TempFreeUse: {
+		if (o.site != nullptr) {
+			warning(ast_token(node), "'%.*s' refers to memory from 'context.temp_allocator' freed at %s",
+			        LIT(expr_str), token_pos_to_string(ast_token(o.site).pos));
+		} else {
+			warning(ast_token(node), "'%.*s' refers to memory from 'context.temp_allocator' after 'free_all'", LIT(expr_str));
+		}
+		return;
+	}
+	case EscapeReport_TempGlobal: {
+		warning(ast_token(node), "'%.*s' stores memory from 'context.temp_allocator' in a global variable, which may outlive 'free_all(context.temp_allocator)'", LIT(expr_str));
+		if (o.site != nullptr && !escape_site_shown(node, o.site)) {
+			error_line("\tThe temporary allocation is made at %s\n", token_pos_to_string(ast_token(o.site).pos));
+		}
+		error_line("\tSuggestion: Clone it with a longer-lived allocator, or clear it before the procedure returns\n");
+		return;
+	}
 	default:
 		GB_PANIC("Unhandled EscapeReportKind");
 		break;
@@ -4131,7 +4450,7 @@ gb_internal void escape_report_emit(EscapeReport const &r) {
 	}
 }
 
-gb_internal void escape_report(EscapeAnalysis *ea, Ast *node, String expr_str, EscapeOrigin const &o, EscapeReportKind kind, String held={}, bool self_ref=false) {
+gb_internal void escape_report(EscapeAnalysis *ea, Ast *node, String expr_str, EscapeOrigin const &o, EscapeReportKind kind, String held, bool self_ref) {
 	if (ea->muted || (kind != EscapeReport_Return && global_ignore_warnings())) {
 		return;
 	}
@@ -4248,6 +4567,11 @@ gb_internal bool escape_flow_from(TypeProc *pt, EscapeOrigin const &o, EscapeFlo
 	switch (o.kind) {
 	case EscapeOrigin_Param:     flow->kind = EscapeFlow_Value; break;
 	case EscapeOrigin_ParamLoad: flow->kind = EscapeFlow_Load;  break;
+	case EscapeOrigin_TempAlloc:
+		flow->kind       = EscapeFlow_TempAlloc;
+		flow->param      = -1;
+		flow->param_path = {};
+		return true;
 	default:
 		return false;
 	}
@@ -4355,11 +4679,21 @@ gb_internal void escape_exit(EscapeAnalysis *ea, Ast *node, Slice<Ast *> const &
 			gbString str = escape_expr_to_string(s.node);
 			escape_report(ea, s.node, make_string_c(str), o, kind);
 			gb_string_free(str);
+		} else if (s.dest.kind == EscapeOrigin_Outer && s.dest.obj.entity != nullptr &&
+		           (s.dest.obj.entity->Variable.is_global || (s.dest.obj.entity->flags & EntityFlag_Static) != 0) &&
+		           s.origin.kind == EscapeOrigin_TempAlloc && s.node != nullptr && s.node->kind != Ast_CallExpr &&
+		           escape_type_has_pointers(s.node->tav.type)) {
+			gbString str = escape_expr_to_string(s.node);
+			escape_report(ea, s.node, make_string_c(str), s.origin, EscapeReport_TempGlobal);
+			gb_string_free(str);
 		}
 
 		// what of the caller's memory it stores, and where, for the callers
 		EscapeFlow flow = {};
 		if (!escape_flow_from(ea->pt, s.origin, &flow)) {
+			continue;
+		}
+		if (flow.kind == EscapeFlow_TempAlloc) {
 			continue;
 		}
 		switch (s.dest.kind) {
@@ -4488,7 +4822,15 @@ gb_internal void escape_store(EscapeAnalysis *ea, Ast *lhs, EscapeValue const &v
 	}
 
 	// it is taken to replace what each place it may store to held
-	escape_store_through(ea, lhs, escape_addr(ea, lhs), v, EscapeUpdate_Replace);
+	if (ea->has_owned_ref && lhs->kind == Ast_IndexExpr) {
+		Type *bt = base_type(lhs->IndexExpr.expr->tav.type);
+		if (bt != nullptr && bt->kind == Type_Map) {
+			escape_invalidate_container(ea, escape_addr(ea, lhs->IndexExpr.expr), lhs);
+		}
+	}
+	EscapeValue dst = escape_addr(ea, lhs);
+	escape_check_invalidated(ea, lhs, dst);
+	escape_store_through(ea, lhs, dst, v, EscapeUpdate_Replace);
 }
 
 // whether a store to the location replaces an earlier one: one within where it stores, not in memory reached through
@@ -5159,6 +5501,15 @@ gb_internal void escape_stmt(EscapeAnalysis *ea, Ast *node) {
 			escape_nil_store(ea, as->lhs[0], nullptr);
 			escape_visit_exits(ea, as->lhs[0]);
 			escape_visit_exits(ea, as->rhs[0]);
+			if (ea->has_owned_ref) {
+				Ast *lhs0 = unparen_expr(as->lhs[0]);
+				if (lhs0 != nullptr && lhs0->kind == Ast_IndexExpr) {
+					Type *bt = base_type(lhs0->IndexExpr.expr->tav.type);
+					if (bt != nullptr && bt->kind == Type_Map) {
+						escape_invalidate_container(ea, escape_addr(ea, lhs0->IndexExpr.expr), lhs0);
+					}
+				}
+			}
 			break;
 		}
 		auto nil_paths = array_make<Array<EscapePath> >(temporary_allocator(), 0, 0);
@@ -5185,6 +5536,15 @@ gb_internal void escape_stmt(EscapeAnalysis *ea, Ast *node) {
 					escape_store(ea, as->lhs[i], values[i]);
 				} else {
 					escape_visit_exits(ea, as->lhs[i]);
+					if (ea->has_owned_ref) {
+						Ast *lhs_i = unparen_expr(as->lhs[i]);
+						if (lhs_i != nullptr && lhs_i->kind == Ast_IndexExpr) {
+							Type *bt = base_type(lhs_i->IndexExpr.expr->tav.type);
+							if (bt != nullptr && bt->kind == Type_Map) {
+								escape_invalidate_container(ea, escape_addr(ea, lhs_i->IndexExpr.expr), lhs_i);
+							}
+						}
+					}
 				}
 			}
 		} else {
