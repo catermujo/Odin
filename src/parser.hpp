@@ -869,6 +869,7 @@ AST_KIND(_DeclEnd,   "", bool) \
 		Slice<Ast *> names;         \
 		Ast *        type;          \
 		Ast *        default_value; \
+		Ast *        guarded_by;    \
 		Token        tag;           \
 		u32              flags;     \
 		CommentGroup *   docs;      \
