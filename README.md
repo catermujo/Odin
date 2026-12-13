@@ -14,6 +14,8 @@ This fork carries language extensions, correctness fixes, and platform support f
 - `#trigger_location` adds use and import locations to compile-time `#assert` and `#panic` diagnostics.
 - File-level `#+when` conditions can use package constants and imported constants.
 - A `#scope_exit` registers cleanup. Use `.explicit` with an enclosing `if`, `for`, or `with` scope. Use `.implicit` for the current scope.
+- Escape analysis warns on pointers or slices invalidated by reallocating or freeing their `[dynamic]T` or `map` container, and on `context.temp_allocator` allocations stored in globals or used after `free_all(context.temp_allocator)`.
+- `@(guarded_by=mutex)` on globals and `#guarded_by(mutex)` on struct fields check that the named mutex is held on reads and writes using `@(synchronizes=...)` tracking.
 
 ## Platform support
 

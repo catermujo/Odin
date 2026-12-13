@@ -973,6 +973,40 @@ gb_internal void check_struct_type(CheckerContext *ctx, Type *struct_type, Ast *
 		struct_type->Struct.has_errors.store(error_thread_count() != errors_before);
 		check_struct_fields(ctx, node, &struct_type->Struct.fields, &struct_type->Struct.tags, st->fields, min_field_count, struct_type, context);
 
+		if (st->fields.count > 0) {
+			isize field_idx = 0;
+			for (Ast *fl : st->fields) {
+				ast_node(f, Field, fl);
+				isize n = f->names.count > 0 ? f->names.count : 1;
+				if (f->guarded_by != nullptr) {
+					Ast *gexpr = unparen_expr(f->guarded_by);
+					Entity *guard = nullptr;
+					if (gexpr != nullptr && gexpr->kind == Ast_Ident) {
+						String gname = gexpr->Ident.token.string;
+						for (Entity *sf : struct_type->Struct.fields) {
+							if (sf->token.string == gname) {
+								guard = sf;
+								break;
+							}
+						}
+						if (guard == nullptr) {
+							guard = scope_lookup(ctx->scope, gexpr->Ident.interned, gexpr->Ident.hash);
+						}
+					}
+					if (guard == nullptr || guard->kind != Entity_Variable) {
+						error(f->guarded_by, "Invalid #guarded_by target; expected a sibling struct field or mutex variable");
+					} else {
+						for (isize k = 0; k < n && field_idx + k < struct_type->Struct.fields.count; k++) {
+							Entity *fe = struct_type->Struct.fields[field_idx + k];
+							fe->Variable.guarded_by = guard;
+							per_thread_array_add(&ctx->info->guarded_entities_queue, fe);
+						}
+					}
+				}
+				field_idx += n;
+			}
+		}
+
 		if (st->is_simple) {
 			bool success = true;
 			for (Entity *f : struct_type->Struct.fields) {

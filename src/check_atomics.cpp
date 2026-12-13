@@ -173,6 +173,9 @@ struct AtomicEffect {
 struct AtomicScan {
 	Array<AtomicAt>   reads;  // plain reads and writes of what is accessed atomically
 	Array<AtomicAt>   writes;
+	Array<AtomicAt>   guarded_reads;
+	Array<AtomicAt>   guarded_writes;
+	bool              check_guarded;
 	Array<AtomicSync> syncs;
 
 	PtrMap<Ast *, AtomicPlace> *places; // NULL when not used
@@ -193,6 +196,7 @@ struct AtomicCallers {
 
 gb_global PtrMap<Entity *, AtomicUses> atomic_uses;
 gb_global PtrMap<DeclInfo *, Slice<AtomicEffect> > atomic_effects; // with -vet-atomic-access
+gb_global bool atomic_has_guarded;
 
 
 gb_internal void check_atomic_scan        (AtomicScan *s, Ast *node, bool addr);
@@ -812,8 +816,13 @@ gb_internal void check_atomic_scan(AtomicScan *s, Ast *node, bool addr) {
 	case Ast_IndexExpr:
 		if (!addr) {
 			Entity *e = check_atomic_location(node);
-			if (e != nullptr && map_get(&atomic_uses, e) != nullptr) {
-				array_add(&s->reads, AtomicAt{node, slice_from_array(array_clone(temporary_allocator(), s->arms))});
+			if (e != nullptr) {
+				if (map_get(&atomic_uses, e) != nullptr) {
+					array_add(&s->reads, AtomicAt{node, slice_from_array(array_clone(temporary_allocator(), s->arms))});
+				}
+				if (s->check_guarded && e->kind == Entity_Variable && e->Variable.guarded_by != nullptr) {
+					array_add(&s->guarded_reads, AtomicAt{node, slice_from_array(array_clone(temporary_allocator(), s->arms))});
+				}
 			}
 		}
 		break;
@@ -1011,13 +1020,14 @@ gb_internal void check_atomic_scan(AtomicScan *s, Ast *node, bool addr) {
 		}
 		for (Ast *lhs : as->lhs) {
 			check_atomic_scan(s, lhs, as->op.kind == Token_Eq);
-			if (as->op.kind != Token_Eq) {
-				continue;
-			}
-
 			Entity *e = check_atomic_location(lhs);
-			if (e != nullptr && map_get(&atomic_uses, e) != nullptr) {
-				array_add(&s->writes, AtomicAt{lhs, slice_from_array(array_clone(temporary_allocator(), s->arms))});
+			if (e != nullptr) {
+				if (as->op.kind == Token_Eq && map_get(&atomic_uses, e) != nullptr) {
+					array_add(&s->writes, AtomicAt{lhs, slice_from_array(array_clone(temporary_allocator(), s->arms))});
+				}
+				if (s->check_guarded && e->kind == Entity_Variable && e->Variable.guarded_by != nullptr) {
+					array_add(&s->guarded_writes, AtomicAt{lhs, slice_from_array(array_clone(temporary_allocator(), s->arms))});
+				}
 			}
 		}
 		if (as->op.kind == Token_Eq && as->rhs.count == 1 && as->lhs.count == 2 && is_blank_ident(as->lhs[1])) {
@@ -1286,48 +1296,132 @@ gb_internal void check_atomic_infer(PtrSet<DeclInfo *> *inferring, DeclInfo *dec
 	map_set(&atomic_effects, decl, slice_from_array(effects));
 }
 
+gb_internal bool check_atomic_guard_held(Array<AtomicSync> const &syncs, AtomicAt const &access, AtomicObject const &guard, bool write) {
+	TokenPos pos = ast_token(access.node).pos;
+	for (AtomicSync const &a : syncs) {
+		if (a.deferred || (write && a.shared) || !check_atomic_encloses(a.arms, access.arms)) {
+			continue;
+		}
+		if (!check_atomic_order_acquires(a.order) || !check_atomic_may_be_same_object(a.object, guard)) {
+			continue;
+		}
+		TokenPos at = ast_token(a.call).pos;
+		if (token_pos_cmp(at, pos) >= 0) {
+			continue;
+		}
+		bool undone = false;
+		for (AtomicSync const &r : syncs) {
+			TokenPos rt = ast_token(r.call).pos;
+			undone |= !r.deferred && check_atomic_encloses(r.arms, access.arms) &&
+			          token_pos_cmp(at, rt) < 0 && token_pos_cmp(rt, pos) < 0 &&
+			          check_atomic_order_releases(r.order) && check_atomic_may_be_same_object(a.object, r.object);
+		}
+		if (!undone) {
+			return true;
+		}
+	}
+	return false;
+}
+
+gb_internal AtomicObject check_atomic_guard_object(Ast *node, Entity *guard, bool *skip) {
+	if (guard->Variable.is_global || (guard->flags & EntityFlag_Static) != 0) {
+		return AtomicObject{guard, {}};
+	}
+	Ast *x = unparen_expr(node);
+	if (x != nullptr && x->kind == Ast_SelectorExpr) {
+		AtomicObject recv = check_atomic_object(x->SelectorExpr.expr);
+		if (recv.root != nullptr) {
+			bool is_local_value = !recv.root->Variable.is_global &&
+			                      (recv.root->flags & (EntityFlag_Static|EntityFlag_Param)) == 0 &&
+			                      !is_type_pointer(recv.root->type);
+			if (is_local_value) {
+				*skip = true;
+				return {};
+			}
+			return AtomicObject{recv.root, concatenate3_strings(temporary_allocator(), recv.path, str_lit("."), guard->token.string)};
+		}
+	}
+	return {};
+}
+
 gb_internal void check_atomic_bodies(ProcInfo **procs, isize count) {
 	TEMPORARY_ALLOCATOR_GUARD();
 	for (isize i = 0; i < count; i++) {
 		ProcInfo *pi = procs[i];
 		Ast *body = pi->body;
-		if (body == nullptr || !ast_file_analysis(body->file(), AnalysisFlag_Atomic) || (ast_file_vet_flags(body->file()) & VetFlag_AtomicAccess) == 0) {
+		if (body == nullptr || !ast_file_analysis(body->file(), AnalysisFlag_Atomic)) {
+			continue;
+		}
+		bool vet_access = (ast_file_vet_flags(body->file()) & VetFlag_AtomicAccess) != 0;
+		if (!vet_access && !atomic_has_guarded) {
 			continue;
 		}
 		AtomicScan s = {};
-		s.reads  = array_make<AtomicAt>  (temporary_allocator(), 0, 0);
-		s.writes = array_make<AtomicAt>  (temporary_allocator(), 0, 0);
-		s.syncs  = array_make<AtomicSync>(temporary_allocator(), 0, 0);
-		s.arms   = array_make<AtomicArm> (temporary_allocator(), 0, 0);
+		s.reads          = array_make<AtomicAt>  (temporary_allocator(), 0, 0);
+		s.writes         = array_make<AtomicAt>  (temporary_allocator(), 0, 0);
+		s.guarded_reads  = array_make<AtomicAt>  (temporary_allocator(), 0, 0);
+		s.guarded_writes = array_make<AtomicAt>  (temporary_allocator(), 0, 0);
+		s.check_guarded  = atomic_has_guarded;
+		s.syncs          = array_make<AtomicSync>(temporary_allocator(), 0, 0);
+		s.arms           = array_make<AtomicArm> (temporary_allocator(), 0, 0);
 		check_atomic_scan(&s, body, false);
-		if (s.reads.count == 0 && s.writes.count == 0) {
+		if ((!vet_access || (s.reads.count == 0 && s.writes.count == 0)) &&
+		    s.guarded_reads.count == 0 && s.guarded_writes.count == 0) {
 			continue;
 		}
 
 		ErrorInstantiations prev_instantiations = global_error_context.instantiations;
 		global_error_context.instantiations = {pi->generated_from_polymorphic ? pi : pi->poly_parent, nullptr};
-		for (AtomicAt const &at : s.writes) {
-			if (check_atomic_synchronized(s.syncs, at, true)) {
+		if (vet_access) {
+			for (AtomicAt const &at : s.writes) {
+				if (check_atomic_synchronized(s.syncs, at, true)) {
+					continue;
+				}
+				Ast *write = at.node;
+				AtomicUses *uses = map_get(&atomic_uses, check_atomic_location(write));
+				ERROR_BLOCK();
+				gbString str = expr_to_string(write);
+				error(write, "'%s' is written plainly, but it is accessed atomically, e.g. at %s", str, token_pos_to_string(ast_token(uses->first).pos));
+				error_line("\tSuggestion: Write it with 'atomic_store_explicit(&%s, ..., .Relaxed)', or take a lock around it\n", str);
+				gb_string_free(str);
+			}
+			for (AtomicAt const &at : s.reads) {
+				if (check_atomic_synchronized(s.syncs, at, false)) {
+					continue;
+				}
+				Ast *read = at.node;
+				AtomicUses *uses = map_get(&atomic_uses, check_atomic_location(read));
+				ERROR_BLOCK();
+				gbString str = expr_to_string(read);
+				error(read, "'%s' is read plainly, but it is accessed atomically, e.g. at %s", str, token_pos_to_string(ast_token(uses->first).pos));
+				error_line("\tSuggestion: Read it with 'atomic_load_explicit(&%s, .Relaxed)', or take a lock around it\n", str);
+				gb_string_free(str);
+			}
+		}
+		for (AtomicAt const &at : s.guarded_writes) {
+			Entity *loc = check_atomic_location(at.node);
+			Entity *guard = loc->Variable.guarded_by;
+			bool skip = false;
+			AtomicObject guard_obj = check_atomic_guard_object(at.node, guard, &skip);
+			if (skip || check_atomic_guard_held(s.syncs, at, guard_obj, true)) {
 				continue;
 			}
-			Ast *write = at.node;
-			AtomicUses *uses = map_get(&atomic_uses, check_atomic_location(write));
 			ERROR_BLOCK();
-			gbString str = expr_to_string(write);
-			error(write, "'%s' is written plainly, but it is accessed atomically, e.g. at %s", str, token_pos_to_string(ast_token(uses->first).pos));
-			error_line("\tSuggestion: Write it with 'atomic_store_explicit(&%s, ..., .Relaxed)', or take a lock around it\n", str);
+			gbString str = expr_to_string(at.node);
+			warning(at.node, "'%s' is written without holding its guard '%.*s'", str, LIT(guard->token.string));
 			gb_string_free(str);
 		}
-		for (AtomicAt const &at : s.reads) {
-			if (check_atomic_synchronized(s.syncs, at, false)) {
+		for (AtomicAt const &at : s.guarded_reads) {
+			Entity *loc = check_atomic_location(at.node);
+			Entity *guard = loc->Variable.guarded_by;
+			bool skip = false;
+			AtomicObject guard_obj = check_atomic_guard_object(at.node, guard, &skip);
+			if (skip || check_atomic_guard_held(s.syncs, at, guard_obj, false)) {
 				continue;
 			}
-			Ast *read = at.node;
-			AtomicUses *uses = map_get(&atomic_uses, check_atomic_location(read));
 			ERROR_BLOCK();
-			gbString str = expr_to_string(read);
-			error(read, "'%s' is read plainly, but it is accessed atomically, e.g. at %s", str, token_pos_to_string(ast_token(uses->first).pos));
-			error_line("\tSuggestion: Read it with 'atomic_load_explicit(&%s, .Relaxed)', or take a lock around it\n", str);
+			gbString str = expr_to_string(at.node);
+			warning(at.node, "'%s' is read without holding its guard '%.*s'", str, LIT(guard->token.string));
 			gb_string_free(str);
 		}
 		global_error_context.instantiations = prev_instantiations;
@@ -1908,12 +2002,35 @@ gb_internal void check_atomics(Checker *c) {
 		}
 	}
 
+	auto guarded = array_make<Entity *>(heap_allocator());
+	defer (array_free(&guarded));
+	per_thread_array_gather(&c->info.guarded_entities_queue, &guarded);
+	atomic_has_guarded = false;
+	for (Entity *ge : guarded) {
+		if (ge->Variable.guarded_by == nullptr && ge->Variable.guarded_by_expr != nullptr) {
+			Ast *gexpr = unparen_expr(ge->Variable.guarded_by_expr);
+			Entity *guard = nullptr;
+			if (gexpr != nullptr && gexpr->kind == Ast_Ident && ge->scope != nullptr) {
+				guard = scope_lookup(ge->scope, gexpr->Ident.interned, gexpr->Ident.hash);
+			}
+			if (guard == nullptr || guard->kind != Entity_Variable) {
+				error(ge->Variable.guarded_by_expr, "Invalid @(guarded_by=...) target; expected a mutex variable");
+			} else {
+				ge->Variable.guarded_by = guard;
+			}
+		}
+		if (ge->Variable.guarded_by != nullptr) {
+			atomic_has_guarded = true;
+		}
+	}
+	defer (atomic_has_guarded = false);
+
 	bool vetted = (build_context.vet_flags & VetFlag_AtomicAccess) != 0;
 	for (auto const &entry : c->info.files) {
 		AstFile *f = entry.value;
 		vetted |= f->vet_flags_set && (f->vet_flags & VetFlag_AtomicAccess) != 0;
 	}
-	if (!vetted || atomic_uses.count == 0) {
+	if ((!vetted || atomic_uses.count == 0) && !atomic_has_guarded) {
 		return;
 	}
 

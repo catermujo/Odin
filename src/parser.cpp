@@ -5333,6 +5333,26 @@ gb_internal bool check_procedure_name_list(Array<Ast *> const &names) {
 	return any_polymorphic_names;
 }
 
+gb_internal Ast *parse_field_guarded_by(AstFile *f, u32 allowed_flags) {
+	if (f->curr_token.kind != Token_Hash) {
+		return nullptr;
+	}
+	Token next = peek_token(f);
+	if (next.kind != Token_Ident || next.string != "guarded_by") {
+		return nullptr;
+	}
+	advance_token(f);
+	Token dir_tok = advance_token(f);
+	expect_token_after(f, Token_OpenParen, "#guarded_by");
+	Ast *guarded_by = parse_expr(f, false);
+	expect_token_after(f, Token_CloseParen, "#guarded_by");
+	if ((allowed_flags & FieldFlag_Tags) == 0) {
+		syntax_error(dir_tok, "#guarded_by is only allowed on struct fields");
+		return nullptr;
+	}
+	return guarded_by;
+}
+
 gb_internal Ast *parse_field_list(AstFile *f, isize *name_count_, u32 allowed_flags, TokenKind follow, bool allow_default_parameters, bool allow_typeid_token) {
 	bool prev_allow_newline = f->allow_newline;
 	defer (f->allow_newline = prev_allow_newline);
@@ -5415,6 +5435,7 @@ gb_internal Ast *parse_field_list(AstFile *f, isize *name_count_, u32 allowed_fl
 
 	Ast *type = nullptr;
 	Ast *default_value = nullptr;
+	Ast *guarded_by = nullptr;
 	Token tag = {};
 
 	expect_token_after(f, Token_Colon, "field list");
@@ -5461,16 +5482,21 @@ gb_internal Ast *parse_field_list(AstFile *f, isize *name_count_, u32 allowed_fl
 	}
 
 	if (type != nullptr && default_value == nullptr) {
+		guarded_by = parse_field_guarded_by(f, allowed_flags);
 		if (f->curr_token.kind == Token_String) {
 			tag = expect_token(f, Token_String);
 			if ((allowed_flags & FieldFlag_Tags) == 0) {
 				syntax_error(tag, "Field tags are only allowed within structures");
 			}
 		}
+		if (guarded_by == nullptr) {
+			guarded_by = parse_field_guarded_by(f, allowed_flags);
+		}
 	}
 
 	bool more_fields = allow_field_separator(f);
 	Ast *param = ast_field(f, names, type, default_value, set_flags, tag, docs, f->line_comment);
+	param->Field.guarded_by = guarded_by;
 	array_add(&params, param);
 
 	if (!more_fields) {
@@ -5535,18 +5561,24 @@ gb_internal Ast *parse_field_list(AstFile *f, isize *name_count_, u32 allowed_fl
 			syntax_error(f->curr_token, "Extra parameter after ellipsis without a default value");
 		}
 
+		Ast *guarded_by = nullptr;
 		if (type != nullptr && default_value == nullptr) {
+			guarded_by = parse_field_guarded_by(f, allowed_flags);
 			if (f->curr_token.kind == Token_String) {
 				tag = expect_token(f, Token_String);
 				if ((allowed_flags & FieldFlag_Tags) == 0) {
 					syntax_error(tag, "Field tags are only allowed within structures");
 				}
 			}
+			if (guarded_by == nullptr) {
+				guarded_by = parse_field_guarded_by(f, allowed_flags);
+			}
 		}
 
 
 		bool ok = allow_field_separator(f);
 		Ast *param = ast_field(f, names, type, default_value, set_flags, tag, docs, f->line_comment);
+		param->Field.guarded_by = guarded_by;
 		array_add(&params, param);
 
 		if (!ok) {

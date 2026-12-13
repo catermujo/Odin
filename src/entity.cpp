@@ -293,6 +293,8 @@ struct Entity {
 			bool       is_foreign;
 			bool       is_export;
 			bool       is_global;
+			Entity *   guarded_by;      // mutex guarding this global or struct field
+			Ast *      guarded_by_expr; // unresolved @(guarded_by=...) expression on globals
 			bool       is_rodata;
 		} Variable;
 		struct {

@@ -729,6 +729,17 @@ else
 	exit 1
 fi
 
+SAFETY_OUT=$($ODIN check ../test_issue_safety_checks -no-entry-point $COMMON_CHECK 2>&1 >/dev/null)
+if [[ $(grep -c "Warning:" <<< "$SAFETY_OUT") -eq 15 &&
+      $(grep -c "may have been invalidated by" <<< "$SAFETY_OUT") -eq 7 &&
+      $(grep -c "context.temp_allocator" <<< "$SAFETY_OUT") -eq 3 &&
+      $(grep -c "without holding its guard" <<< "$SAFETY_OUT") -eq 5 ]]; then
+	echo "SUCCESSFUL 1/1"
+else
+	echo "SUCCESSFUL 0/1"
+	exit 1
+fi
+
 $ODIN test ../test_issue_type_info_variant_shim $COMMON -ignore-warnings
 if [[ $($ODIN check ../test_issue_type_info_variant_shim -no-entry-point $COMMON_CHECK 2>&1 >/dev/null | grep -c "Warning:") -eq 11 ]]; then
 	echo "SUCCESSFUL 1/1"
