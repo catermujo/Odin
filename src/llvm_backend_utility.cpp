@@ -2749,8 +2749,8 @@ gb_internal void lb_set_wasm_procedure_import_attributes(LLVMValueRef value, Ent
 		return;
 	}
 	String module_name = str_lit("env");
-	if (entity->Procedure.foreign_library != nullptr) {
-		Entity *foreign_library = entity->Procedure.foreign_library;
+	if (entity_procedure_cold(entity)->foreign_library != nullptr) {
+		Entity *foreign_library = entity_procedure_cold(entity)->foreign_library;
 		GB_ASSERT(foreign_library->kind == Entity_LibraryName);
 		GB_ASSERT(foreign_library->LibraryName.paths.count == 1);
 
@@ -3449,7 +3449,7 @@ gb_internal lbValue lb_handle_objc_auto_send(lbProcedure *p, Ast *expr, Slice<lb
 	Entity *objc_method_ent = entity_of_node(ce->proc);
 	GB_ASSERT(objc_method_ent != nullptr);
 	GB_ASSERT(objc_method_ent->kind == Entity_Procedure);
-	GB_ASSERT(objc_method_ent->Procedure.objc_selector_name.len > 0);
+	GB_ASSERT(entity_procedure_cold(objc_method_ent)->objc_selector_name.len > 0);
 
 	auto &proc = proc_type->Proc;
 	GB_ASSERT(proc.param_count >= 2);
@@ -3487,7 +3487,7 @@ gb_internal lbValue lb_handle_objc_auto_send(lbProcedure *p, Ast *expr, Slice<lb
 			id = p_objc_super.addr;
 		}
 	} else {
-		Entity *objc_class = objc_method_ent->Procedure.objc_class;
+		Entity *objc_class = entity_procedure_cold(objc_method_ent)->objc_class;
 		Ast *proc_expr = unparen_expr(ce->proc);
 		// NOTE(bill): `pkg.Foo_alloc()` is also a selector expression, but its lhs is a package rather than a type
 		if (proc_expr->kind == Ast_SelectorExpr && proc_expr->SelectorExpr.expr->tav.mode == Addressing_Type) {
@@ -3514,7 +3514,7 @@ gb_internal lbValue lb_handle_objc_auto_send(lbProcedure *p, Ast *expr, Slice<lb
 		arg_offset = 0;
 	}
 
-	lbValue sel = lb_addr_load(p, lb_handle_objc_find_or_register_selector(p, objc_method_ent->Procedure.objc_selector_name));
+	lbValue sel = lb_addr_load(p, lb_handle_objc_find_or_register_selector(p, entity_procedure_cold(objc_method_ent)->objc_selector_name));
 
 	auto args = array_make<lbValue>(permanent_allocator(), 0, arg_values.count + 2 - arg_offset);
 

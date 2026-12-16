@@ -417,7 +417,7 @@ gb_internal lbProcedure *lb_create_procedure(lbModule *m, Entity *entity, bool i
 	}
 
 	if (p->is_foreign) {
-		lb_add_foreign_library_path(p->module, entity->Procedure.foreign_library);
+		lb_add_foreign_library_path(p->module, entity_procedure_cold(entity)->foreign_library);
 	}
 
 	LLVMTypeRef func_type = lb_get_procedure_raw_type(m, p->type);
@@ -533,7 +533,7 @@ gb_internal lbProcedure *lb_create_procedure(lbModule *m, Entity *entity, bool i
 			// then it is very likely it is required by LLVM and thus cannot have internal linkage
 			if (entity->pkg != nullptr && entity->pkg->kind == Package_Runtime && p->body != nullptr) {
 				GB_ASSERT(entity->kind == Entity_Procedure);
-				String link_name = entity->Procedure.link_name;
+				String link_name = entity_procedure_cold(entity)->link_name;
 				if (entity->flags & EntityFlag_CustomLinkName &&
 					link_name != "") {
 					if (string_starts_with(link_name, str_lit("__"))) {
@@ -550,8 +550,8 @@ gb_internal lbProcedure *lb_create_procedure(lbModule *m, Entity *entity, bool i
 		lb_set_wasm_procedure_import_attributes(p->value, entity, p->name);
 	}
 
-	if (entity->Procedure.link_section.len > 0) {
-		LLVMSetSection(p->value, alloc_cstring(permanent_allocator(), entity->Procedure.link_section));
+	if (entity_procedure_cold(entity)->link_section.len > 0) {
+		LLVMSetSection(p->value, alloc_cstring(permanent_allocator(), entity_procedure_cold(entity)->link_section));
 	}
 
 	lbFunctionType *ft = p->abi_function_type;
@@ -1086,10 +1086,11 @@ gb_internal void lb_begin_procedure_body(lbProcedure *p) {
 					// IMPORTANT NOTE(bill): REALLY, don't even bother!!!!!!
 					lbAddr res = lb_add_local(p, e->type, e);
 
-					if (e->Variable.param_value.kind != ParameterValue_Invalid) {
-						GB_ASSERT(e->Variable.param_value.kind != ParameterValue_Location);
-						GB_ASSERT(e->Variable.param_value.kind != ParameterValue_Expression);
-						lbValue c = lb_handle_param_value(p, e->type, e->Variable.param_value, nullptr, nullptr);
+					ParameterValue pv = entity_variable_param_value(e);
+					if (pv.kind != ParameterValue_Invalid) {
+						GB_ASSERT(pv.kind != ParameterValue_Location);
+						GB_ASSERT(pv.kind != ParameterValue_Expression);
+						lbValue c = lb_handle_param_value(p, e->type, pv, nullptr, nullptr);
 						lb_addr_store(p, res, c);
 					}
 
@@ -2980,8 +2981,8 @@ gb_internal lbValue lb_emit_call(lbProcedure *p, lbValue value, Array<lbValue> c
 	if (found != nullptr) {
 		Entity *e = *found;
 		if (e != nullptr && entity_has_deferred_procedure(e)) {
-			DeferredProcedureKind kind = e->Procedure.deferred_procedure.kind;
-			Entity *deferred_entity = e->Procedure.deferred_procedure.entity;
+			DeferredProcedureKind kind = entity_procedure_cold(e)->deferred_procedure.kind;
+			Entity *deferred_entity = entity_procedure_cold(e)->deferred_procedure.entity;
 			lbValue deferred = lb_find_procedure_value_from_entity(p->module, deferred_entity);
 
 
@@ -7257,7 +7258,7 @@ gb_internal lbValue lb_build_call_expr_internal(lbProcedure *p, Ast *expr, lbVal
 					args[arg_index] = lb_const_nil(p->module, e->type);
 					break;
 				case Entity_Variable:
-					args[arg_index] = lb_handle_param_value(p, e->type, e->Variable.param_value, pt, expr);
+					args[arg_index] = lb_handle_param_value(p, e->type, entity_variable_param_value(e), pt, expr);
 					break;
 
 				case Entity_Constant:

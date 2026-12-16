@@ -178,7 +178,7 @@ gb_internal u16 asm_decl_resolve_flag_bit(AsmCtx *asm_ctx, AsmTemplateEntityDecl
 
 template <typename AsmCtx>
 gb_internal void asm_cfg_populate_decls(AsmCtx *asm_ctx, AsmCfg *cfg, Entity *entity) {
-	auto const &decls = entity->AsmTemplate.decls;
+	auto const &decls = entity->AsmTemplate->decls;
 	cfg->universe_pm = 0;
 	if (decls.count > 64) {
 		// NOTE(bill): check_asm_cfg_analyse will err on this since this is exceed the maximum number of declarations
@@ -329,7 +329,7 @@ gb_internal void check_asm_cfg_report_undef_reg(AsmCtx *asm_ctx, AsmCfg *cfg, En
 		}
 	}
 
-	auto const &decls = tmpl_entity->AsmTemplate.decls;
+	auto const &decls = tmpl_entity->AsmTemplate->decls;
 	for_array(i, decls) {
 		auto const &ed = decls[i];
 		if (cfg->decl_pin_bit[i] != bit) {
@@ -416,7 +416,7 @@ gb_internal AsmDefs asm_cfg_block_out(AsmCfg *cfg, AsmBlock const &b, AsmDefs de
 template <typename AsmCtx>
 gb_internal void check_asm_cfg_analyse(AsmCtx *asm_ctx, AsmCfg *cfg, Entity *entity) {
 	GB_ASSERT(entity->kind == Entity_AsmTemplate);
-	auto *ate = &entity->AsmTemplate;
+	auto *ate = entity->AsmTemplate;
 	auto const &decls     = ate->decls;
 	bool        diverging = ate->proc_type->Proc.diverging;
 
@@ -736,13 +736,13 @@ gb_internal void check_asm_cfg_liveness(AsmCtx *asm_ctx, AsmCfg *cfg, Entity *en
 
 	u16 exit_live   = asm_stack_pointer_bit(asm_ctx);
 	u16 output_regs = 0;
-	for_array(i, entity->AsmTemplate.decls) {
-		if (entity->AsmTemplate.decls[i].param_group == AsmTemplateEntityDeclParamGroup_Output) {
+	for_array(i, entity->AsmTemplate->decls) {
+		if (entity->AsmTemplate->decls[i].param_group == AsmTemplateEntityDeclParamGroup_Output) {
 			output_regs |= cfg->decl_pin_bit[i]; // pinned/view-inherited output reg, if any
 		}
 	}
 	exit_live |= output_regs;
-	for (String const &reg : entity->AsmTemplate.clobber_registers_set) {
+	for (String const &reg : entity->AsmTemplate->clobber_registers_set) {
 		exit_live |= asm_ctx->clobber_bit_for_reg_name(reg);
 	}
 

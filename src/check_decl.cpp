@@ -659,7 +659,7 @@ gb_internal void check_type_decl(CheckerContext *ctx, Entity *e, Ast *init_expr,
 		check_decl_attributes(ctx, decl->attributes, type_decl_attribute, &ac);
 		check_blank_decl_attributes(e, decl, &ac);
 
-		e->deprecated_message = ac.deprecated_message;
+		entity_set_deprecated_message(e, ac.deprecated_message);
 
 		if (e->kind == Entity_TypeName && ac.objc_class != "") {
 
@@ -787,8 +787,13 @@ gb_internal void check_const_decl(CheckerContext *ctx, Entity *e, Ast *type_expr
 		Entity *entity = check_entity_from_ident_or_selector(ctx, init, false);
 		if (entity == nullptr && init->kind == Ast_CallExpr) {
 			Entity *callee = check_entity_from_ident_or_selector(ctx, init->CallExpr.proc, false);
-			if (callee != nullptr && callee->state == EntityState_Unresolved) {
-				check_entity_decl(ctx, callee, decl_info_of_entity(callee), nullptr);
+			if (callee != nullptr) {
+				EntityState callee_state = callee->state.load();
+				if (callee_state == EntityState_Unresolved) {
+					check_entity_decl(ctx, callee, decl_info_of_entity(callee), nullptr);
+				} else if (callee_state == EntityState_InProgress) {
+					wait_for_entity(callee);
+				}
 			}
 			// Publish the type alias before its constructor arguments can refer back to it.
 			if (callee != nullptr && callee->kind == Entity_TypeName && base_type(callee->type) != nullptr &&
@@ -1136,12 +1141,12 @@ gb_internal Entity *init_entity_foreign_library(CheckerContext *ctx, Entity *e) 
 
 	switch (e->kind) {
 	case Entity_Procedure:
-		ident = e->Procedure.foreign_library_ident;
-		foreign_library = &e->Procedure.foreign_library;
+		ident = entity_procedure_cold(e)->foreign_library_ident;
+		foreign_library = &entity_procedure_cold_mut(e)->foreign_library;
 		break;
 	case Entity_Variable:
-		ident = e->Variable.foreign_library_ident;
-		foreign_library = &e->Variable.foreign_library;
+		ident = entity_variable_cold(e)->foreign_library_ident;
+		foreign_library = &entity_variable_cold_mut(e)->foreign_library;
 		break;
 	default:
 		return nullptr;
@@ -1263,8 +1268,8 @@ gb_internal void check_objc_methods(CheckerContext *ctx, Entity *e, AttributeCon
 			bool has_body = e->decl_info->proc_lit->ProcLit.body != nullptr;
 			e->Procedure.is_objc_impl_or_import = implement || !has_body;
 			e->Procedure.is_objc_class_method   = ac.objc_is_class_method;
-			e->Procedure.objc_selector_name     = objc_selector;
-			e->Procedure.objc_class             = tn;
+			entity_procedure_cold_mut(e)->objc_selector_name     = objc_selector;
+			entity_procedure_cold_mut(e)->objc_class             = tn;
 
 			auto &proc = e->type->Proc;
 			Type *first_param = proc.param_count > 0 ? proc.params->Tuple.variables[0]->type : t_untyped_nil;
@@ -1516,7 +1521,7 @@ gb_internal void check_link_name_uses(Checker *c) {
 gb_internal void check_foreign_procedure(CheckerContext *ctx, Entity *e, DeclInfo *d) {
 	GB_ASSERT(e != nullptr);
 	GB_ASSERT(e->kind == Entity_Procedure);
-	add_link_name_use(ctx->info, e->Procedure.link_name, e, d, LinkNameUse_ForeignProcedure);
+	add_link_name_use(ctx->info, entity_procedure_cold(e)->link_name, e, d, LinkNameUse_ForeignProcedure);
 }
 
 gb_internal bool proc_type_ast_has_results(Ast *proc_type_node) {
@@ -1553,7 +1558,7 @@ gb_internal void check_proc_decl(CheckerContext *ctx, Entity *e, DeclInfo *d) {
 	ctx->scope->procedure_entity = e;
 
 	TypeProc *pt = &proc_type->Proc;
-	AttributeContext ac = make_attribute_context(e->Procedure.link_prefix, e->Procedure.link_suffix);
+	AttributeContext ac = make_attribute_context(entity_procedure_cold(e)->link_prefix, entity_procedure_cold(e)->link_suffix);
 	AstFile *file = e->token.pos.file_id ? global_files[e->token.pos.file_id] : nullptr;
 	ac.fast_math_flags = ast_file_fast_math_flags(file);
 	if (d != nullptr) {
@@ -1771,11 +1776,17 @@ gb_internal void check_proc_decl(CheckerContext *ctx, Entity *e, DeclInfo *d) {
 	e->Procedure.no_sanitize_thread  = ac.no_sanitize_thread;
 	e->Procedure.no_warn_excessive_inlining = ac.no_warn_excessive_inlining;
 
-	e->Procedure.fast_math_flags = ac.fast_math_flags;
+	if (ac.fast_math_flags != 0) {
+		entity_procedure_cold_mut(e)->fast_math_flags = ac.fast_math_flags;
+	}
 
-	e->Procedure.futex = cast(ProcedureFutex)ac.futex;
-	e->Procedure.synchronizes        = ac.synchronizes;
-	e->Procedure.synchronizes_shared = ac.synchronizes_shared;
+	if (ac.futex != ProcedureFutex_None) {
+		entity_procedure_cold_mut(e)->futex = cast(ProcedureFutex)ac.futex;
+	}
+	if (ac.synchronizes != 0 || ac.synchronizes_shared) {
+		entity_procedure_cold_mut(e)->synchronizes        = ac.synchronizes;
+		entity_procedure_cold_mut(e)->synchronizes_shared = ac.synchronizes_shared;
+	}
 	if (ac.futex == ProcedureFutex_None && ac.futex_parameter.len != 0) {
 		error(e->token, "@(futex_parameter) can only be used with @(futex)");
 	}
@@ -1786,7 +1797,7 @@ gb_internal void check_proc_decl(CheckerContext *ctx, Entity *e, DeclInfo *d) {
 				Entity *v = pt->params->Tuple.variables[i];
 				if (ac.futex_parameter.len == 0 || v->token.string == ac.futex_parameter) {
 					param = v;
-					e->Procedure.futex_parameter = cast(i32)i;
+					entity_procedure_cold_mut(e)->futex_parameter = cast(i32)i;
 					break;
 				}
 			}
@@ -1798,12 +1809,12 @@ gb_internal void check_proc_decl(CheckerContext *ctx, Entity *e, DeclInfo *d) {
 		}
 	}
 
-	e->deprecated_message = ac.deprecated_message;
-	e->warning_message = ac.warning_message;
+	entity_set_deprecated_message(e, ac.deprecated_message);
+	entity_set_warning_message(e, ac.warning_message);
 	ac.link_name = handle_link_name(ctx, e->token, ac.link_name, ac.link_prefix, ac.link_suffix);
 
 	if (ac.link_section.len > 0) {
-		e->Procedure.link_section = ac.link_section;
+		entity_procedure_cold_mut(e)->link_section = ac.link_section;
 	}
 
 	if (ac.has_disabled_proc) {
@@ -1939,7 +1950,7 @@ gb_internal void check_proc_decl(CheckerContext *ctx, Entity *e, DeclInfo *d) {
 
 	if (ac.link_name.len > 0) {
 		String ln = ac.link_name;
-		e->Procedure.link_name = ln;
+		entity_procedure_cold_mut(e)->link_name = ln;
 		if (ln == "memcpy" ||
 		    ln == "memmove" ||
 		    ln == "mem_copy" ||
@@ -1949,19 +1960,19 @@ gb_internal void check_proc_decl(CheckerContext *ctx, Entity *e, DeclInfo *d) {
 	}
 
 	if (ac.deferred_procedure.entity != nullptr) {
-		e->Procedure.deferred_procedure = ac.deferred_procedure;
+		entity_procedure_cold_mut(e)->deferred_procedure = ac.deferred_procedure;
 		mpsc_enqueue(&ctx->checker->procs_with_deferred_to_check, e);
 	}
 
 	if (is_foreign) {
 		String name = e->token.string;
-		if (e->Procedure.link_name.len > 0) {
-			name = e->Procedure.link_name;
+		if (entity_procedure_cold(e)->link_name.len > 0) {
+			name = entity_procedure_cold(e)->link_name;
 		}
 		Entity *foreign_library = init_entity_foreign_library(ctx, e);
 		e->Procedure.is_foreign = true;
-		e->Procedure.link_name = name;
-		e->Procedure.foreign_library = foreign_library;
+		entity_procedure_cold_mut(e)->link_name = name;
+		entity_procedure_cold_mut(e)->foreign_library = foreign_library;
 
 		if (is_arch_wasm() && foreign_library != nullptr) {
 			// NOTE(bill): this must be delayed because the foreign import paths might not be evaluated yet until much later
@@ -1971,15 +1982,15 @@ gb_internal void check_proc_decl(CheckerContext *ctx, Entity *e, DeclInfo *d) {
 		}
 	} else {
 		String name = e->token.string;
-		if (e->Procedure.link_name.len > 0) {
-			name = e->Procedure.link_name;
+		if (entity_procedure_cold(e)->link_name.len > 0) {
+			name = entity_procedure_cold(e)->link_name;
 		}
-		if (e->Procedure.link_name.len > 0 || is_export) {
+		if (entity_procedure_cold(e)->link_name.len > 0 || is_export) {
 			add_link_name_use(ctx->info, name, e, d, LinkNameUse_Procedure);
 		}
 	}
 	
-	if (e->Procedure.link_name.len > 0 ) {
+	if (entity_procedure_cold(e)->link_name.len > 0 ) {
 		e->flags |= EntityFlag_CustomLinkName;
 	}
 }
@@ -2002,7 +2013,7 @@ gb_internal void check_global_variable_decl(CheckerContext *ctx, Entity *e, Ast 
 	}
 	e->flags |= EntityFlag_Visited;
 
-	AttributeContext ac = make_attribute_context(e->Variable.link_prefix, e->Variable.link_suffix);
+	AttributeContext ac = make_attribute_context(entity_variable_cold(e)->link_prefix, entity_variable_cold(e)->link_suffix);
 	ac.init_expr_list_count = init_expr != nullptr ? 1 : 0;
 
 	DeclInfo *decl = decl_info_of_entity(e);
@@ -2027,9 +2038,13 @@ gb_internal void check_global_variable_decl(CheckerContext *ctx, Entity *e, Ast 
 	}
 
 
-	e->Variable.thread_local_model = ac.thread_local_model;
+	if (ac.thread_local_model.len > 0) {
+		entity_variable_cold_mut(e)->thread_local_model = ac.thread_local_model;
+	}
 	e->Variable.is_export = ac.is_export;
-	e->Variable.custom_align = ac.align;
+	if (ac.align != 0) {
+		entity_variable_cold_mut(e)->custom_align = ac.align;
+	}
 	e->flags &= ~EntityFlag_Static;
 	if (ac.is_static) {
 		error(e->token, "@(static) is not supported for global variables, nor required");
@@ -2038,18 +2053,18 @@ gb_internal void check_global_variable_decl(CheckerContext *ctx, Entity *e, Ast 
 		e->Variable.is_rodata = true;
 	}
 	if (ac.guarded_by != nullptr) {
-		e->Variable.guarded_by_expr = ac.guarded_by;
+		entity_variable_cold_mut(e)->guarded_by_expr = ac.guarded_by;
 		per_thread_array_add(&ctx->info->guarded_entities_queue, e);
 	}
 	ac.link_name = handle_link_name(ctx, e->token, ac.link_name, ac.link_prefix, ac.link_suffix);
 
-	if (is_arch_wasm() && e->Variable.thread_local_model.len != 0) {
-		e->Variable.thread_local_model.len = 0;
+	if (is_arch_wasm() && entity_variable_cold(e)->thread_local_model.len != 0) {
+		entity_variable_cold_mut(e)->thread_local_model.len = 0;
 		// NOTE(bill): ignore this message for the time being
 		// error(e->token, "@(thread_local) is not supported for this target platform");
 	}
-	if(build_context.no_thread_local) {
-		e->Variable.thread_local_model.len = 0;
+	if(build_context.no_thread_local && e->Variable.cold != nullptr) {
+		e->Variable.cold->thread_local_model.len = 0;
 	}
 
 	String context_name = str_lit("variable declaration");
@@ -2088,7 +2103,7 @@ gb_internal void check_global_variable_decl(CheckerContext *ctx, Entity *e, Ast 
 			error(e->token, "A foreign variable declaration cannot have a default value");
 		}
 		init_entity_foreign_library(ctx, e);
-		if (is_arch_wasm() && e->Variable.foreign_library != nullptr) {
+		if (is_arch_wasm() && entity_variable_cold(e)->foreign_library != nullptr) {
 			error(e->token, "A foreign variable declaration can not be scoped to a module and must be declared in a 'foreign {' (without a library) block");
 		}
 		if (checker_global_variable_timing_state.enabled) {
@@ -2096,10 +2111,10 @@ gb_internal void check_global_variable_decl(CheckerContext *ctx, Entity *e, Ast 
 		}
 	}
 	if (ac.link_name.len > 0) {
-		e->Variable.link_name = ac.link_name;
+		entity_variable_cold_mut(e)->link_name = ac.link_name;
 	}
 	if (ac.link_section.len > 0) {
-		e->Variable.link_section = ac.link_section;
+		entity_variable_cold_mut(e)->link_section = ac.link_section;
 	}
 
 	if (e->Variable.is_foreign || e->Variable.is_export) {
@@ -2108,8 +2123,8 @@ gb_internal void check_global_variable_decl(CheckerContext *ctx, Entity *e, Ast 
 			start = time_stamp_time_now();
 		}
 		String name = e->token.string;
-		if (e->Variable.link_name.len > 0) {
-			name = e->Variable.link_name;
+		if (entity_variable_cold(e)->link_name.len > 0) {
+			name = entity_variable_cold(e)->link_name;
 		}
 
 		add_link_name_use(ctx->info, name, e, decl, LinkNameUse_Variable);
@@ -2118,7 +2133,7 @@ gb_internal void check_global_variable_decl(CheckerContext *ctx, Entity *e, Ast 
 		}
 	}
 	
-	if (e->Variable.link_name.len > 0) {
+	if (entity_variable_cold(e)->link_name.len > 0) {
 		e->flags |= EntityFlag_CustomLinkName;
 	}
 	if (checker_global_variable_timing_state.enabled && foreign_and_links_ticks > 0) {

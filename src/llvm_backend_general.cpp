@@ -310,6 +310,15 @@ struct lbInstanceSize {
 };
 
 gb_internal void lb_split_instances_into_modules(lbGenerator *gen, Checker *c, PtrMap<AstFile *, i64> *file_sizes, i64 share, bool do_threading) {
+	// Only split non-polymorphic procedures under optimizing builds (-o:size/-o:speed/-o:aggressive)
+	// where single-module optimization passes create long-pole stragglers (e.g. core:image/jpeg).
+	// Dev builds (-o:none/-o:minimal) keep module count low to avoid extra LLVMContext/TargetMachine RAM.
+	bool split_regular_procs = build_context.optimization_level >= OptimizationLevel_Size;
+	i64 proc_share = split_regular_procs ? gb_min(share, cast(i64)(96 * 1024)) : share;
+	if (proc_share < 1) {
+		proc_share = 1;
+	}
+
 	PtrMap<lbModule *, i64> module_sizes = {};
 	map_init(&module_sizes);
 	defer (map_destroy(&module_sizes));
@@ -340,8 +349,11 @@ gb_internal void lb_split_instances_into_modules(lbGenerator *gen, Checker *c, P
 	defer (array_free(&modules));
 
 	for (Entity *e : gen->info->entities) {
-		if (e->kind != Entity_Procedure || !e->Procedure.generated_from_polymorphic || e->file == nullptr ||
+		if (e->kind != Entity_Procedure || e->Procedure.is_foreign || e->file == nullptr ||
 		    e->min_dep_count.load(std::memory_order_relaxed) == 0) {
+			continue;
+		}
+		if (!split_regular_procs && !e->Procedure.generated_from_polymorphic) {
 			continue;
 		}
 		if (e->scope == nullptr || (e->scope->flags & ScopeFlag_File) == 0) {
@@ -351,9 +363,13 @@ gb_internal void lb_split_instances_into_modules(lbGenerator *gen, Checker *c, P
 		if (d == nullptr || d->proc_lit == nullptr || d->proc_lit->kind != Ast_ProcLit || d->proc_lit->ProcLit.body == nullptr) {
 			continue;
 		}
+		// Keep #force_inline procedures in their home module so intra-module inlining still works.
+		if (d->proc_lit->ProcLit.inlining == ProcInlining_inline) {
+			continue;
+		}
 		lbModule *m = lb_module_of_file(gen, e->file);
 		i64 *total = map_get(&module_sizes, m);
-		if (total == nullptr || *total <= share + share/2) {
+		if (total == nullptr || *total <= proc_share + proc_share/2) {
 			continue;
 		}
 		Ast *body = d->proc_lit->ProcLit.body;
@@ -372,13 +388,20 @@ gb_internal void lb_split_instances_into_modules(lbGenerator *gen, Checker *c, P
 	for_array(i, modules) {
 		lbModule *m = modules[i];
 		auto &list = instances[i];
+		if (list.count < 2) {
+			continue;
+		}
 		i64 total = *map_get(&module_sizes, m);
 		i64 instances_size = 0;
 		for (auto const &inst : list) {
 			instances_size += inst.size;
 		}
 
-		isize part_count = cast(isize)((total + share - 1) / share);
+		isize part_count = cast(isize)((total + proc_share - 1) / proc_share);
+		part_count = gb_min(part_count, list.count);
+		if (split_regular_procs) {
+			part_count = gb_min(part_count, cast(isize)4);
+		}
 		if (part_count < 2) {
 			continue;
 		}
@@ -3046,7 +3069,7 @@ gb_internal String lb_local_proc_name(lbModule *m, DeclInfo *decl) {
 	Entity *e = decl->entity.load();
 	if (e != nullptr && !e->Procedure.is_anonymous) {
 		// NOTE(bill): parent.name-guid, named by declaration position (and type, for polymorphic instances, which share it)
-		String pd_name = (e->flags & EntityFlag_CustomLinkName) ? e->Procedure.link_name : e->token.string;
+		String pd_name = (e->flags & EntityFlag_CustomLinkName) ? entity_procedure_cold(e)->link_name : e->token.string;
 		isize name_len = prefix.len + 1 + pd_name.len + 1 + 10 + 1 + 16 + 1;
 		char *name_text = gb_alloc_array(permanent_allocator(), char, name_len);
 		i32 guid = e->token.pos.offset;
@@ -3092,9 +3115,9 @@ gb_internal String lb_get_entity_name(lbModule *m, Entity *e) {
 	    lb_enclosing_proc_decl(e->decl_info) != nullptr) {
 		return lb_local_proc_name(m, e->decl_info);
 	}
-	if (e->kind == Entity_Procedure && e->Procedure.link_name.len != 0) {
+	if (e->kind == Entity_Procedure && entity_procedure_cold(e)->link_name.len != 0) {
 		// NOTE: a name given by the checker (e.g. `@(link_name)` or `foreign`), so it is set before code generation
-		return e->Procedure.link_name;
+		return entity_procedure_cold(e)->link_name;
 	}
 
 	String *cached = e->ir_mangled_name.load();
@@ -5144,7 +5167,7 @@ gb_internal lbValue lb_find_value_from_entity(lbModule *m, Entity *e) {
 
 			lb_set_entity_from_other_modules_linkage_correctly(other_module, e, name);
 
-			lb_apply_thread_local_model(g.value, e->Variable.thread_local_model);
+			lb_apply_thread_local_model(g.value, entity_variable_cold(e)->thread_local_model);
 
 			return g;
 		}
@@ -5391,7 +5414,7 @@ gb_internal lbAddr lb_add_local(lbProcedure *p, Type *type, Entity *e, bool zero
 		alignment *= 2; // NOTE(bill): Just in case
 	}
 	if (e != nullptr && e->kind == Entity_Variable) {
-		alignment = gb_max(alignment, cast(unsigned)e->Variable.custom_align);
+		alignment = gb_max(alignment, cast(unsigned)entity_variable_cold(e)->custom_align);
 	}
 
 	LLVMValueRef ptr = llvm_alloca(p, llvm_type, alignment, name);

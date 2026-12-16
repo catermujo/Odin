@@ -2623,7 +2623,7 @@ gb_internal void check_value_decl_stmt(CheckerContext *ctx, Ast *node, u32 mod_f
 				if (fl != nullptr) {
 					GB_ASSERT(fl->kind == Ast_Ident);
 					entity->Variable.is_foreign = true;
-					entity->Variable.foreign_library_ident = fl;
+					entity_variable_cold_mut(entity)->foreign_library_ident = fl;
 				}
 			} else {
 				TokenPos pos = found->token.pos;
@@ -2706,9 +2706,13 @@ gb_internal void check_value_decl_stmt(CheckerContext *ctx, Ast *node, u32 mod_f
 		ac.link_name = handle_link_name(ctx, e->token, ac.link_name, ac.link_prefix, ac.link_suffix);
 
 		if (ac.link_name.len > 0) {
-			e->Variable.link_name = ac.link_name;
+			if (ac.link_name.len > 0) {
+				entity_variable_cold_mut(e)->link_name = ac.link_name;
+			}
 		}
-		e->Variable.custom_align = ac.align;
+		if (ac.align != 0) {
+			entity_variable_cold_mut(e)->custom_align = ac.align;
+		}
 
 		e->flags &= ~EntityFlag_Static;
 		if (ac.is_static) {
@@ -2740,7 +2744,9 @@ gb_internal void check_value_decl_stmt(CheckerContext *ctx, Ast *node, u32 mod_f
 				}
 			}
 			if (!build_context.no_thread_local) {
-				e->Variable.thread_local_model = ac.thread_local_model;
+				if (ac.thread_local_model.len > 0) {
+					entity_variable_cold_mut(e)->thread_local_model = ac.thread_local_model;
+				}
 			}
 		}
 
@@ -2768,8 +2774,8 @@ gb_internal void check_value_decl_stmt(CheckerContext *ctx, Ast *node, u32 mod_f
 			}
 
 			String name = e->token.string;
-			if (e->Variable.link_name.len > 0) {
-				name = e->Variable.link_name;
+			if (entity_variable_cold(e)->link_name.len > 0) {
+				name = entity_variable_cold(e)->link_name;
 			}
 
 			if (vd->values.count > 0) {

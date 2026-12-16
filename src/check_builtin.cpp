@@ -2355,7 +2355,7 @@ gb_internal i64 check_atomic_address_alignment(Ast *x) {
 	case_ast_node(i, Ident, x);
 		Entity *e = entity_of_node(x);
 		if (e != nullptr && e->kind == Entity_Variable) {
-			return gb_max(type_align_of(e->type), e->Variable.custom_align);
+			return gb_max(type_align_of(e->type), entity_variable_cold(e)->custom_align);
 		}
 	case_end;
 

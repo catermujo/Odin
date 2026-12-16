@@ -1110,9 +1110,9 @@ gb_internal void global_graph_walk_entity(GlobalGraphWalk *w, Entity *e, DeclInf
 	global_graph_walk(w, d->init_expr);
 	global_graph_walk_attribute_values(w, d->attributes);
 	if (e->kind == Entity_Procedure) {
-		global_graph_walk(w, e->Procedure.foreign_library_ident);
+		global_graph_walk(w, entity_procedure_cold(e)->foreign_library_ident);
 	} else if (e->kind == Entity_Variable) {
-		global_graph_walk(w, e->Variable.foreign_library_ident);
+		global_graph_walk(w, entity_variable_cold(e)->foreign_library_ident);
 	}
 }
 

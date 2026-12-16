@@ -183,6 +183,7 @@ struct lbModule {
 	char const * module_name;
 	String       file_stem;
 	String       object_path; // where object generation put its object file, see lb_object_cache_emit
+	String       cache_path;  // pre-pass object cache path when ODIN_OBJECT_CACHE is enabled
 
 	NamedMetaDataKind metadata_kinds[5];
 	isize metadata_kind_count;
@@ -191,6 +192,7 @@ struct lbModule {
 	i32 split_part;
 	bool is_debug_types_module;
 	bool is_non_empty; // Cached before object generation so LLVM modules/contexts can be disposed right after emit.
+	bool cache_hit;    // True when pre-pass object cache matched; skips module passes and object generation.
 	MPSCQueue<Type *> debug_homed_types; // the record types this debug types module defines the debug info of
 
 	// This is Set if this module defines type info entries

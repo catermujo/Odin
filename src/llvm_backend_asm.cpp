@@ -41,10 +41,10 @@ struct lbAsmGenerate {
 		this->tmpl_entity = entity;
 		GB_ASSERT(this->tmpl_entity != nullptr);
 		GB_ASSERT(this->tmpl_entity->kind == Entity_AsmTemplate);
-		this->ops = &this->tmpl_entity->AsmTemplate.decls;
+		this->ops = &this->tmpl_entity->AsmTemplate->decls;
 
-		GB_ASSERT(this->tmpl_entity->AsmTemplate.node->kind == Ast_AsmTemplate);
-		this->tmpl_node = &this->tmpl_entity->AsmTemplate.node->AsmTemplate;
+		GB_ASSERT(this->tmpl_entity->AsmTemplate->node->kind == Ast_AsmTemplate);
+		this->tmpl_node = &this->tmpl_entity->AsmTemplate->node->AsmTemplate;
 
 		this->asm_string  = gb_string_make_reserve(heap_allocator(), 256);
 		this->constraints = gb_string_make_reserve(heap_allocator(), 64);
@@ -523,7 +523,7 @@ struct lbAsmGenerate {
 
 		// Explicit register clobbers from #clobber <reg>, deduped against the pinned
 		// scratch clobbers already emitted above.
-		for (String const &reg : tmpl_entity->AsmTemplate.clobber_registers_set) {
+		for (String const &reg : tmpl_entity->AsmTemplate->clobber_registers_set) {
 			if (string_set_exists(&emitted_reg_clobbers, reg)) {
 				continue;
 			}
@@ -533,10 +533,10 @@ struct lbAsmGenerate {
 		}
 
 		// Template-level clobbers derived from #clobber flags / #clobber memory.
-		if (tmpl_entity->AsmTemplate.clobber_flags) {
+		if (tmpl_entity->AsmTemplate->clobber_flags) {
 			this->emit_flags_clobber();
 		}
-		if (tmpl_entity->AsmTemplate.clobber_memory && !memory_clobbered_already) {
+		if (tmpl_entity->AsmTemplate->clobber_memory && !memory_clobbered_already) {
 			sep();
 			raw("~{memory}");
 		}
@@ -560,8 +560,8 @@ struct lbAsmGenerate {
 			fn_ty,
 			asm_string,  cast(size_t)gb_string_length(asm_string),
 			constraints, cast(size_t)gb_string_length(constraints),
-			/*HasSideEffects*/ tmpl_entity->AsmTemplate.is_volatile,
-			/*IsAlignStack*/   tmpl_entity->AsmTemplate.is_align_stack,
+			/*HasSideEffects*/ tmpl_entity->AsmTemplate->is_volatile,
+			/*IsAlignStack*/   tmpl_entity->AsmTemplate->is_align_stack,
 			LLVMInlineAsmDialectATT,
 			/*CanThrow*/       false);
 
