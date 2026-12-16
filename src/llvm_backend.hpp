@@ -189,6 +189,7 @@ struct lbModule {
 	isize metadata_kind_count;
 
 	i64 estimated_cost;
+	i64 post_pass_instruction_count;
 	i32 split_part;
 	bool is_debug_types_module;
 	bool is_non_empty; // Cached before object generation so LLVM modules/contexts can be disposed right after emit.

@@ -363,8 +363,10 @@ gb_internal void lb_split_instances_into_modules(lbGenerator *gen, Checker *c, P
 		if (d == nullptr || d->proc_lit == nullptr || d->proc_lit->kind != Ast_ProcLit || d->proc_lit->ProcLit.body == nullptr) {
 			continue;
 		}
-		// Keep #force_inline procedures in their home module so intra-module inlining still works.
-		if (d->proc_lit->ProcLit.inlining == ProcInlining_inline) {
+		// Keep non-polymorphic #force_inline procedures in their home module so intra-module inlining still works.
+		// Polymorphic #force_inline instances (e.g. core:slice) are called from other packages and must still split
+		// evenly across parts instead of piling up in part 0.
+		if (!e->Procedure.generated_from_polymorphic && d->proc_lit->ProcLit.inlining == ProcInlining_inline) {
 			continue;
 		}
 		lbModule *m = lb_module_of_file(gen, e->file);
@@ -406,7 +408,7 @@ gb_internal void lb_split_instances_into_modules(lbGenerator *gen, Checker *c, P
 		isize part_count = cast(isize)((total + proc_share - 1) / proc_share);
 		bool is_poly_heavy = poly_count >= 64 || (poly_size * 2 >= instances_size && poly_count >= 16);
 		if (is_poly_heavy) {
-			isize poly_parts = (poly_count + 511) / 512;
+			isize poly_parts = (poly_count + 255) / 256;
 			part_count = gb_max(part_count, poly_parts);
 			part_count = gb_min(part_count, cast(isize)16);
 		} else if (split_regular_procs) {
