@@ -74,6 +74,7 @@ struct Thread {
 
 	struct Arena *permanent_arena;
 	struct Arena *temporary_arena;
+	struct Arena *ast_arena;
 
 	alignas(2*GB_CACHE_LINE_SIZE) std::atomic<std::atomic<i32> *> waiting_futex;
 	std::atomic<i32>                waiting_value;

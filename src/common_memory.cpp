@@ -96,12 +96,15 @@ gb_internal isize arena_align_forward_offset(Arena *arena, isize alignment) {
 gb_internal void thread_init_arenas(Thread *t) {
 	t->permanent_arena = gb_alloc_item(heap_allocator(), Arena);
 	t->temporary_arena = gb_alloc_item(heap_allocator(), Arena);
+	t->ast_arena       = gb_alloc_item(heap_allocator(), Arena);
 
 	t->permanent_arena->parent_thread = t;
 	t->temporary_arena->parent_thread = t;
+	t->ast_arena->parent_thread       = t;
 
 	t->permanent_arena->minimum_block_size = DEFAULT_MINIMUM_BLOCK_SIZE;
 	t->temporary_arena->minimum_block_size = DEFAULT_MINIMUM_BLOCK_SIZE;
+	t->ast_arena->minimum_block_size       = DEFAULT_MINIMUM_BLOCK_SIZE;
 }
 
 gb_internal void *arena_alloc(Arena *arena, isize min_size, isize alignment) {
@@ -210,6 +213,9 @@ gb_internal T *arena_alloc_item(Arena *arena) {
 
 
 gb_internal void arena_free_all(Arena *arena) {
+	if (arena == nullptr) {
+		return;
+	}
 	while (arena->curr_block != nullptr) {
 		MemoryBlock *free_block = arena->curr_block;
 		arena->curr_block = free_block->prev;
@@ -554,10 +560,12 @@ gb_internal GB_ALLOCATOR_PROC(arena_allocator_proc) {
 enum ThreadArenaKind : uintptr {
 	ThreadArena_Permanent,
 	ThreadArena_Temporary,
+	ThreadArena_Ast,
 };
 
 gb_global Arena default_permanent_arena = {nullptr, DEFAULT_MINIMUM_BLOCK_SIZE};
 gb_global Arena default_temporary_arena = {nullptr, DEFAULT_MINIMUM_BLOCK_SIZE};
+gb_global Arena default_ast_arena       = {nullptr, DEFAULT_MINIMUM_BLOCK_SIZE};
 
 
 gb_internal Arena *get_arena(ThreadArenaKind kind) {
@@ -565,6 +573,7 @@ gb_internal Arena *get_arena(ThreadArenaKind kind) {
 	switch (kind) {
 	case ThreadArena_Permanent: return t ? t->permanent_arena : &default_permanent_arena;
 	case ThreadArena_Temporary: return t ? t->temporary_arena : &default_temporary_arena;
+	case ThreadArena_Ast:       return t ? t->ast_arena       : &default_ast_arena;
 	}
 	GB_PANIC("INVALID ARENA KIND");
 	return nullptr;
@@ -656,6 +665,10 @@ gb_internal gbAllocator permanent_allocator() {
 
 gb_internal gbAllocator temporary_allocator() {
 	return {thread_arena_allocator_proc, cast(void *)cast(uintptr)ThreadArena_Temporary};
+}
+
+gb_internal gbAllocator ast_arena_allocator() {
+	return {thread_arena_allocator_proc, cast(void *)cast(uintptr)ThreadArena_Ast};
 }
 
 
