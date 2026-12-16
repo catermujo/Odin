@@ -639,8 +639,8 @@ gb_internal void thread_init(ThreadPool *pool, Thread *t, isize idx) {
 	t->posix_handle = 0;
 #endif
 
-	// Size must be a power of 2
-	t->queue.ring = task_ring_init(1 << 14);
+	// Size must be a power of 2; task_ring_grow doubles automatically if a thread's queue fills.
+	t->queue.ring = task_ring_init(1 << 10);
 	t->pool = pool;
 	t->idx = idx;
 

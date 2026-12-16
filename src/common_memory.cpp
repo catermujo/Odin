@@ -70,12 +70,16 @@ struct Arena {
 	Thread *      parent_thread;
 	bool          custom_arena;
 	MemoryBlock * free_block; // 1 warm zeroed block to avoid mmap/munmap churn on temporary arenas
+	isize         maximum_block_size;
 };
 
 enum {
 	DEFAULT_MINIMUM_BLOCK_SIZE         = 8ll*1024ll*1024ll,
-	TEMPORARY_ARENA_MINIMUM_BLOCK_SIZE = 1ll*1024ll*1024ll,
-	AST_ARENA_MINIMUM_BLOCK_SIZE       = 2ll*1024ll*1024ll,
+	PERMANENT_ARENA_INITIAL_BLOCK_SIZE = 1ll*1024ll*1024ll,
+	TEMPORARY_ARENA_INITIAL_BLOCK_SIZE = 512ll*1024ll,
+	TEMPORARY_ARENA_MAXIMUM_BLOCK_SIZE = 1ll*1024ll*1024ll,
+	AST_ARENA_INITIAL_BLOCK_SIZE       = 512ll*1024ll,
+	AST_ARENA_MAXIMUM_BLOCK_SIZE       = 2ll*1024ll*1024ll,
 };
 
 gb_global isize DEFAULT_PAGE_SIZE = 4096;
@@ -107,9 +111,12 @@ gb_internal void thread_init_arenas(Thread *t) {
 	t->temporary_arena->parent_thread = t;
 	t->ast_arena->parent_thread       = t;
 
-	t->permanent_arena->minimum_block_size = DEFAULT_MINIMUM_BLOCK_SIZE;
-	t->temporary_arena->minimum_block_size = TEMPORARY_ARENA_MINIMUM_BLOCK_SIZE;
-	t->ast_arena->minimum_block_size       = AST_ARENA_MINIMUM_BLOCK_SIZE;
+	t->permanent_arena->minimum_block_size = PERMANENT_ARENA_INITIAL_BLOCK_SIZE;
+	t->permanent_arena->maximum_block_size = DEFAULT_MINIMUM_BLOCK_SIZE;
+	t->temporary_arena->minimum_block_size = TEMPORARY_ARENA_INITIAL_BLOCK_SIZE;
+	t->temporary_arena->maximum_block_size = TEMPORARY_ARENA_MAXIMUM_BLOCK_SIZE;
+	t->ast_arena->minimum_block_size       = AST_ARENA_INITIAL_BLOCK_SIZE;
+	t->ast_arena->maximum_block_size       = AST_ARENA_MAXIMUM_BLOCK_SIZE;
 }
 
 gb_internal void *arena_alloc(Arena *arena, isize min_size, isize alignment) {
@@ -133,6 +140,9 @@ gb_internal void *arena_alloc(Arena *arena, isize min_size, isize alignment) {
 			arena->free_block = nullptr;
 		} else {
 			isize block_size = gb_max(size, arena->minimum_block_size);
+			if (arena->maximum_block_size > arena->minimum_block_size) {
+				arena->minimum_block_size = gb_min(arena->minimum_block_size * 2, arena->maximum_block_size);
+			}
 			
 			#if defined(GB_SYSTEM_WINDOWS)
 			bool commit = false;
@@ -173,7 +183,7 @@ struct StaticArena {
 	isize commit_block_size;
 };
 
-enum {STATIC_ARENA_DEFAULT_COMMIT_BLOCK_SIZE = 8<<20};
+enum {STATIC_ARENA_DEFAULT_COMMIT_BLOCK_SIZE = 1<<20};
 
 gb_internal void static_arena_init(StaticArena *arena, isize reserve_size, isize commit_block_size) {
 	GB_ASSERT(gb_is_power_of_two(reserve_size));
@@ -588,9 +598,9 @@ enum ThreadArenaKind : uintptr {
 	ThreadArena_Ast,
 };
 
-gb_global Arena default_permanent_arena = {nullptr, DEFAULT_MINIMUM_BLOCK_SIZE};
-gb_global Arena default_temporary_arena = {nullptr, TEMPORARY_ARENA_MINIMUM_BLOCK_SIZE};
-gb_global Arena default_ast_arena       = {nullptr, AST_ARENA_MINIMUM_BLOCK_SIZE};
+gb_global Arena default_permanent_arena = {nullptr, PERMANENT_ARENA_INITIAL_BLOCK_SIZE};
+gb_global Arena default_temporary_arena = {nullptr, TEMPORARY_ARENA_INITIAL_BLOCK_SIZE};
+gb_global Arena default_ast_arena       = {nullptr, AST_ARENA_INITIAL_BLOCK_SIZE};
 
 
 gb_internal Arena *get_arena(ThreadArenaKind kind) {
