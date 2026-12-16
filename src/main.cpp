@@ -498,6 +498,8 @@ enum BuildFlagKind {
 	BuildFlag_ExportTimingsFile,
 	BuildFlag_ExportDependencies,
 	BuildFlag_ExportDependenciesFile,
+	BuildFlag_ExportImportGraph,
+	BuildFlag_ExportImportGraphFile,
 	BuildFlag_ShowSystemCalls,
 	BuildFlag_ThreadCount,
 	BuildFlag_KeepTempFiles,
@@ -709,6 +711,8 @@ gb_internal bool parse_build_flags(Array<String> args) {
 	add_flag(&build_flags, BuildFlag_ExportTimingsFile,       str_lit("export-timings-file"),       BuildFlagParam_String,  Command__does_check);
 	add_flag(&build_flags, BuildFlag_ExportDependencies,      str_lit("export-dependencies"),       BuildFlagParam_String,  Command__does_build);
 	add_flag(&build_flags, BuildFlag_ExportDependenciesFile,  str_lit("export-dependencies-file"),  BuildFlagParam_String,  Command__does_build);
+	add_flag(&build_flags, BuildFlag_ExportImportGraph,       str_lit("export-import-graph"),       BuildFlagParam_String,  Command__does_check);
+	add_flag(&build_flags, BuildFlag_ExportImportGraphFile,   str_lit("export-import-graph-file"),  BuildFlagParam_String,  Command__does_check);
 	add_flag(&build_flags, BuildFlag_ShowUnused,              str_lit("show-unused"),               BuildFlagParam_None,    Command_check);
 	add_flag(&build_flags, BuildFlag_ShowUnusedWithLocation,  str_lit("show-unused-with-location"), BuildFlagParam_None,    Command_check);
 	add_flag(&build_flags, BuildFlag_ShowSystemCalls,         str_lit("show-system-calls"),         BuildFlagParam_None,    Command_all);
@@ -1147,6 +1151,32 @@ gb_internal bool parse_build_flags(Array<String> args) {
 								build_context.export_dependencies_file = path_to_full_path(heap_allocator(), export_path);
 							} else {
 								gb_printf_err("Invalid -export-dependencies path, got %.*s\n", LIT(export_path));
+								bad_flags = true;
+							}
+
+							break;
+						}
+						case BuildFlag_ExportImportGraph: {
+							GB_ASSERT(value.kind == ExactValue_String);
+
+							if (value.value_string == "json") {
+								build_context.export_import_graph_format = ImportGraphExportJson;
+							} else {
+								gb_printf_err("Invalid export format for -export-import-graph:<string>, got %.*s\n", LIT(value.value_string));
+								gb_printf_err("Valid export formats:\n");
+								gb_printf_err("\tjson\n");
+								bad_flags = true;
+							}
+							break;
+						}
+						case BuildFlag_ExportImportGraphFile: {
+							GB_ASSERT(value.kind == ExactValue_String);
+
+							String export_path = value.value_string;
+							if (is_build_flag_path_valid(export_path)) {
+								build_context.export_import_graph_file = path_to_full_path(heap_allocator(), export_path);
+							} else {
+								gb_printf_err("Invalid -export-import-graph-file path, got %.*s\n", LIT(export_path));
 								bad_flags = true;
 							}
 
@@ -2834,6 +2864,307 @@ gb_internal bool make_escape_path(gbString *s, String path) {
 	return true;
 }
 
+struct ImportGraphExportEdge {
+	AstPackage *from;
+	AstPackage *to;
+	StringSet   symbols;
+};
+
+gb_internal GB_COMPARE_PROC(import_graph_pkg_cmp) {
+	AstPackage *x = *(AstPackage **)a;
+	AstPackage *y = *(AstPackage **)b;
+	return string_compare(x->fullpath, y->fullpath);
+}
+
+gb_internal GB_COMPARE_PROC(import_graph_edge_cmp) {
+	ImportGraphExportEdge *x = *(ImportGraphExportEdge **)a;
+	ImportGraphExportEdge *y = *(ImportGraphExportEdge **)b;
+	int cmp = string_compare(x->from->fullpath, y->from->fullpath);
+	if (cmp != 0) {
+		return cmp;
+	}
+	return string_compare(x->to->fullpath, y->to->fullpath);
+}
+
+gb_internal String import_graph_collection_name(String pkg_path) {
+	String best_name = {};
+	isize best_len = -1;
+	for (LibraryCollections const &coll : library_collections) {
+		if (coll.path.len > best_len && is_path_under_dir(pkg_path, coll.path)) {
+			best_name = coll.name;
+			best_len = coll.path.len;
+		}
+	}
+	return best_name;
+}
+
+gb_internal void import_graph_count_scope_decls(Scope *scope, AstPackage *pkg, PtrSet<Entity *> *seen, isize *total_decls, isize *used_decls) {
+	if (scope == nullptr) {
+		return;
+	}
+	rw_mutex_shared_lock(&scope->mutex);
+	for (auto const &entry : scope->elements) {
+		Entity *e = entry.value;
+		if (e == nullptr || e->pkg != pkg) {
+			continue;
+		}
+		switch (e->kind) {
+		case Entity_ImportName:
+		case Entity_LibraryName:
+		case Entity_Builtin:
+		case Entity_Nil:
+		case Entity_Label:
+			continue;
+		default:
+			break;
+		}
+		if (!ptr_set_update(seen, e)) {
+			*total_decls += 1;
+			if ((e->flags & EntityFlag_Used) != 0 || e->min_dep_count.load(std::memory_order_relaxed) > 0) {
+				*used_decls += 1;
+			}
+		}
+	}
+	rw_mutex_shared_unlock(&scope->mutex);
+}
+
+gb_internal void import_graph_record_decl_deps(AstPackage *from_pkg, DeclInfo *d,
+                                               PtrMap<AstPackage *, isize> *pkg_indices,
+                                               PtrMap<u64, ImportGraphExportEdge *> *edge_map) {
+	if (from_pkg == nullptr || d == nullptr) {
+		return;
+	}
+	isize *from_idx_ptr = map_get(pkg_indices, from_pkg);
+	if (from_idx_ptr == nullptr) {
+		return;
+	}
+	u64 from_hi = cast(u64)(*from_idx_ptr + 1) << 32;
+
+	rw_mutex_shared_lock(&d->deps_mutex);
+	FOR_PTR_SET(dep, d->deps) {
+		if (dep == nullptr) {
+			continue;
+		}
+		while ((dep->flags & EntityFlag_Overridden) && dep->aliased_of != nullptr) {
+			dep = dep->aliased_of;
+		}
+		AstPackage *to_pkg = dep->pkg;
+		if (to_pkg == nullptr || to_pkg == from_pkg || dep->token.string.len == 0) {
+			continue;
+		}
+		isize *to_idx_ptr = map_get(pkg_indices, to_pkg);
+		if (to_idx_ptr == nullptr) {
+			continue;
+		}
+		u64 key = from_hi | cast(u32)(*to_idx_ptr + 1);
+		ImportGraphExportEdge **edge_ptr = map_get(edge_map, key);
+		if (edge_ptr != nullptr && *edge_ptr != nullptr) {
+			string_set_add(&(*edge_ptr)->symbols, dep->token.string);
+		}
+	}
+	rw_mutex_shared_unlock(&d->deps_mutex);
+}
+
+gb_internal void export_import_graph(Checker *c) {
+	GB_ASSERT(build_context.export_import_graph_format != ImportGraphExportUnspecified);
+
+	if (build_context.export_import_graph_file.len <= 0) {
+		gb_printf_err("No import graph file specified with `-export-import-graph-file`\n");
+		exit_with_errors();
+		return;
+	}
+
+	Parser *p = c->parser;
+
+	gbFile f = {};
+	char *file_name = (char *)build_context.export_import_graph_file.text;
+	gbFileError err = gb_file_open_mode(&f, gbFileMode_Write, file_name);
+	if (err != gbFileError_None) {
+		gb_printf_err("Failed to export import graph to: %s\n", file_name);
+		exit_with_errors();
+		return;
+	}
+	defer (gb_file_close(&f));
+
+	auto packages = array_make<AstPackage *>(heap_allocator(), 0, p->packages.count);
+	defer (array_free(&packages));
+
+	String init_package = p->init_fullpath;
+	for (AstPackage *pkg : p->packages) {
+		if (pkg == nullptr) {
+			continue;
+		}
+		array_add(&packages, pkg);
+		if (pkg->kind == Package_Init) {
+			init_package = pkg->fullpath;
+		}
+	}
+	array_sort(packages, import_graph_pkg_cmp);
+
+	PtrMap<AstPackage *, isize> pkg_indices = {};
+	map_init(&pkg_indices, packages.count * 2);
+	defer (map_destroy(&pkg_indices));
+	for_array(i, packages) {
+		map_set(&pkg_indices, packages[i], i);
+	}
+
+	PtrMap<u64, ImportGraphExportEdge *> edge_map = {};
+	map_init(&edge_map, packages.count * 4);
+	defer (map_destroy(&edge_map));
+
+	auto edges = array_make<ImportGraphExportEdge *>(heap_allocator(), 0, packages.count * 2);
+	defer ({
+		for (ImportGraphExportEdge *edge : edges) {
+			string_set_destroy(&edge->symbols);
+			gb_free(heap_allocator(), edge);
+		}
+		array_free(&edges);
+	});
+
+	for_array(from_idx, packages) {
+		AstPackage *from_pkg = packages[from_idx];
+		u64 from_hi = cast(u64)(from_idx + 1) << 32;
+
+		for (AstFile *file : from_pkg->files) {
+			if (file == nullptr || ast_file_is_excluded_by_build_tags(file) || ast_file_has_deferred_build_tags(file)) {
+				continue;
+			}
+			for (Ast *imp : file->imports) {
+				if (imp == nullptr || imp->kind != Ast_ImportDecl) {
+					continue;
+				}
+				AstPackage *to_pkg = imp->ImportDecl.package;
+				if (to_pkg == nullptr) {
+					AstPackage **found = string_map_get(&c->info.packages, imp->ImportDecl.fullpath);
+					if (found != nullptr) {
+						to_pkg = *found;
+					}
+				}
+				if (to_pkg == nullptr || to_pkg == from_pkg) {
+					continue;
+				}
+				isize *to_idx_ptr = map_get(&pkg_indices, to_pkg);
+				if (to_idx_ptr == nullptr) {
+					continue;
+				}
+				u64 key = from_hi | cast(u32)(*to_idx_ptr + 1);
+				if (map_get(&edge_map, key) == nullptr) {
+					ImportGraphExportEdge *edge = gb_alloc_item(heap_allocator(), ImportGraphExportEdge);
+					edge->from = from_pkg;
+					edge->to = to_pkg;
+					string_set_init(&edge->symbols);
+					map_set(&edge_map, key, edge);
+					array_add(&edges, edge);
+				}
+			}
+		}
+	}
+
+	for (AstPackage *pkg : packages) {
+		import_graph_record_decl_deps(pkg, pkg->decl_info, &pkg_indices, &edge_map);
+	}
+	for (Entity *src : c->info.entities) {
+		if (src == nullptr) {
+			continue;
+		}
+		import_graph_record_decl_deps(src->pkg, src->decl_info, &pkg_indices, &edge_map);
+	}
+
+	array_sort(edges, import_graph_edge_cmp);
+
+	gbString out = gb_string_make(heap_allocator(), "");
+	defer (gb_string_free(out));
+
+	out = gb_string_appendc(out, "{\n");
+	out = gb_string_appendc(out, "\t\"version\": 1,\n");
+	out = gb_string_appendc(out, "\t\"init_package\": ");
+	json_escape_string(&out, init_package);
+	out = gb_string_appendc(out, ",\n");
+
+	out = gb_string_appendc(out, "\t\"packages\": [\n");
+	for_array(i, packages) {
+		AstPackage *pkg = packages[i];
+		isize file_count = 0;
+		isize lines = 0;
+		isize total_decls = 0;
+		isize used_decls = 0;
+
+		PtrSet<Entity *> seen_decls = {};
+		ptr_set_init(&seen_decls);
+		defer (ptr_set_destroy(&seen_decls));
+
+		import_graph_count_scope_decls(pkg->scope, pkg, &seen_decls, &total_decls, &used_decls);
+		for (AstFile *file : pkg->files) {
+			if (file == nullptr || ast_file_is_excluded_by_build_tags(file) || ast_file_has_deferred_build_tags(file)) {
+				continue;
+			}
+			file_count += 1;
+			lines += file->tokenizer.line_count;
+			import_graph_count_scope_decls(file->scope, pkg, &seen_decls, &total_decls, &used_decls);
+		}
+
+		String collection = import_graph_collection_name(pkg->fullpath);
+		char const *kind_str = "normal";
+		switch (pkg->kind) {
+		case Package_Init:    kind_str = "init";    break;
+		case Package_Runtime: kind_str = "runtime"; break;
+		case Package_Normal:  kind_str = "normal";  break;
+		}
+
+		out = gb_string_appendc(out, "\t\t{\n");
+		out = gb_string_appendc(out, "\t\t\t\"path\": ");
+		json_escape_string(&out, pkg->fullpath);
+		out = gb_string_appendc(out, ",\n");
+		out = gb_string_appendc(out, "\t\t\t\"name\": ");
+		json_escape_string(&out, pkg->name);
+		out = gb_string_appendc(out, ",\n");
+		out = gb_string_appendc(out, "\t\t\t\"collection\": ");
+		json_escape_string(&out, collection);
+		out = gb_string_appendc(out, ",\n");
+		out = gb_string_append_fmt(out, "\t\t\t\"kind\": \"%s\",\n", kind_str);
+		out = gb_string_append_fmt(out, "\t\t\t\"file_count\": %td,\n", file_count);
+		out = gb_string_append_fmt(out, "\t\t\t\"lines\": %td,\n", lines);
+		out = gb_string_append_fmt(out, "\t\t\t\"total_decls\": %td,\n", total_decls);
+		out = gb_string_append_fmt(out, "\t\t\t\"used_decls\": %td\n", used_decls);
+		out = gb_string_appendc(out, i + 1 < packages.count ? "\t\t},\n" : "\t\t}\n");
+	}
+	out = gb_string_appendc(out, "\t],\n");
+
+	out = gb_string_appendc(out, "\t\"edges\": [\n");
+	auto sorted_symbols = array_make<String>(heap_allocator());
+	defer (array_free(&sorted_symbols));
+	for_array(i, edges) {
+		ImportGraphExportEdge *edge = edges[i];
+		array_clear(&sorted_symbols);
+		for (auto const &entry : edge->symbols) {
+			array_add(&sorted_symbols, entry.value);
+		}
+		array_sort(sorted_symbols, string_cmp);
+
+		out = gb_string_appendc(out, "\t\t{\n");
+		out = gb_string_appendc(out, "\t\t\t\"from\": ");
+		json_escape_string(&out, edge->from->fullpath);
+		out = gb_string_appendc(out, ",\n");
+		out = gb_string_appendc(out, "\t\t\t\"to\": ");
+		json_escape_string(&out, edge->to->fullpath);
+		out = gb_string_appendc(out, ",\n");
+		out = gb_string_append_fmt(out, "\t\t\t\"used_symbol_count\": %td,\n", sorted_symbols.count);
+		out = gb_string_appendc(out, "\t\t\t\"used_symbols\": [");
+		for_array(j, sorted_symbols) {
+			if (j > 0) {
+				out = gb_string_appendc(out, ", ");
+			}
+			json_escape_string(&out, sorted_symbols[j]);
+		}
+		out = gb_string_appendc(out, "]\n");
+		out = gb_string_appendc(out, i + 1 < edges.count ? "\t\t},\n" : "\t\t}\n");
+	}
+	out = gb_string_appendc(out, "\t]\n");
+	out = gb_string_appendc(out, "}\n");
+
+	gb_file_write(&f, out, gb_string_length(out));
+}
+
 gb_internal void export_dependencies(Checker *c) {
 	GB_ASSERT(build_context.export_dependencies_format != DependenciesExportUnspecified);
 
@@ -3353,6 +3684,16 @@ gb_internal int print_show_help(String const arg0, String command, String option
 	}
 
 	if (check_only) {
+		if (print_flag("-export-import-graph:<format>")) {
+			print_usage_line(2, "Exports the package import graph and symbol usage. Requires `-export-import-graph-file`.");
+			print_usage_line(2, "Available options:");
+				print_usage_line(3, "-export-import-graph:json   Exports in JSON format");
+		}
+
+		if (print_flag("-export-import-graph-file:<filename>")) {
+			print_usage_line(2, "Specifies the filename for `-export-import-graph`.");
+			print_usage_line(2, "Example: -export-import-graph-file:import_graph.json");
+		}
 		if (print_flag("-export-semantics:<format>")) {
 			print_usage_line(2, "Exports what each identifier refers to, its entity's kind, type, and definition, for editors and other tools.");
 			print_usage_line(2, "Also exports type layouts and the branches of 'when' statements not taken. Requires `-export-semantics-file`.");
@@ -5032,6 +5373,11 @@ int main(int arg_count, char const **arg_ptr) {
 	if (build_context.command_kind == Command_test && checker->info.testing_procedures.count == 0) {
 		gb_printf_err("Cannot test package; no procedures with @(test) attribute found.\n");
 		return 1;
+	}
+
+	if (build_context.export_import_graph_format != ImportGraphExportUnspecified) {
+		MAIN_TIME_SECTION("export import graph");
+		export_import_graph(checker);
 	}
 
 	if (build_context.show_defineables || build_context.export_defineables_file != "") {
