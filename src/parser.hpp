@@ -1093,7 +1093,7 @@ gb_internal gb_inline bool is_ast_when_stmt(Ast *node) {
 }
 
 gb_internal gb_inline gbAllocator ast_allocator(AstFile *f) {
-	return permanent_allocator();
+	return ast_arena_allocator();
 }
 
 enum BuildTagConditionValue {

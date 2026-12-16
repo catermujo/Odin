@@ -1340,10 +1340,10 @@ gb_internal void lb_drop_unneeded_copies(lbProcedure *p) {
 	array_free(&dropped);
 	map_destroy(&escapes);
 
-	array_free(&p->pending_copies);
-	map_destroy(&p->uncaptured_arg_masks);
-	map_destroy(&p->any_boxes);
-	array_free(&p->call_stack);
+	array_free(&p->pending_copies);        gb_zero_item(&p->pending_copies);
+	map_destroy(&p->uncaptured_arg_masks); gb_zero_item(&p->uncaptured_arg_masks);
+	map_destroy(&p->any_boxes);            gb_zero_item(&p->any_boxes);
+	array_free(&p->call_stack);            gb_zero_item(&p->call_stack);
 }
 
 // NOTE(bill): A read-only procedure writes no memory outside its own locals and result slots, and nor does anything it calls.
