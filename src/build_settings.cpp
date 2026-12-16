@@ -276,6 +276,11 @@ enum DependenciesExportFormat : i32 {
 	DependenciesExportJson        = 2,
 };
 
+enum ImportGraphExportFormat : i32 {
+	ImportGraphExportUnspecified = 0,
+	ImportGraphExportJson        = 1,
+};
+
 enum ErrorPosStyle {
 	ErrorPosStyle_Default, // path(line:column) msg
 	ErrorPosStyle_Unix,    // path:line:column: msg
@@ -591,6 +596,8 @@ struct BuildContext {
 	String export_timings_file;
 	DependenciesExportFormat export_dependencies_format;
 	String export_dependencies_file;
+	ImportGraphExportFormat export_import_graph_format;
+	String export_import_graph_file;
 	bool   show_unused;
 	bool   show_unused_with_location;
 	bool   show_more_timings;
