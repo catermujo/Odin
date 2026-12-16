@@ -6088,8 +6088,8 @@ gb_internal Operand make_operand_from_node(Ast *node) {
 
 gb_internal void update_untyped_expr_type(CheckerContext *c, Ast *e, Type *type, bool final) {
 	GB_ASSERT(e != nullptr);
-	ExprInfo *old = check_get_expr_info(c, e);
-	if (old == nullptr) {
+	ExprInfo old = {};
+	if (!check_get_expr_info(c, e, &old)) {
 		if (type != nullptr && type != t_invalid) {
 			if (e->tav.type == nullptr || e->tav.type == t_invalid) {
 				add_type_and_value(c, e, e->tav.mode, type ? type : e->tav.type, e->tav.value());
@@ -6104,7 +6104,7 @@ gb_internal void update_untyped_expr_type(CheckerContext *c, Ast *e, Type *type,
 
 	switch (e->kind) {
 	case_ast_node(ue, UnaryExpr, e);
-		if (old->value.kind != ExactValue_Invalid) {
+		if (old.value.kind != ExactValue_Invalid) {
 			// NOTE(bill): if 'e' is constant, the operands will be constant too.
 			// They don't need to be updated as they will be updated later and
 			// checked at the end of general checking stage.
@@ -6114,7 +6114,7 @@ gb_internal void update_untyped_expr_type(CheckerContext *c, Ast *e, Type *type,
 	case_end;
 
 	case_ast_node(be, BinaryExpr, e);
-		if (old->value.kind != ExactValue_Invalid) {
+		if (old.value.kind != ExactValue_Invalid) {
 			// See above note in UnaryExpr case
 			break;
 		}
@@ -6129,7 +6129,7 @@ gb_internal void update_untyped_expr_type(CheckerContext *c, Ast *e, Type *type,
 	case_end;
 
 	case_ast_node(te, TernaryIfExpr, e);
-		if (old->value.kind != ExactValue_Invalid) {
+		if (old.value.kind != ExactValue_Invalid) {
 			// See above note in UnaryExpr case
 			break;
 		}
@@ -6148,7 +6148,7 @@ gb_internal void update_untyped_expr_type(CheckerContext *c, Ast *e, Type *type,
 	case_end;
 
 	case_ast_node(te, TernaryWhenExpr, e);
-		if (old->value.kind != ExactValue_Invalid) {
+		if (old.value.kind != ExactValue_Invalid) {
 			// See above note in UnaryExpr case
 			break;
 		}
@@ -6158,7 +6158,7 @@ gb_internal void update_untyped_expr_type(CheckerContext *c, Ast *e, Type *type,
 	case_end;
 
 	case_ast_node(ore, OrReturnExpr, e);
-		if (old->value.kind != ExactValue_Invalid) {
+		if (old.value.kind != ExactValue_Invalid) {
 			// See above note in UnaryExpr case
 			break;
 		}
@@ -6167,7 +6167,7 @@ gb_internal void update_untyped_expr_type(CheckerContext *c, Ast *e, Type *type,
 	case_end;
 
 	case_ast_node(obe, OrBranchExpr, e);
-		if (old->value.kind != ExactValue_Invalid) {
+		if (old.value.kind != ExactValue_Invalid) {
 			// See above note in UnaryExpr case
 			break;
 		}
@@ -6176,7 +6176,7 @@ gb_internal void update_untyped_expr_type(CheckerContext *c, Ast *e, Type *type,
 	case_end;
 
 	case_ast_node(oee, OrElseExpr, e);
-		if (old->value.kind != ExactValue_Invalid) {
+		if (old.value.kind != ExactValue_Invalid) {
 			// See above note in UnaryExpr case
 			break;
 		}
@@ -6191,14 +6191,14 @@ gb_internal void update_untyped_expr_type(CheckerContext *c, Ast *e, Type *type,
 	}
 
 	if (!final && is_type_untyped(type)) {
-		old->type = base_type(type);
+		check_update_expr_info_type(c, e, base_type(type));
 		return;
 	}
 
 	// We need to remove it and then give it a new one
 	check_remove_expr_info(c, e);
 
-	if (old->is_lhs && !is_type_integer(type)) {
+	if (old.is_lhs && !is_type_integer(type)) {
 		gbString expr_str = expr_to_string(e);
 		gbString type_str = type_to_string(type);
 		error(e, "Shifted operand %s must be an integer, got %s", expr_str, type_str);
@@ -6207,15 +6207,12 @@ gb_internal void update_untyped_expr_type(CheckerContext *c, Ast *e, Type *type,
 		return;
 	}
 
-	add_type_and_value(c, e, old->mode, type, old->value);
+	add_type_and_value(c, e, old.mode, type, old.value);
 }
 
 gb_internal void update_untyped_expr_value(CheckerContext *c, Ast *e, ExactValue value) {
 	GB_ASSERT(e != nullptr);
-	ExprInfo *found = check_get_expr_info(c, e);
-	if (found) {
-		found->value = value;
-	}
+	check_update_expr_info_value(c, e, value);
 }
 
 gb_internal void convert_untyped_error(CheckerContext *c, Operand *operand, Type *target_type, bool ignore_error_block=false) {
@@ -9345,8 +9342,8 @@ gb_internal bool check_call_arguments_single(CheckerContext *c, Ast *call, Opera
 		Entity *e = data->gen_entity;
 		DeclInfo *decl = data->gen_entity->decl_info;
 		CheckerContext ctx = *c;
-		checker_context_copy_trigger_trace(&ctx, c);
-		checker_context_prepend_trigger_trace(&ctx, TriggerTrace_Use, ast_token(call).pos, e->token.string);
+		TriggerTraceFrame trace_frames[MAX_TRIGGER_TRACE_FRAMES];
+		checker_context_prepend_trigger_trace_transient(&ctx, trace_frames, TriggerTrace_Use, ast_token(call).pos, e->token.string);
 		ctx.scope = decl->scope;
 		ctx.decl = decl;
 		ctx.proc_name = e->token.string;

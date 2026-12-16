@@ -20,12 +20,12 @@ struct ExprInfo {
 	ExactValue     value;
 };
 
-gb_internal gb_inline ExprInfo *make_expr_info(AddressingMode mode, Type *type, ExactValue const &value, bool is_lhs) {
-	ExprInfo *ei = gb_alloc_item(permanent_allocator(), ExprInfo);
-	ei->mode   = mode;
-	ei->type   = type;
-	ei->value  = value;
-	ei->is_lhs = is_lhs;
+gb_internal gb_inline ExprInfo make_expr_info(AddressingMode mode, Type *type, ExactValue const &value, bool is_lhs) {
+	ExprInfo ei = {};
+	ei.mode   = mode;
+	ei.type   = type;
+	ei.value  = value;
+	ei.is_lhs = is_lhs;
 	return ei;
 }
 
@@ -715,10 +715,10 @@ struct CheckerContext;
 
 struct UntypedExprInfo {
 	Ast *expr;
-	ExprInfo *info;
+	ExprInfo info;
 };
 
-typedef PtrMap<Ast *, ExprInfo *> UntypedExprInfoMap;
+typedef PtrMap<Ast *, ExprInfo> UntypedExprInfoMap;
 
 enum ObjcMsgKind : u32 {
 	ObjcMsg_normal,
@@ -1022,6 +1022,7 @@ struct CheckerContext {
 
 	PolyProcDepCapture *poly_dep_capture;
 	i32  trigger_trace_count;
+	bool trigger_trace_is_transient;
 	TriggerTraceFrame const *trigger_trace;
 };
 
@@ -1034,11 +1035,13 @@ gb_internal void checker_context_set_trigger_trace_from_proc_info(CheckerContext
 gb_internal void checker_context_set_trigger_trace_from_scope(CheckerContext *ctx, Scope const *scope);
 gb_internal void checker_context_build_import_trigger_trace(CheckerContext *ctx, AstPackage *pkg);
 gb_internal void checker_context_prepend_trigger_trace(CheckerContext *ctx, TriggerTraceKind kind, TokenPos pos, String name);
+gb_internal void checker_context_prepend_trigger_trace_transient(CheckerContext *ctx, TriggerTraceFrame *buf, TriggerTraceKind kind, TokenPos pos, String name);
 gb_internal void decl_info_copy_trigger_trace(DeclInfo *decl, CheckerContext const *ctx);
 gb_internal void proc_info_copy_trigger_trace(ProcInfo *pi, CheckerContext const *ctx);
 gb_internal void proc_info_prepend_trigger_trace(ProcInfo *pi, TriggerTraceKind kind, TokenPos pos, String name);
 gb_internal void checker_context_print_trigger_trace_from(CheckerContext *ctx, i32 start_index);
 gb_internal void checker_context_print_trigger_trace(CheckerContext *ctx);
+gb_internal void checker_info_free_load_file_cache_data(CheckerInfo *info);
 
 
 struct Checker {
@@ -1089,7 +1092,9 @@ gb_internal Entity *scope_insert (Scope *s, Entity *entity);
 
 
 gb_internal void      add_type_and_value      (CheckerContext *c, Ast *expression, AddressingMode mode, Type *type, ExactValue const &value);
-gb_internal ExprInfo *check_get_expr_info     (CheckerContext *c, Ast *expr);
+gb_internal bool      check_get_expr_info     (CheckerContext *c, Ast *expr, ExprInfo *out);
+gb_internal void      check_update_expr_info_type (CheckerContext *c, Ast *expr, Type *type);
+gb_internal void      check_update_expr_info_value(CheckerContext *c, Ast *expr, ExactValue value);
 gb_internal void      add_untyped             (CheckerContext *c, Ast *expression, AddressingMode mode, Type *basic_type, ExactValue const &value);
 gb_internal void      add_entity_use          (CheckerContext *c, Ast *identifier, Entity *entity);
 gb_internal void      add_implicit_entity     (CheckerContext *c, Ast *node, Entity *e);

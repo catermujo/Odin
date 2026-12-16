@@ -2203,7 +2203,7 @@ gb_internal void load_file_cache_load(LoadFileCache *cache, LoadFileTier tier) {
 				}
 				i64 file_size = confine_size(h);
 				if (file_size > 0 && (gb_size_of(isize) >= 8 || file_size < I32_MAX)) {
-					u8 *ptr = permanent_alloc_array<u8>(cast(isize)file_size+1);
+					u8 *ptr = gb_alloc_array(heap_allocator(), u8, cast(isize)file_size+1);
 					isize got = 0;
 					confine_read(h, ptr, cast(isize)file_size, &got);
 					ptr[got] = '\0';
