@@ -229,7 +229,7 @@ gb_internal isize ast_node_size(AstKind kind) {
 gb_internal Ast *alloc_ast_node(AstFile *f, AstKind kind) {
 	isize size = ast_node_size(kind);
 
-	Ast *node = cast(Ast *)arena_alloc(get_arena(ThreadArena_Permanent), size, 8);
+	Ast *node = cast(Ast *)arena_alloc(get_arena(ThreadArena_Ast), size, 8);
 	node->kind = kind;
 	node->file_id = f ? f->id : 0;
 
@@ -926,7 +926,7 @@ gb_internal ExactValue exact_value_from_token(AstFile *f, Token const &token) {
 	string_interner_insert(s);
 	switch (token.kind) {
 	case Token_Rune:
-		if (!unquote_string(ast_allocator(f), &s, 0)) {
+		if (!unquote_string(permanent_allocator(), &s, 0)) {
 			syntax_error(token, "Invalid rune literal");
 		}
 		break;
@@ -936,7 +936,7 @@ gb_internal ExactValue exact_value_from_token(AstFile *f, Token const &token) {
 		     (s.text[0] == '`' && s.text[1] == '`' && s.text[2] == '`'))) {
 			TripleStringErrorKind terr = TripleStringError_None;
 			isize terr_off = -1;
-			if (!unquote_string_triple(ast_allocator(f), &s, string_contains_char(s, '\r'), &terr, &terr_off)) {
+			if (!unquote_string_triple(permanent_allocator(), &s, string_contains_char(s, '\r'), &terr, &terr_off)) {
 				Token prefix = token;
 				prefix.string = substring(token.string, 0, gb_clamp(terr_off, 0, token.string.len));
 				TokenPos pos = token_pos_end(prefix);
@@ -961,7 +961,7 @@ gb_internal ExactValue exact_value_from_token(AstFile *f, Token const &token) {
 					break;
 				}
 			}
-		} else if (!unquote_string(ast_allocator(f), &s, 0, s.text[0] == '`')) {
+		} else if (!unquote_string(permanent_allocator(), &s, 0, s.text[0] == '`')) {
 			syntax_error(token, "Invalid string literal");
 		}
 		break;
@@ -1645,7 +1645,7 @@ gb_internal CommentGroup *consume_comment_group(AstFile *f, isize n, isize *end_
 
 	CommentGroup *comments = nullptr;
 	if (list.count > 0) {
-		comments = permanent_alloc_item<CommentGroup>();
+		comments = arena_alloc_item<CommentGroup>(get_arena(ThreadArena_Ast));
 		comments->list = slice_from_array(list);
 		array_add(&f->comments, comments);
 	}
@@ -7692,7 +7692,7 @@ gb_internal WhenToken when_lex(String s, isize *offset) {
 }
 
 gb_internal WhenExpr *alloc_when_expr(TokenPos pos, WhenExprKind kind) {
-	WhenExpr *e = gb_alloc_item(permanent_allocator(), WhenExpr);
+	WhenExpr *e = gb_alloc_item(ast_arena_allocator(), WhenExpr);
 	e->pos = pos;
 	e->kind = kind;
 	return e;

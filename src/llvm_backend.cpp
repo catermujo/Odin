@@ -3409,6 +3409,7 @@ gb_internal WORKER_TASK_PROC(lb_llvm_module_pass_worker_proc) {
 	u64 start = wd->profile_enabled ? time_stamp_time_now() : 0;
 
 	LLVMPassManagerRef module_pass_manager = LLVMCreatePassManager();
+	defer (LLVMDisposePassManager(module_pass_manager));
 	LLVMRunPassManager(module_pass_manager, wd->m->mod);
 
 	auto passes = array_make<char const *>(heap_allocator(), 0, 64);
@@ -3783,6 +3784,11 @@ gb_internal void lb_snapshot_force_inline_call_counts(lbGenerator *gen) {
 			if (isize *count = string_map_get(&call_counts, p->name)) {
 				p->force_inline_call_count = *count;
 			}
+			Token token = p->body != nullptr ? ast_token(p->body) : (p->entity != nullptr ? p->entity->token : Token{});
+			if (token.pos.file_id == 0 && p->entity != nullptr) {
+				token = p->entity->token;
+			}
+			p->force_inline_token = token;
 		}
 
 		string_map_destroy(&call_counts);
@@ -3860,10 +3866,7 @@ gb_internal void lb_warn_excessive_force_inline(lbGenerator *gen) {
 			}
 			isize estimated_instruction_count = body_instruction_count * call_count;
 
-			Token token = p->body != nullptr ? ast_token(p->body) : p->entity->token;
-			if (token.pos.file_id == 0) {
-				token = p->entity->token;
-			}
+			Token token = p->force_inline_token;
 			if (token.pos.file_id == 0) {
 				continue;
 			}
@@ -3956,6 +3959,127 @@ gb_internal void lb_llvm_function_passes(lbGenerator *gen, bool do_threading) {
 	}
 
 	lb_exit_if_worker_failed();
+}
+
+
+gb_internal void lb_release_procedure_codegen_memory(lbProcedure *p) {
+	if (p == nullptr) {
+		return;
+	}
+	array_free(&p->children);                gb_zero_item(&p->children);
+	array_free(&p->defer_stmts);             gb_zero_item(&p->defer_stmts);
+	array_free(&p->blocks);                  gb_zero_item(&p->blocks);
+	array_free(&p->branch_blocks);           gb_zero_item(&p->branch_blocks);
+	map_destroy(&p->direct_parameters);      gb_zero_item(&p->direct_parameters);
+	array_free(&p->multi_assign_copy_slots); gb_zero_item(&p->multi_assign_copy_slots);
+	array_free(&p->raw_input_parameters);    gb_zero_item(&p->raw_input_parameters);
+	array_free(&p->variadic_reuses);         gb_zero_item(&p->variadic_reuses);
+	array_free(&p->scope_stack);             gb_zero_item(&p->scope_stack);
+	array_free(&p->debug_scope_metadata);    gb_zero_item(&p->debug_scope_metadata);
+	array_free(&p->context_stack);           gb_zero_item(&p->context_stack);
+	map_destroy(&p->selector_values);        gb_zero_item(&p->selector_values);
+	map_destroy(&p->selector_addr);          gb_zero_item(&p->selector_addr);
+	map_destroy(&p->tuple_fix_map);          gb_zero_item(&p->tuple_fix_map);
+	map_destroy(&p->range_snapshot_bases);   gb_zero_item(&p->range_snapshot_bases);
+	array_free(&p->asan_stack_locals);       gb_zero_item(&p->asan_stack_locals);
+	array_free(&p->lifetime_locals);         gb_zero_item(&p->lifetime_locals);
+	array_free(&p->lifetime_scopes);         gb_zero_item(&p->lifetime_scopes);
+	array_free(&p->global_variables);        gb_zero_item(&p->global_variables);
+	map_destroy(&p->uncaptured_arg_masks);   gb_zero_item(&p->uncaptured_arg_masks);
+	array_free(&p->pending_copies);          gb_zero_item(&p->pending_copies);
+	map_destroy(&p->any_boxes);              gb_zero_item(&p->any_boxes);
+	array_free(&p->call_stack);              gb_zero_item(&p->call_stack);
+}
+
+gb_internal void lb_release_frontend_and_codegen_memory(lbGenerator *gen) {
+	// All IR emission, debug info finalization, function passes, and pre-module
+	// snapshots have finished, and worker threads are idle. Release dead LLVM
+	// builder/pass state, dead codegen maps/arrays, all temporary arenas, and
+	// the AST arenas before LLVM module optimization passes allocate their peak heap.
+	lb_release_procedure_codegen_memory(gen->startup_runtime);
+	lb_release_procedure_codegen_memory(gen->cleanup_runtime);
+	lb_release_procedure_codegen_memory(gen->objc_names);
+
+	for (auto const &entry : gen->modules) {
+		lbModule *m = entry.value;
+
+		for (lbProcedure *p : m->generated_procedures) {
+			lb_release_procedure_codegen_memory(p);
+		}
+		for (auto const &pe : m->procedures) {
+			lb_release_procedure_codegen_memory(pe.value);
+		}
+		for (auto const &pe : m->gen_procs) {
+			lb_release_procedure_codegen_memory(pe.value);
+		}
+
+		for (i32 i = 0; i < lbFunctionPassManager_COUNT; i++) {
+			if (m->function_pass_managers[i] != nullptr) {
+				LLVMDisposePassManager(m->function_pass_managers[i]);
+				m->function_pass_managers[i] = nullptr;
+			}
+		}
+		if (m->const_dummy_builder != nullptr) {
+			LLVMDisposeBuilder(m->const_dummy_builder);
+			m->const_dummy_builder = nullptr;
+		}
+		if (m->debug_builder != nullptr) {
+			LLVMDisposeDIBuilder(m->debug_builder);
+			m->debug_builder = nullptr;
+		}
+
+		map_destroy(&m->types);                                 gb_zero_item(&m->types);
+		map_destroy(&m->struct_field_remapping);                gb_zero_item(&m->struct_field_remapping);
+		map_destroy(&m->func_raw_types);                        gb_zero_item(&m->func_raw_types);
+		map_destroy(&m->values);                                gb_zero_item(&m->values);
+		map_destroy(&m->soa_values);                            gb_zero_item(&m->soa_values);
+		string_map_destroy(&m->members);                        gb_zero_item(&m->members);
+		if (!build_context.warn_excessive_inlining) {
+			string_map_destroy(&m->procedures);                 gb_zero_item(&m->procedures);
+		}
+		map_destroy(&m->procedure_values);                      gb_zero_item(&m->procedure_values);
+		string_map_destroy(&m->const_strings);                  gb_zero_item(&m->const_strings);
+		string16_map_destroy(&m->const_string16s);              gb_zero_item(&m->const_string16s);
+		map_destroy(&m->function_type_map);                     gb_zero_item(&m->function_type_map);
+		string_map_destroy(&m->gen_procs);                      gb_zero_item(&m->gen_procs);
+		array_free(&m->global_procedures_to_create);            gb_zero_item(&m->global_procedures_to_create);
+		array_free(&m->global_types_to_create);                 gb_zero_item(&m->global_types_to_create);
+		array_free(&m->global_variables);                       gb_zero_item(&m->global_variables);
+		if (!build_context.build_diagnostics) {
+			array_free(&m->generated_procedures);               gb_zero_item(&m->generated_procedures);
+		}
+		map_destroy(&m->debug_values);                          gb_zero_item(&m->debug_values);
+		array_free(&m->debug_type_frames);                      gb_zero_item(&m->debug_type_frames);
+		string_map_destroy(&m->objc_classes);                   gb_zero_item(&m->objc_classes);
+		string_map_destroy(&m->objc_selectors);                 gb_zero_item(&m->objc_selectors);
+		string_map_destroy(&m->objc_ivars);                     gb_zero_item(&m->objc_ivars);
+		map_destroy(&m->map_cell_info_map);                     gb_zero_item(&m->map_cell_info_map);
+		map_destroy(&m->soa_field_sizes_map);                   gb_zero_item(&m->soa_field_sizes_map);
+		map_destroy(&m->map_info_map);                          gb_zero_item(&m->map_info_map);
+		map_destroy(&m->exact_value_compound_literal_addr_map); gb_zero_item(&m->exact_value_compound_literal_addr_map);
+		array_free(&m->pad_types);                              gb_zero_item(&m->pad_types);
+	}
+
+	if (default_temporary_arena.temp_count == 0) {
+		arena_free_all(&default_temporary_arena);
+	}
+	for (Thread &t : global_thread_pool.threads) {
+		if (t.temporary_arena != nullptr && t.temporary_arena->temp_count == 0) {
+			arena_free_all(t.temporary_arena);
+		}
+	}
+
+	// Keep AST arenas only for post-codegen flags that inspect AST nodes directly.
+	if (!build_context.show_import_graph && !build_context.build_diagnostics) {
+		if (default_ast_arena.temp_count == 0) {
+			arena_free_all(&default_ast_arena);
+		}
+		for (Thread &t : global_thread_pool.threads) {
+			if (t.ast_arena != nullptr && t.ast_arena->temp_count == 0) {
+				arena_free_all(t.ast_arena);
+			}
+		}
+	}
 }
 
 
@@ -5393,6 +5517,9 @@ gb_internal bool lb_generate_code(lbGenerator *gen, CodeGenGlobalPlan const &pla
 	if (build_context.warn_excessive_inlining) {
 		lb_snapshot_force_inline_call_counts(gen);
 	}
+
+	TIME_SECTION("Release Frontend and Codegen Memory");
+	lb_release_frontend_and_codegen_memory(gen);
 
 	TIME_SECTION("LLVM Module Pass and Verification");
 	lb_llvm_module_passes_and_verification(gen, do_threading);
