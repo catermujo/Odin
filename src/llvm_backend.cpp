@@ -3120,6 +3120,24 @@ gb_internal bool lb_try_emit_cached_object(lbLLVMEmitWorker *wd) {
 	return true;
 }
 
+gb_internal void lb_dispose_module_llvm_resources(lbModule *m) {
+	if (m == nullptr) {
+		return;
+	}
+	if (m->mod != nullptr) {
+		LLVMDisposeModule(m->mod);
+		m->mod = nullptr;
+	}
+	if (m->ctx != nullptr) {
+		LLVMContextDispose(m->ctx);
+		m->ctx = nullptr;
+	}
+	if (m->target_machine != nullptr) {
+		LLVMDisposeTargetMachine(m->target_machine);
+		m->target_machine = nullptr;
+	}
+}
+
 gb_internal WORKER_TASK_PROC(lb_llvm_emit_worker_proc) {
 	GB_ASSERT(MULTITHREAD_OBJECT_GENERATION);
 
@@ -3141,6 +3159,7 @@ gb_internal WORKER_TASK_PROC(lb_llvm_emit_worker_proc) {
 		lb_record_worker_failure();
 		return 1;
 	}
+	lb_dispose_module_llvm_resources(wd->m);
 	if (wd->profile_enabled) {
 		wd->profile_ticks = time_stamp_time_now()-start;
 	}
@@ -4060,6 +4079,12 @@ gb_internal void lb_release_frontend_and_codegen_memory(lbGenerator *gen) {
 		array_free(&m->pad_types);                              gb_zero_item(&m->pad_types);
 	}
 
+	// Free raw #load(...) file bytes now that all LLVM IR constants are emitted;
+	// paths and existence flags stay intact for -export-dependencies and build cache.
+	if (gen->info != nullptr) {
+		checker_info_free_load_file_cache_data(gen->info);
+	}
+
 	if (default_temporary_arena.temp_count == 0) {
 		arena_free_all(&default_temporary_arena);
 	}
@@ -4271,7 +4296,8 @@ gb_internal bool lb_llvm_object_generation(lbGenerator *gen, bool do_threading) 
 		}
 		defer (array_free(&profile_workers));
 		for (lbModule *m : lb_modules_by_cost(gen)) {
-			if (lb_is_module_empty(m)) {
+			if (!m->is_non_empty) {
+				lb_dispose_module_llvm_resources(m);
 				continue;
 			}
 			auto *wd = permanent_alloc_item<lbLLVMEmitWorker>();
@@ -4293,7 +4319,7 @@ gb_internal bool lb_llvm_object_generation(lbGenerator *gen, bool do_threading) 
 		// the cache (object_path).
 		for (auto const &entry : gen->modules) {
 			lbModule *m = entry.value;
-			if (lb_is_module_empty(m)) {
+			if (!m->is_non_empty) {
 				continue;
 			}
 			array_add(&gen->output_object_paths, m->object_path);
@@ -4314,7 +4340,8 @@ gb_internal bool lb_llvm_object_generation(lbGenerator *gen, bool do_threading) 
 		}
 	} else {
 		for (lbModule *m : modules) {
-			if (lb_is_module_empty(m)) {
+			if (!m->is_non_empty) {
+				lb_dispose_module_llvm_resources(m);
 				continue;
 			}
 
@@ -4338,6 +4365,7 @@ gb_internal bool lb_llvm_object_generation(lbGenerator *gen, bool do_threading) 
 				exit_with_errors();
 				return false;
 			}
+			lb_dispose_module_llvm_resources(m);
 			debugf("Generated File: %.*s\n", LIT(filepath_obj));
 		}
 	}
@@ -5562,7 +5590,8 @@ gb_internal bool lb_generate_code(lbGenerator *gen, CodeGenGlobalPlan const &pla
 	////////////////////////////////////////////
 	for (auto const &entry: gen->modules) {
 		lbModule *m = entry.value;
-		if (!lb_is_module_empty(m)) {
+		m->is_non_empty = !lb_is_module_empty(m);
+		if (m->is_non_empty) {
 			gen->used_module_count += 1;
 		}
 	}

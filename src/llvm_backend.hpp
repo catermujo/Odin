@@ -190,6 +190,7 @@ struct lbModule {
 	i64 estimated_cost;
 	i32 split_part;
 	bool is_debug_types_module;
+	bool is_non_empty; // Cached before object generation so LLVM modules/contexts can be disposed right after emit.
 	MPSCQueue<Type *> debug_homed_types; // the record types this debug types module defines the debug info of
 
 	// This is Set if this module defines type info entries
