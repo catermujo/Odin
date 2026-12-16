@@ -4117,7 +4117,7 @@ gb_internal void lb_release_frontend_and_codegen_memory(lbGenerator *gen) {
 	}
 
 	// Keep AST arenas only for post-codegen flags that inspect AST nodes directly.
-	if (!build_context.show_import_graph && !build_context.build_diagnostics) {
+	if (!build_context.show_import_graph && !build_context.build_diagnostics && !build_context.show_more_timings) {
 		if (default_ast_arena.temp_count == 0) {
 			arena_free_all(&default_ast_arena);
 		}
