@@ -4047,6 +4047,7 @@ gb_internal void lb_release_frontend_and_codegen_memory(lbGenerator *gen) {
 	// and during the first incremental pass in case fingerprinting triggers a full retry.
 	bool keep_ast = build_context.show_import_graph ||
 	                build_context.build_diagnostics ||
+	                build_context.show_more_timings ||
 	                (build_uses_object_cache() && gen->previous == nullptr);
 	if (!keep_ast) {
 		if (default_ast_arena.temp_count == 0) {
