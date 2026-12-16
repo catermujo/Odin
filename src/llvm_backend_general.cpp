@@ -393,15 +393,26 @@ gb_internal void lb_split_instances_into_modules(lbGenerator *gen, Checker *c, P
 		}
 		i64 total = *map_get(&module_sizes, m);
 		i64 instances_size = 0;
+		isize poly_count = 0;
+		i64 poly_size = 0;
 		for (auto const &inst : list) {
 			instances_size += inst.size;
+			if (inst.e->Procedure.generated_from_polymorphic) {
+				poly_count += 1;
+				poly_size += inst.size;
+			}
 		}
 
 		isize part_count = cast(isize)((total + proc_share - 1) / proc_share);
-		part_count = gb_min(part_count, list.count);
-		if (split_regular_procs) {
+		bool is_poly_heavy = poly_count >= 64 || (poly_size * 2 >= instances_size && poly_count >= 16);
+		if (is_poly_heavy) {
+			isize poly_parts = (poly_count + 511) / 512;
+			part_count = gb_max(part_count, poly_parts);
+			part_count = gb_min(part_count, cast(isize)16);
+		} else if (split_regular_procs) {
 			part_count = gb_min(part_count, cast(isize)4);
 		}
+		part_count = gb_min(part_count, list.count);
 		if (part_count < 2) {
 			continue;
 		}
