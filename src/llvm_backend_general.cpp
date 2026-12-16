@@ -3063,7 +3063,7 @@ gb_internal String lb_local_proc_name(lbModule *m, DeclInfo *decl) {
 		Entity *pe = parent->entity.load();
 
 		String prefix = pe != nullptr ? lb_get_entity_name(m, pe) : lb_local_proc_name(m, parent);
-		String local = (e->flags & EntityFlag_CustomLinkName) ? e->Procedure.link_name : e->token.string;
+		String local = (e->flags & EntityFlag_CustomLinkName) ? entity_procedure_cold(e)->link_name : e->token.string;
 
 		isize capacity = prefix.len + 1 + local.len + 1 + 10 + 1 + 16 + 1;
 
@@ -3093,9 +3093,9 @@ gb_internal String lb_get_entity_name(lbModule *m, Entity *e) {
 	    (e->Procedure.is_anonymous || enclosing_proc_decl(e->decl_info) != nullptr)) {
 		return lb_local_proc_name(m, e->decl_info);
 	}
-	if (e->kind == Entity_Procedure && e->Procedure.link_name.len != 0) {
+	if (e->kind == Entity_Procedure && entity_procedure_cold(e)->link_name.len != 0) {
 		// NOTE: a name given by the checker (e.g. `@(link_name)` or `foreign`), so it is set before code generation
-		return e->Procedure.link_name;
+		return entity_procedure_cold(e)->link_name;
 	}
 
 	String *cached = e->ir_mangled_name.load();
@@ -5109,7 +5109,7 @@ gb_internal lbValue lb_find_value_from_entity(lbModule *m, Entity *e) {
 
 			lb_reference_global(m, other_module, e, name);
 
-			lb_apply_thread_local_model(g.value, e->Variable.thread_local_model);
+			lb_apply_thread_local_model(g.value, entity_variable_cold(e)->thread_local_model);
 
 			return g;
 		}
@@ -5356,7 +5356,7 @@ gb_internal lbAddr lb_add_local(lbProcedure *p, Type *type, Entity *e, bool zero
 		alignment *= 2; // NOTE(bill): Just in case
 	}
 	if (e != nullptr && e->kind == Entity_Variable) {
-		alignment = gb_max(alignment, cast(unsigned)e->Variable.custom_align);
+		alignment = gb_max(alignment, cast(unsigned)entity_variable_cold(e)->custom_align);
 	}
 
 	LLVMValueRef ptr = llvm_alloca(p, llvm_type, alignment, name);

@@ -2477,7 +2477,7 @@ gb_internal void lb_create_global_variable(lbModule *m, lbGlobalVariable *var) {
 		LLVMValueRef found = LLVMGetNamedGlobal(m->mod, alloc_cstring(permanent_allocator(), name));
 		if (found != nullptr) {
 			// NOTE: Another foreign block already imported this symbol; share its declaration.
-			lb_add_foreign_library_path(m, e->Variable.foreign_library);
+			lb_add_foreign_library_path(m, entity_variable_cold(e)->foreign_library);
 			g.value = found;
 			var->var = g;
 			lb_add_entity(m, e, g);
@@ -2496,7 +2496,7 @@ gb_internal void lb_create_global_variable(lbModule *m, lbGlobalVariable *var) {
 					auto cc = LB_CONST_CONTEXT_DEFAULT;
 					cc.is_rodata = e->kind == Entity_Variable && e->Variable.is_rodata;
 					cc.allow_local = false;
-					cc.link_section = e->Variable.link_section;
+					cc.link_section = entity_variable_cold(e)->link_section;
 
 					ExactValue v = tav.value;
 					m->curr_global = var;
@@ -2525,12 +2525,12 @@ gb_internal void lb_create_global_variable(lbModule *m, lbGlobalVariable *var) {
 		LLVMSetGlobalConstant(g.value, true);
 	}
 
-	lb_apply_thread_local_model(g.value, e->Variable.thread_local_model);
+	lb_apply_thread_local_model(g.value, entity_variable_cold(e)->thread_local_model);
 
-	u32 alignment = cast(u32)gb_max(type_align_of(e->type), e->Variable.custom_align);
+	u32 alignment = cast(u32)gb_max(type_align_of(e->type), entity_variable_cold(e)->custom_align);
 
 	#ifdef __BIONIC__
-	if (e->Variable.thread_local_model != "") {
+	if (entity_variable_cold(e)->thread_local_model != "") {
 		alignment = gb_max(alignment, 64);
 	}
 	#endif
@@ -2539,7 +2539,7 @@ gb_internal void lb_create_global_variable(lbModule *m, lbGlobalVariable *var) {
 		LLVMSetLinkage(g.value, LLVMExternalLinkage);
 		LLVMSetDLLStorageClass(g.value, LLVMDLLImportStorageClass);
 		LLVMSetExternallyInitialized(g.value, true);
-		lb_add_foreign_library_path(m, e->Variable.foreign_library);
+		lb_add_foreign_library_path(m, entity_variable_cold(e)->foreign_library);
 	} else if (LLVMGetInitializer(g.value) == nullptr) {
 		LLVMSetInitializer(g.value, LLVMConstNull(lb_type(m, e->type)));
 	}
@@ -2553,8 +2553,8 @@ gb_internal void lb_create_global_variable(lbModule *m, lbGlobalVariable *var) {
 	lb_set_linkage_from_entity_flags(m, g.value, e->flags, !is_foreign);
 	LLVMSetAlignment(g.value, alignment);
 
-	if (e->Variable.link_section.len > 0) {
-		LLVMSetSection(g.value, alloc_cstring(permanent_allocator(), e->Variable.link_section));
+	if (entity_variable_cold(e)->link_section.len > 0) {
+		LLVMSetSection(g.value, alloc_cstring(permanent_allocator(), entity_variable_cold(e)->link_section));
 	}
 	if (e->flags & EntityFlag_Require) {
 		lb_append_to_compiler_used(m, g.value);
@@ -2886,7 +2886,7 @@ gb_internal void lb_create_global_procedures_and_types(lbGenerator *gen, Checker
 		if (e->kind == Entity_Procedure) {
 			if (e->Procedure.is_foreign && e->Procedure.is_objc_impl_or_import) {
 				// Track usage of Objective-C frameworks when an imported Objective-C method is used.
-				lb_add_foreign_library_path(m, e->Procedure.foreign_library);
+				lb_add_foreign_library_path(m, entity_procedure_cold(e)->foreign_library);
 
 				// Do not generate declarations for foreign Objective-C methods. These are called indirectly through the Objective-C runtime.
 				continue;
@@ -3363,6 +3363,27 @@ gb_internal bool lb_run_module_passes(lbLLVMModulePassWorkerData *wd, Array<char
 gb_internal WORKER_TASK_PROC(lb_llvm_module_pass_worker_proc) {
 	auto wd = cast(lbLLVMModulePassWorkerData *)data;
 	u64 start = wd->profile_enabled ? time_stamp_time_now() : 0;
+
+	// Pre-pass object cache lookup: hash the finalized pre-pass IR so unchanged
+	// modules skip both LLVM module optimization passes and object emission.
+	if (lb_object_cache.enabled && !lb_is_module_empty(wd->m)) {
+		String cached = lb_object_cache_path(wd->m);
+		wd->m->cache_path = cached;
+		char const *cached_c = alloc_cstring(heap_allocator(), cached);
+		defer (gb_free(heap_allocator(), cast(void *)cached_c));
+		if (gb_file_exists(cached_c)) {
+			lb_object_cache.hits.fetch_add(1);
+			wd->m->cache_hit = true;
+			wd->m->is_non_empty = true;
+			wd->m->object_path = cached;
+			lb_dispose_module_llvm_resources(wd->m);
+			if (wd->profile_enabled) {
+				wd->profile_ticks = time_stamp_time_now()-start;
+			}
+			return 0;
+		}
+		lb_object_cache.misses.fetch_add(1);
+	}
 
 	LLVMPassManagerRef module_pass_manager = LLVMCreatePassManager();
 	defer (LLVMDisposePassManager(module_pass_manager));
@@ -4227,9 +4248,9 @@ gb_internal void lb_add_foreign_library_paths(lbGenerator *gen) {
 			continue;
 		}
 		if (e->kind == Entity_Procedure && e->Procedure.is_foreign) {
-			lb_add_foreign_library_path(m, e->Procedure.foreign_library);
+			lb_add_foreign_library_path(m, entity_procedure_cold(e)->foreign_library);
 		} else if (e->kind == Entity_Variable && e->Variable.is_foreign) {
-			lb_add_foreign_library_path(m, e->Variable.foreign_library);
+			lb_add_foreign_library_path(m, entity_variable_cold(e)->foreign_library);
 		}
 	}
 }
@@ -4385,6 +4406,9 @@ gb_internal bool lb_llvm_object_generation(lbGenerator *gen, bool do_threading) 
 				lb_dispose_module_llvm_resources(m);
 				continue;
 			}
+			if (m->cache_hit) {
+				continue;
+			}
 			auto *wd = permanent_alloc_item<lbLLVMEmitWorker>();
 			wd->filepath_obj = m->object_path;
 			wd->m = m;
@@ -4416,16 +4440,20 @@ gb_internal bool lb_llvm_object_generation(lbGenerator *gen, bool do_threading) 
 				lb_dispose_module_llvm_resources(m);
 				continue;
 			}
+			if (m->cache_hit) {
+				array_add(&gen->output_object_paths, m->object_path);
+				continue;
+			}
 
 			String   short_name   = remove_directory_from_path(m->object_path);
 			gbString section_name = gb_string_make(permanent_allocator(), "LLVM Generate Object: ");
 			section_name = gb_string_append_length(section_name, short_name.text, short_name.len);
 			TIME_SECTION_WITH_LEN(section_name, gb_string_length(section_name));
 
-			if (!lb_emit_to_file(m)) {
 				exit_with_errors();
 				return false;
 			}
+			array_add(&gen->output_object_paths, m->object_path);
 			lb_dispose_module_llvm_resources(m);
 		}
 	}
@@ -5390,8 +5418,8 @@ gb_internal bool lb_generate_ir(lbGenerator *gen, Array<lbModule *> patches, boo
 				GB_ASSERT(e == info->entry_point);
 			}
 			if (build_context.command_kind == Command_test &&
-			    (e->Procedure.is_export || e->Procedure.link_name.len > 0)) {
-				String link_name = e->Procedure.link_name;
+			    (e->Procedure.is_export || entity_procedure_cold(e)->link_name.len > 0)) {
+				String link_name = entity_procedure_cold(e)->link_name;
 				if (e->pkg->kind == Package_Runtime) {
 					if (link_name == "main"           ||
 					    link_name == "_main"          ||

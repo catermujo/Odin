@@ -353,8 +353,8 @@ gb_internal Ast *check_atomic_call_argument(Ast *call, Entity *proc, isize index
 gb_internal Ast *check_atomic_call_pointer(Ast *call) {
 	ast_node(ce, CallExpr, call);
 	Entity *e = entity_of_node(ce->proc);
-	if (e != nullptr && e->kind == Entity_Procedure && e->Procedure.futex != ProcedureFutex_None) {
-		return check_atomic_call_argument(call, e, e->Procedure.futex_parameter);
+	if (e != nullptr && e->kind == Entity_Procedure && entity_procedure_cold(e)->futex != ProcedureFutex_None) {
+		return check_atomic_call_argument(call, e, entity_procedure_cold(e)->futex_parameter);
 	}
 	if (ce->args.count > 0) {
 		return ce->args[0];
@@ -766,10 +766,10 @@ gb_internal void check_atomic_add_syncs(AtomicScan *s, Ast *call, Entity *callee
 	AtomicSync sync = {};
 	sync.call     = call;
 	sync.deferred = deferred;
-	if (proc->Procedure.synchronizes != OdinAtomicMemoryOrder_relaxed) {
+	if (entity_procedure_cold(proc)->synchronizes != OdinAtomicMemoryOrder_relaxed) {
 		sync.arms   = slice_from_array(array_clone(temporary_allocator(), s->arms));
-		sync.order  = cast(OdinAtomicMemoryOrder)proc->Procedure.synchronizes;
-		sync.shared = proc->Procedure.synchronizes_shared;
+		sync.order  = cast(OdinAtomicMemoryOrder)entity_procedure_cold(proc)->synchronizes;
+		sync.shared = entity_procedure_cold(proc)->synchronizes_shared;
 		if (Ast *arg = check_atomic_call_argument(call, callee, 0)) {
 			sync.object = check_atomic_object(arg);
 		}
@@ -820,7 +820,7 @@ gb_internal void check_atomic_scan(AtomicScan *s, Ast *node, bool addr) {
 				if (map_get(&atomic_uses, e) != nullptr) {
 					array_add(&s->reads, AtomicAt{node, slice_from_array(array_clone(temporary_allocator(), s->arms))});
 				}
-				if (s->check_guarded && e->kind == Entity_Variable && e->Variable.guarded_by != nullptr) {
+				if (s->check_guarded && e->kind == Entity_Variable && entity_variable_cold(e)->guarded_by != nullptr) {
 					array_add(&s->guarded_reads, AtomicAt{node, slice_from_array(array_clone(temporary_allocator(), s->arms))});
 				}
 			}
@@ -913,7 +913,7 @@ gb_internal void check_atomic_scan(AtomicScan *s, Ast *node, bool addr) {
 			if (e != nullptr && e->kind == Entity_Procedure) {
 				check_atomic_add_syncs(s, node, e, e, s->place.deferred);
 
-				DeferredProcedure dp = e->Procedure.deferred_procedure;
+				DeferredProcedure dp = entity_procedure_cold(e)->deferred_procedure;
 				switch (dp.kind) {
 				case DeferredProcedure_in:
 				case DeferredProcedure_in_out:
@@ -1025,7 +1025,7 @@ gb_internal void check_atomic_scan(AtomicScan *s, Ast *node, bool addr) {
 				if (as->op.kind == Token_Eq && map_get(&atomic_uses, e) != nullptr) {
 					array_add(&s->writes, AtomicAt{lhs, slice_from_array(array_clone(temporary_allocator(), s->arms))});
 				}
-				if (s->check_guarded && e->kind == Entity_Variable && e->Variable.guarded_by != nullptr) {
+				if (s->check_guarded && e->kind == Entity_Variable && entity_variable_cold(e)->guarded_by != nullptr) {
 					array_add(&s->guarded_writes, AtomicAt{lhs, slice_from_array(array_clone(temporary_allocator(), s->arms))});
 				}
 			}
@@ -1200,7 +1200,7 @@ gb_internal bool check_atomic_synchronized(Array<AtomicSync> const &syncs, Atomi
 gb_internal void check_atomic_infer(PtrSet<DeclInfo *> *inferring, DeclInfo *decl) {
 	Entity *pe = decl->entity;
 	if (map_get(&atomic_effects, decl) != nullptr || decl->proc->proc_info == nullptr || decl->proc->proc_info->body == nullptr ||
-	    (pe != nullptr && pe->kind == Entity_Procedure && pe->Procedure.synchronizes != OdinAtomicMemoryOrder_relaxed)) {
+	    (pe != nullptr && pe->kind == Entity_Procedure && entity_procedure_cold(pe)->synchronizes != OdinAtomicMemoryOrder_relaxed)) {
 		return;
 	}
 	// nothing, while within itself
@@ -1400,7 +1400,7 @@ gb_internal void check_atomic_bodies(ProcInfo **procs, isize count) {
 		}
 		for (AtomicAt const &at : s.guarded_writes) {
 			Entity *loc = check_atomic_location(at.node);
-			Entity *guard = loc->Variable.guarded_by;
+			Entity *guard = entity_variable_cold(loc)->guarded_by;
 			bool skip = false;
 			AtomicObject guard_obj = check_atomic_guard_object(at.node, guard, &skip);
 			if (skip || check_atomic_guard_held(s.syncs, at, guard_obj, true)) {
@@ -1413,7 +1413,7 @@ gb_internal void check_atomic_bodies(ProcInfo **procs, isize count) {
 		}
 		for (AtomicAt const &at : s.guarded_reads) {
 			Entity *loc = check_atomic_location(at.node);
-			Entity *guard = loc->Variable.guarded_by;
+			Entity *guard = entity_variable_cold(loc)->guarded_by;
 			bool skip = false;
 			AtomicObject guard_obj = check_atomic_guard_object(at.node, guard, &skip);
 			if (skip || check_atomic_guard_held(s.syncs, at, guard_obj, false)) {
@@ -1712,7 +1712,7 @@ gb_internal void check_atomics(Checker *c) {
 				continue;
 			}
 
-			if (entry.key->Variable.thread_local_model.len != 0) {
+			if (entity_variable_cold(entry.key)->thread_local_model.len != 0) {
 				if (ast_file_analysis(uses.first->file(), AnalysisFlag_Atomic)) {
 					array_add(&reports, AtomicReport{AtomicReport_ThreadLocal, uses.first, nullptr});
 				}
@@ -1950,7 +1950,7 @@ gb_internal void check_atomics(Checker *c) {
 			case AtomicReport_Release: {
 				warning(r.site, "'%s' is written with release ordering, but it is only loaded with relaxed ordering, so the release orders nothing", str);
 				Entity *e = entity_of_node(r.other->CallExpr.proc);
-				if (e != nullptr && e->kind == Entity_Procedure && e->Procedure.futex == ProcedureFutex_Wait) {
+				if (e != nullptr && e->kind == Entity_Procedure && entity_procedure_cold(e)->futex == ProcedureFutex_Wait) {
 					error_line("\tSuggestion: A futex wait does not acquire, so load it with .Acquire after the wait at %s, or write it with .Relaxed\n", other);
 				} else {
 					error_line("\tSuggestion: Load it with .Acquire, e.g. at %s, or write it with .Relaxed\n", other);
@@ -2007,19 +2007,19 @@ gb_internal void check_atomics(Checker *c) {
 	per_thread_array_gather(&c->info.guarded_entities_queue, &guarded);
 	atomic_has_guarded = false;
 	for (Entity *ge : guarded) {
-		if (ge->Variable.guarded_by == nullptr && ge->Variable.guarded_by_expr != nullptr) {
-			Ast *gexpr = unparen_expr(ge->Variable.guarded_by_expr);
+		if (entity_variable_cold(ge)->guarded_by == nullptr && entity_variable_cold(ge)->guarded_by_expr != nullptr) {
+			Ast *gexpr = unparen_expr(entity_variable_cold(ge)->guarded_by_expr);
 			Entity *guard = nullptr;
 			if (gexpr != nullptr && gexpr->kind == Ast_Ident && ge->scope != nullptr) {
 				guard = scope_lookup(ge->scope, gexpr->Ident.interned, gexpr->Ident.hash);
 			}
 			if (guard == nullptr || guard->kind != Entity_Variable) {
-				error(ge->Variable.guarded_by_expr, "Invalid @(guarded_by=...) target; expected a mutex variable");
+				error(entity_variable_cold(ge)->guarded_by_expr, "Invalid @(guarded_by=...) target; expected a mutex variable");
 			} else {
-				ge->Variable.guarded_by = guard;
+				entity_variable_cold_mut(ge)->guarded_by = guard;
 			}
 		}
-		if (ge->Variable.guarded_by != nullptr) {
+		if (entity_variable_cold(ge)->guarded_by != nullptr) {
 			atomic_has_guarded = true;
 		}
 	}
@@ -2045,7 +2045,7 @@ gb_internal void check_atomics(Checker *c) {
 	auto queue = array_make<DeclInfo *>(temporary_allocator(), 0, 16);
 	for (auto const &entry : *callers_of) {
 		Entity *e = entry.key->entity;
-		if (e == nullptr || e->kind != Entity_Procedure || e->Procedure.synchronizes == OdinAtomicMemoryOrder_relaxed) {
+		if (e == nullptr || e->kind != Entity_Procedure || entity_procedure_cold(e)->synchronizes == OdinAtomicMemoryOrder_relaxed) {
 			continue;
 		}
 		for (DeclInfo *caller : entry.value) {

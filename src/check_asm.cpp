@@ -677,7 +677,7 @@ gb_internal void asm_call_pin_candidates(Asm_riscv *asm_ctx, AsmRegClass reg_cla
 // lets LLVM drop the moves into it of an input tied to that output
 template <typename AsmCtx>
 gb_internal bool asm_register_family_is_pinned_output(AsmCtx *asm_ctx, Entity *tmpl_entity, String family) {
-	for (auto const &ed : tmpl_entity->AsmTemplate.decls) {
+	for (auto const &ed : tmpl_entity->AsmTemplate->decls) {
 		if (ed.param_group != AsmTemplateEntityDeclParamGroup_Output || ed.pin.len == 0) {
 			continue;
 		}
@@ -697,7 +697,7 @@ gb_internal void asm_clobber_written_register(AsmCtx *asm_ctx, Entity *tmpl_enti
 	if (asm_register_family_is_pinned_output(asm_ctx, tmpl_entity, family)) {
 		return;
 	}
-	string_set_add(&tmpl_entity->AsmTemplate.clobber_registers_set, family);
+	string_set_add(&tmpl_entity->AsmTemplate->clobber_registers_set, family);
 }
 
 // NOTE(bill): name each register by its family (%eax as rax) so the same register is never named twice;
@@ -811,7 +811,7 @@ gb_internal void check_asm_call_facts(AsmCtx *asm_ctx, Entity *tmpl_entity, AsmI
 		}
 	}
 
-	for (auto const &ed : tmpl_entity->AsmTemplate.decls) {
+	for (auto const &ed : tmpl_entity->AsmTemplate->decls) {
 		if (ed.param_group == AsmTemplateEntityDeclParamGroup_Output && ed.pin.len != 0) {
 			array_add(&facts->gen_params, ed.entity);
 		}
@@ -852,7 +852,7 @@ gb_internal String check_asm_operand_register(Entity *tmpl_entity, Operand const
 	if (e == nullptr) {
 		return {};
 	}
-	auto const &decls = tmpl_entity->AsmTemplate.decls;
+	auto const &decls = tmpl_entity->AsmTemplate->decls;
 	AsmTemplateEntityDecl *ed = check_asm_find_decl(e, decls);
 	return asm_decl_resolve_pin(decls, ed ? ed->total_index : -1);
 }
@@ -1159,7 +1159,7 @@ gb_internal void check_asm_mark_input_written(Array<AsmTemplateEntityDecl> const
 gb_internal bool check_asm_is_immediate_param(Entity *tmpl_entity, Operand const *o) {
 	Entity *pe = entity_of_node(o->expr);
 	if (pe != nullptr && pe->kind == Entity_Variable) {
-		return check_asm_find_kind(pe, tmpl_entity->AsmTemplate.decls) == AsmTemplateEntityDecl_Immediate;
+		return check_asm_find_kind(pe, tmpl_entity->AsmTemplate->decls) == AsmTemplateEntityDecl_Immediate;
 	}
 	return false;
 }
@@ -1170,7 +1170,7 @@ gb_internal bool check_asm_template_feature_is_enabled(Entity *tmpl_entity, Stri
 	if (check_target_feature_is_enabled(feature, nullptr)) {
 		return true;
 	}
-	Type *pt = tmpl_entity->AsmTemplate.proc_type;
+	Type *pt = tmpl_entity->AsmTemplate->proc_type;
 	GB_ASSERT(pt->kind == Type_Proc);
 	String req = pt->Proc.require_target_feature;
 	String en  = pt->Proc.enable_target_feature;
@@ -2070,7 +2070,7 @@ gb_internal bool check_mnemonic(AsmCtx *asm_ctx, CheckerContext *ctx, Entity *tm
 	// matching table entry wins.
 	auto implicit_operands_match_pins = [&](typename AsmCtx::Encoding const &form) {
 		GB_ASSERT(tmpl_entity->kind == Entity_AsmTemplate);
-		auto const &decls = tmpl_entity->AsmTemplate.decls;
+		auto const &decls = tmpl_entity->AsmTemplate->decls;
 
 		for (auto slot : form.ops) {
 			if (slot == asm_ctx->OP_NONE || asm_slot_is_written(asm_ctx, slot)) {
@@ -2243,7 +2243,7 @@ gb_internal bool check_mnemonic(AsmCtx *asm_ctx, CheckerContext *ctx, Entity *tm
 			}
 		}
 
-		auto *ate = &tmpl_entity->AsmTemplate;
+		auto *ate = tmpl_entity->AsmTemplate;
 
 		instr->mnemonic = mnemonic;
 		instr->valid_form_index = cast(i32)valid_form_index;
@@ -2965,7 +2965,7 @@ gb_internal void check_asm_instruction_operand(AsmCtx *asm_ctx, CheckerContext *
 	operand->type = t_invalid;
 
 	GB_ASSERT(entity->kind == Entity_AsmTemplate);
-	auto *ate = &entity->AsmTemplate;
+	auto *ate = entity->AsmTemplate;
 
 	Scope *param_scope = ate->param_scope;
 	Scope *label_scope = ate->label_scope;
@@ -3489,7 +3489,7 @@ gb_internal void check_asm_instruction_operand(AsmCtx *asm_ctx, CheckerContext *
 // otherwise name: LLVM already knows the template writes an output or scratch, and an input there is tied to a discarded output.
 template <typename AsmCtx>
 gb_internal void check_asm_template_call_clobbers(AsmCtx *asm_ctx, Entity *entity, AstAsmTemplate *at) {
-	auto *ate = &entity->AsmTemplate;
+	auto *ate = entity->AsmTemplate;
 
 	// NOTE(bill): the registers the template already uses: those it names or reads implicitly (e.g. %rdx for div),
 	// those its parameters are pinned to, and those it clobbers (which includes every register it writes)
@@ -3583,7 +3583,7 @@ gb_internal void check_asm_template_call_clobbers(AsmCtx *asm_ctx, Entity *entit
 // NOTE(bill): the signature is everything needed to call an asm template, the rest is checked by `check_asm_template_body`
 gb_internal bool check_asm_template_signature(CheckerContext *ctx, Entity *entity, DeclInfo *d) {
 	GB_ASSERT(entity->kind == Entity_AsmTemplate);
-	auto *ate = &entity->AsmTemplate;
+	auto *ate = entity->AsmTemplate;
 
 	ast_node(at, AsmTemplate, d->init_expr);
 
@@ -3622,7 +3622,7 @@ gb_internal bool check_asm_template_signature(CheckerContext *ctx, Entity *entit
 template <typename AsmCtx>
 gb_internal void check_asm_template_body(AsmCtx *asm_ctx, CheckerContext *ctx, Entity *entity, DeclInfo *d) {
 	GB_ASSERT(entity->kind == Entity_AsmTemplate);
-	auto *ate = &entity->AsmTemplate;
+	auto *ate = entity->AsmTemplate;
 
 	ast_node(at, AsmTemplate, d->init_expr);
 
@@ -4120,7 +4120,7 @@ gb_internal void check_asm_template_body_from_entity(CheckerContext *c, Entity *
 	DeclInfo *d = e->decl_info;
 	GB_ASSERT(d != nullptr);
 
-	Entity *anonymous_entity = e->AsmTemplate.node->AsmTemplate.anonymous_entity;
+	Entity *anonymous_entity = e->AsmTemplate->node->AsmTemplate.anonymous_entity;
 	if (anonymous_entity != nullptr && anonymous_entity != e) {
 		// NOTE(bill): the call it is in was checked again and only the entity it made last is used
 		return;

@@ -1185,7 +1185,7 @@ gb_internal bool find_or_generate_polymorphic_procedure(CheckerContext *old_c, E
 	}
 
 	Ast *ident = nullptr;
-	DeferredProcedure dp = base_entity->Procedure.deferred_procedure;
+	DeferredProcedure dp = entity_procedure_cold(base_entity)->deferred_procedure;
 	if (Entity *dst = dp.entity) {
 		if (dst == base_entity || entity_has_deferred_procedure(dst)) {
 			dp = {};
@@ -1331,7 +1331,7 @@ gb_internal bool find_or_generate_polymorphic_procedure(CheckerContext *old_c, E
 		entity_type = strip_poly_specialized_proc_type(final_proc_type);
 	}
 	Entity *entity = alloc_entity_procedure(nullptr, token, entity_type, tags);
-	entity->Procedure.deferred_procedure = dp;
+	entity_procedure_cold_mut(entity)->deferred_procedure = dp;
 	entity->state.store(EntityState_Resolved);
 	entity->identifier = ident;
 
@@ -1347,11 +1347,17 @@ gb_internal bool find_or_generate_polymorphic_procedure(CheckerContext *old_c, E
 	entity->Procedure.no_sanitize_address = base_entity->Procedure.no_sanitize_address;
 	entity->Procedure.no_sanitize_memory  = base_entity->Procedure.no_sanitize_memory;
 	entity->Procedure.no_sanitize_thread  = base_entity->Procedure.no_sanitize_thread;
-	entity->Procedure.futex = base_entity->Procedure.futex;
-	entity->Procedure.futex_parameter = base_entity->Procedure.futex_parameter;
-	entity->Procedure.synchronizes        = base_entity->Procedure.synchronizes;
-	entity->Procedure.synchronizes_shared = base_entity->Procedure.synchronizes_shared;
-	entity->Procedure.fast_math_flags     = base_entity->Procedure.fast_math_flags;
+	if (base_entity->Procedure.cold != nullptr) {
+		EntityProcedureCold const *bc = base_entity->Procedure.cold;
+		if (bc->futex != ProcedureFutex_None || bc->synchronizes != 0 || bc->synchronizes_shared || bc->fast_math_flags != 0) {
+			EntityProcedureCold *ec = entity_procedure_cold_mut(entity);
+			ec->futex               = bc->futex;
+			ec->futex_parameter     = bc->futex_parameter;
+			ec->synchronizes        = bc->synchronizes;
+			ec->synchronizes_shared = bc->synchronizes_shared;
+			ec->fast_math_flags     = bc->fast_math_flags;
+		}
+	}
 	entity->Procedure.generated_from_polymorphic = true;
 	entity->Procedure.no_warn_excessive_inlining = base_entity->Procedure.no_warn_excessive_inlining;
 
@@ -2454,8 +2460,11 @@ gb_internal CIdentSuggestion const c_ident_suggestions[] = {
 };
 
 gb_internal Entity *resolve_alias_entity(CheckerContext *c, Entity *e, Type *named_type) {
-	if (e->kind == Entity_Constant && e->state == EntityState_Unresolved) {
+	EntityState state = e->state.load();
+	if (e->kind == Entity_Constant && state == EntityState_Unresolved) {
 		check_entity_decl(c, e, nullptr, named_type);
+	} else if (state == EntityState_InProgress) {
+		wait_for_entity(e);
 	}
 	return entity_alias_target(e);
 }
@@ -7988,9 +7997,9 @@ gb_internal bool entity_has_default_parameter_value(Entity *e) {
 	}
 	switch (e->kind) {
 	case Entity_Variable:
-		return e->Variable.param_value.kind != ParameterValue_Invalid;
+		return e->Variable.param_value != nullptr && e->Variable.param_value->kind != ParameterValue_Invalid;
 	case Entity_Constant:
-		return e->Constant.param_value.kind != ParameterValue_Invalid;
+		return e->Constant.param_value != nullptr && e->Constant.param_value->kind != ParameterValue_Invalid;
 	default:
 		return false;
 	}
@@ -8318,7 +8327,7 @@ gb_internal isize get_procedure_param_count_excluding_defaults(Type *pt, isize *
 				}
 
 				if (e->kind == Entity_Variable) {
-					if (e->Variable.param_value.kind != ParameterValue_Invalid) {
+					if (e->Variable.param_value != nullptr && e->Variable.param_value->kind != ParameterValue_Invalid) {
 						param_count--;
 						continue;
 					}
@@ -8338,7 +8347,7 @@ gb_internal isize get_procedure_param_count_excluding_defaults(Type *pt, isize *
 			}
 
 			if (e->kind == Entity_Variable) {
-				if (e->Variable.param_value.kind != ParameterValue_Invalid) {
+				if (e->Variable.param_value != nullptr && e->Variable.param_value->kind != ParameterValue_Invalid) {
 					param_count_excluding_defaults--;
 					continue;
 				}
@@ -8672,12 +8681,12 @@ gb_internal CallArgumentError check_call_arguments_internal(CheckerContext *c, A
 		Entity *e = pt->params->Tuple.variables[i];
 		bool context_allocator_error = false;
 		if (e->kind == Entity_Variable) {
-			if (e->Variable.param_value.kind != ParameterValue_Invalid) {
+			if (e->Variable.param_value != nullptr && e->Variable.param_value->kind != ParameterValue_Invalid) {
 				if (ast_file_vet_explicit_allocators(c->file) && !checking_proc_group) {
 					// NOTE(lucas): check if we are trying to default to context.allocator or context.temp_allocator
-					if (e->Variable.param_value.original_ast_expr->kind == Ast_SelectorExpr) {
-						auto& expr = e->Variable.param_value.original_ast_expr->SelectorExpr.expr;
-						auto& selector = e->Variable.param_value.original_ast_expr->SelectorExpr.selector;
+					if (e->Variable.param_value->original_ast_expr->kind == Ast_SelectorExpr) {
+						auto& expr = e->Variable.param_value->original_ast_expr->SelectorExpr.expr;
+						auto& selector = e->Variable.param_value->original_ast_expr->SelectorExpr.selector;
 						if (expr->kind == Ast_Implicit &&
 							expr->Implicit.string == STR_LIT("context") &&
 							selector->kind == Ast_Ident &&
@@ -8689,7 +8698,8 @@ gb_internal CallArgumentError check_call_arguments_internal(CheckerContext *c, A
 				}
 
 				if (!context_allocator_error) {
-					if (is_type_polymorphic(e->type) && (e->Variable.param_value.kind == ParameterValue_Constant || e->Variable.param_value.kind == ParameterValue_Deferred)) {
+					ParameterValue const &pv = *e->Variable.param_value;
+					if (is_type_polymorphic(e->type) && (pv.kind == ParameterValue_Constant || pv.kind == ParameterValue_Deferred)) {
 						// NOTE(Jeroen): The parameter type is still polymorphic, so a constant default
 						// (e.g. `y: T = 0`) or a deferred one (e.g. `y: T = T{}`)
 						// cannot be typed as '$T' here.
@@ -8699,19 +8709,19 @@ gb_internal CallArgumentError check_call_arguments_internal(CheckerContext *c, A
 						// against the concrete type.
 						ordered_operands[i].mode = Addressing_Invalid;
 						ordered_operands[i].type = t_invalid;
-						ordered_operands[i].expr = e->Variable.param_value.original_ast_expr;
+						ordered_operands[i].expr = pv.original_ast_expr;
 						ordered_operands[i].deferred_untyped_arg = true;
 					} else {
 						ordered_operands[i].mode = Addressing_Value;
 						ordered_operands[i].type = e->type;
-						if (e->Variable.param_value.kind == ParameterValue_Nil)
+						if (pv.kind == ParameterValue_Nil)
 							ordered_operands[i].type = t_untyped_nil;
-						if (e->Variable.param_value.kind == ParameterValue_Constant) {
+						if (pv.kind == ParameterValue_Constant) {
 							// so a `#const` parameter accepts its own default
 							ordered_operands[i].mode  = Addressing_Constant;
-							ordered_operands[i].value = e->Variable.param_value.value;
+							ordered_operands[i].value = pv.value;
 						}
-						ordered_operands[i].expr = e->Variable.param_value.original_ast_expr;
+						ordered_operands[i].expr = pv.original_ast_expr;
 					}
 
 					dummy_argument_count += 1;
@@ -8896,8 +8906,8 @@ gb_internal CallArgumentError check_call_arguments_internal(CheckerContext *c, A
 			// LLVM evaluates these defaults in the caller.
 			// Replay the selected expression's bindings there including on a specialization lookup hit.
 			if (build_context.fingerprint_mode != Fingerprint_Disabled && !visited[i] &&
-			    param->kind == Entity_Variable && param->Variable.param_value.kind == ParameterValue_Value) {
-				for (Ast *site : param->Variable.param_value.runtime.sites) {
+			    param->kind == Entity_Variable && param->Variable.param_value != nullptr && param->Variable.param_value->kind == ParameterValue_Value) {
+				for (Ast *site : param->Variable.param_value->runtime.sites) {
 					record_fingerprint_site(c, site);
 				}
 			}
@@ -8905,14 +8915,15 @@ gb_internal CallArgumentError check_call_arguments_internal(CheckerContext *c, A
 				o->deferred_untyped_arg = false;
 				o->mode = Addressing_Value;
 				o->type = param->type;
-				o->expr = param->Variable.param_value.original_ast_expr;
-				switch (param->Variable.param_value.kind) {
+				ParameterValue pv = entity_variable_param_value(param);
+				o->expr = pv.original_ast_expr;
+				switch (pv.kind) {
 				case ParameterValue_Nil:
 					o->type = t_untyped_nil;
 					break;
 				case ParameterValue_Constant:
 					o->mode  = Addressing_Constant;
-					o->value = param->Variable.param_value.value;
+					o->value = pv.value;
 					break;
 				case ParameterValue_Invalid:
 					o->mode = Addressing_Invalid;
@@ -10786,7 +10797,7 @@ gb_internal CallArgumentError check_polymorphic_record_type(CheckerContext *c, O
 		if (e->kind != Entity_Constant) {
 			break;
 		}
-		if (e->Constant.param_value.kind == ParameterValue_Invalid) {
+		if (e->Constant.param_value == nullptr || e->Constant.param_value->kind == ParameterValue_Invalid) {
 			break;
 		}
 	}
@@ -10908,9 +10919,10 @@ gb_internal CallArgumentError check_polymorphic_record_type(CheckerContext *c, O
 					missing_count += 1;
 					o->mode = Addressing_Constant;
 					o->type = default_type(e->type);
-					o->expr = unparen_expr(e->Constant.param_value.original_ast_expr);
-					if (e->Constant.param_value.kind == ParameterValue_Constant) {
-						o->value = e->Constant.param_value.value;
+					ParameterValue pv = entity_constant_param_value(e);
+					o->expr = unparen_expr(pv.original_ast_expr);
+					if (pv.kind == ParameterValue_Constant) {
+						o->value = pv.value;
 					}
 				} else if (e->kind == Entity_TypeName) {
 					missing_count += 1;
@@ -11158,7 +11170,7 @@ gb_internal void check_objc_call_expr(CheckerContext *c, Operand *operand, Ast *
 				return_type = alloc_type_pointer(type);
 			} else {
 				// `Type_method()` or `pkg.Type_method()`
-				return_type = alloc_type_pointer(proc_entity->Procedure.objc_class->type);
+				return_type = alloc_type_pointer(entity_procedure_cold(proc_entity)->objc_class->type);
 			}
 		}
 
@@ -11323,7 +11335,7 @@ gb_internal ExprKind check_call_expr(CheckerContext *c, Operand *operand, Ast *c
 	Entity *initial_entity = entity_of_node(operand->expr);
 
 	if (initial_entity != nullptr && initial_entity->kind == Entity_Procedure) {
-		if (initial_entity->Procedure.deferred_procedure.entity != nullptr) {
+		if (entity_procedure_cold(initial_entity)->deferred_procedure.entity != nullptr) {
 			if ((check_vet_flags(c) & VetFlag_RequireWith) != 0 && c->with_opener_call != call) {
 				error(operand->expr, "Deferred procedure call requires a 'with' statement (-vet-require-with)");
 			}
@@ -11379,7 +11391,7 @@ gb_internal ExprKind check_call_expr(CheckerContext *c, Operand *operand, Ast *c
 	Entity *callee = entity_of_node(call->CallExpr.proc);
 	if (callee != nullptr && callee->kind == Entity_Procedure) {
 		if ((call->viral_state_flags & ViralStateFlag_ContainsDeferredProcedure) == 0 &&
-		    callee->Procedure.deferred_procedure.entity != nullptr) {
+		    entity_procedure_cold(callee)->deferred_procedure.entity != nullptr) {
 			if ((check_vet_flags(c) & VetFlag_RequireWith) != 0 && c->with_opener_call != call) {
 				error(call->CallExpr.proc, "Deferred procedure call requires a 'with' statement (-vet-require-with)");
 			}
@@ -11393,13 +11405,13 @@ gb_internal ExprKind check_call_expr(CheckerContext *c, Operand *operand, Ast *c
 			per_thread_array_add(&c->info->checked_calls_queue, CheckedCall{c->curr_proc_decl, callee});
 
 			// NOTE(bill): The deferred procedure is called at the end of the scope, see `escape_defer_call`.
-			Entity *deferred = callee->Procedure.deferred_procedure.entity;
+			Entity *deferred = entity_procedure_cold(callee)->deferred_procedure.entity;
 			if (deferred != nullptr) {
 				per_thread_array_add(&c->info->checked_calls_queue, CheckedCall{c->curr_proc_decl, deferred});
 			}
 		}
-		if (callee->Procedure.futex != ProcedureFutex_None && call->CallExpr.args.count > 0 && analysis_in_use(AnalysisFlag_Atomic)) {
-			per_thread_array_add(&c->info->checked_atomics_queue, CheckedAtomic{call, c->curr_proc_decl, BuiltinProc_Invalid, callee->Procedure.futex});
+		if (entity_procedure_cold(callee)->futex != ProcedureFutex_None && call->CallExpr.args.count > 0 && analysis_in_use(AnalysisFlag_Atomic)) {
+			per_thread_array_add(&c->info->checked_atomics_queue, CheckedAtomic{call, c->curr_proc_decl, BuiltinProc_Invalid, entity_procedure_cold(callee)->futex});
 		}
 	}
 
@@ -13445,7 +13457,7 @@ gb_internal ExprKind check_compound_literal(CheckerContext *c, Operand *o, Ast *
 			for (isize i = min_field_count-1; i >= 0; i--) {
 				Entity *e = t->Struct.fields[i];
 				GB_ASSERT(e->kind == Entity_Variable);
-				if (e->Variable.param_value.kind != ParameterValue_Invalid) {
+				if (e->Variable.param_value != nullptr && e->Variable.param_value->kind != ParameterValue_Invalid) {
 					min_field_count--;
 				} else {
 					break;

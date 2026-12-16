@@ -851,8 +851,8 @@ gb_internal OdinDocEntityIndex odin_doc_add_entity(OdinDocWriter *w, Entity *e) 
 		docs = e->decl_info->docs;
 	}
 	if (e->kind == Entity_Variable) {
-		if (!comment) { comment          = e->Variable.comment; }
-		if (!docs)    { docs             = e->Variable.docs; }
+		if (!comment) { comment          = entity_variable_cold(e)->comment; }
+		if (!docs)    { docs             = entity_variable_cold(e)->docs; }
 	} else if (e->kind == Entity_Constant) {
 		if (!comment) { comment          = e->Constant.comment; }
 		if (!docs)    { docs             = e->Constant.docs; }
@@ -893,11 +893,11 @@ gb_internal OdinDocEntityIndex odin_doc_add_entity(OdinDocWriter *w, Entity *e) 
 
 		if (e->Variable.is_foreign) { flags |= OdinDocEntityFlag_Foreign; }
 		if (e->Variable.is_export)  { flags |= OdinDocEntityFlag_Export;  }
-		if (e->Variable.thread_local_model != "") {
+		if (entity_variable_cold(e)->thread_local_model != "") {
 			flags |= OdinDocEntityFlag_Var_Thread_Local;
 		}
 		if (e->flags & EntityFlag_Static) { flags |= OdinDocEntityFlag_Var_Static; }
-		link_name = e->Variable.link_name;
+		link_name = entity_variable_cold(e)->link_name;
 		if (init_expr == nullptr) {
 			init_expr = e->Variable.init_expr;
 		}
@@ -917,7 +917,7 @@ gb_internal OdinDocEntityIndex odin_doc_add_entity(OdinDocWriter *w, Entity *e) 
 	case Entity_Procedure:
 		if (e->Procedure.is_foreign) { flags |= OdinDocEntityFlag_Foreign; }
 		if (e->Procedure.is_export)  { flags |= OdinDocEntityFlag_Export;  }
-		link_name = e->Procedure.link_name;
+		link_name = entity_procedure_cold(e)->link_name;
 		break;
 	case Entity_Builtin:
 		{
@@ -966,8 +966,8 @@ gb_internal OdinDocEntityIndex odin_doc_add_entity(OdinDocWriter *w, Entity *e) 
 		if (e->kind == Entity_Constant) {
 			if (e->Constant.flags & EntityConstantFlag_ImplicitEnumValue) {
 				init_string = {}; // Blank
-			} else if (e->Constant.param_value.original_ast_expr) {
-				init_string = odin_doc_expr_string(w, e->Constant.param_value.original_ast_expr);
+			} else if (e->Constant.param_value != nullptr && e->Constant.param_value->original_ast_expr) {
+				init_string = odin_doc_expr_string(w, e->Constant.param_value->original_ast_expr);
 			} else {
 				gbString s = exact_value_to_string(e->Constant.value);
 				String str = string_intern_string(make_string(cast(u8 *)s, gb_string_length(s)));
@@ -975,8 +975,8 @@ gb_internal OdinDocEntityIndex odin_doc_add_entity(OdinDocWriter *w, Entity *e) 
 				init_string = odin_doc_write_string(w, str);
 			}
 		} else if (e->kind == Entity_Variable) {
-			if (e->Variable.param_value.original_ast_expr) {
-				init_string = odin_doc_expr_string(w, e->Variable.param_value.original_ast_expr);
+			if (e->Variable.param_value != nullptr && e->Variable.param_value->original_ast_expr) {
+				init_string = odin_doc_expr_string(w, e->Variable.param_value->original_ast_expr);
 			}
 		}
 	}
@@ -1036,10 +1036,10 @@ gb_internal void odin_doc_update_entities(OdinDocWriter *w) {
 			if (w->state == OdinDocWriterState_Writing) {
 				GB_ASSERT(type_index != 0);
 			}
-			foreign_library = odin_doc_add_entity(w, e->Variable.foreign_library);
+			foreign_library = odin_doc_add_entity(w, entity_variable_cold(e)->foreign_library);
 			break;
 		case Entity_Procedure:
-			foreign_library = odin_doc_add_entity(w, e->Procedure.foreign_library);
+			foreign_library = odin_doc_add_entity(w, entity_procedure_cold(e)->foreign_library);
 			break;
 		case Entity_ProcGroup:
 			{

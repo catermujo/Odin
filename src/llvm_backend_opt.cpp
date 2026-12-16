@@ -60,7 +60,7 @@ gb_internal void lb_run_fast_float_math_pass(lbProcedure *p) {
 	GB_ASSERT(e->kind == Entity_Procedure);
 
 
-	u64 fast_math_flags = e->Procedure.fast_math_flags;
+	u64 fast_math_flags = entity_procedure_cold(e)->fast_math_flags;
 	LLVMFastMathFlags llvm_flags = 0;
 	if (fast_math_flags & (1ull << OdinFastMath_Allow_Reassoc))    llvm_flags |= LLVMFastMathAllowReassoc;
 	if (fast_math_flags & (1ull << OdinFastMath_No_NaNs))          llvm_flags |= LLVMFastMathNoNaNs;

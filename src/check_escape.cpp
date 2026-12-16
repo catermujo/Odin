@@ -1969,7 +1969,7 @@ gb_internal int escape_use_cmp(void const *a, void const *b) {
 // a local only an assignment changes, as its address was not taken and it is not the caller's memory
 gb_internal bool escape_bounds_entity(EscapeAnalysis *ea, Entity *e) {
 	if (!escape_is_local(e) || escape_is_using_field(e) || escape_is_reference(e) ||
-	    e->Variable.thread_local_model.len != 0 || escape_contains(ea->bounds_escaped, e)) {
+	    entity_variable_cold(e)->thread_local_model.len != 0 || escape_contains(ea->bounds_escaped, e)) {
 		return false;
 	}
 	// a larger parameter, or one passed `#by_ptr`, is the caller's own value
@@ -3277,12 +3277,12 @@ gb_internal isize escape_deferred_param(TypeProc *pt, DeferredProcedureKind kind
 
 // the deferred procedure of what a call goes to, when what it does is known
 gb_internal EscapeDeferredCall *escape_deferred_call(EscapeAnalysis *ea, Ast *call, Entity *e) {
-	Entity *deferred = e->Procedure.deferred_procedure.entity;
+	Entity *deferred = entity_procedure_cold(e)->deferred_procedure.entity;
 	if (deferred == nullptr) {
 		return nullptr;
 	}
 
-	DeferredProcedureKind kind = e->Procedure.deferred_procedure.kind;
+	DeferredProcedureKind kind = entity_procedure_cold(e)->deferred_procedure.kind;
 	switch (kind) {
 	case DeferredProcedure_in_by_ptr:
 	case DeferredProcedure_out_by_ptr:
@@ -3486,10 +3486,10 @@ gb_internal bool escape_call_uses_temp_allocator(Ast *call, TypeProc *pt) {
 	Slice<Entity *> const &params = pt->params->Tuple.variables;
 	for_array(i, params) {
 		Entity *p = params[i];
-		if (p->kind != Entity_Variable || p->Variable.param_value.kind != ParameterValue_Expression) {
+		if (p->kind != Entity_Variable || p->Variable.param_value == nullptr || p->Variable.param_value->kind != ParameterValue_Expression) {
 			continue;
 		}
-		if (!escape_is_temp_allocator(p->Variable.param_value.ast_value)) {
+		if (!escape_is_temp_allocator(p->Variable.param_value->ast_value)) {
 			continue;
 		}
 		// Check whether the caller explicitly supplied this parameter

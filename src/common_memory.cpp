@@ -69,6 +69,7 @@ struct Arena {
 	isize         temp_count;
 	Thread *      parent_thread;
 	bool          custom_arena;
+	MemoryBlock * free_block; // 1 warm zeroed block to avoid mmap/munmap churn on temporary arenas
 };
 
 enum {
@@ -126,14 +127,20 @@ gb_internal void *arena_alloc(Arena *arena, isize min_size, isize alignment) {
 			arena->minimum_block_size = DEFAULT_MINIMUM_BLOCK_SIZE;
 		}
 		
-		isize block_size = gb_max(size, arena->minimum_block_size);
-		
-		#if defined(GB_SYSTEM_WINDOWS)
-		bool commit = false;
-		#else
-		bool commit = true;
-		#endif
-		MemoryBlock *new_block = virtual_memory_alloc(block_size, commit);
+		MemoryBlock *new_block = nullptr;
+		if (arena->free_block != nullptr && arena->free_block->size >= size) {
+			new_block = arena->free_block;
+			arena->free_block = nullptr;
+		} else {
+			isize block_size = gb_max(size, arena->minimum_block_size);
+			
+			#if defined(GB_SYSTEM_WINDOWS)
+			bool commit = false;
+			#else
+			bool commit = true;
+			#endif
+			new_block = virtual_memory_alloc(block_size, commit);
+		}
 		new_block->prev = arena->curr_block;
 		arena->curr_block = new_block;
 	}
@@ -226,6 +233,10 @@ gb_internal void arena_free_all(Arena *arena) {
 		MemoryBlock *free_block = arena->curr_block;
 		arena->curr_block = free_block->prev;
 		virtual_memory_dealloc(free_block);
+	}
+	if (arena->free_block != nullptr) {
+		virtual_memory_dealloc(arena->free_block);
+		arena->free_block = nullptr;
 	}
 }
 
@@ -480,10 +491,18 @@ void arena_temp_end(ArenaTemp const &temp) {
 		GB_ASSERT_MSG(memory_block_found, "memory block stored within ArenaTemp not owned by Arena");
 
 		while (arena->curr_block != temp.block) {
-			MemoryBlock *free_block = arena->curr_block;
-			if (free_block != nullptr) {
-				arena->curr_block = free_block->prev;
-				virtual_memory_dealloc(free_block);
+			MemoryBlock *block_to_free = arena->curr_block;
+			if (block_to_free != nullptr) {
+				arena->curr_block = block_to_free->prev;
+				if (arena->free_block == nullptr && block_to_free->size <= DEFAULT_MINIMUM_BLOCK_SIZE) {
+					// Keep one warm zeroed block to avoid mmap/munmap churn across temp guards.
+					gb_zero_size(block_to_free->base, block_to_free->used);
+					block_to_free->used = 0;
+					block_to_free->prev = nullptr;
+					arena->free_block = block_to_free;
+				} else {
+					virtual_memory_dealloc(block_to_free);
+				}
 			}
 		}
 

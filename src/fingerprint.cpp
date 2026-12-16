@@ -195,7 +195,7 @@ gb_internal void fp_name(Fingerprint *h, Entity *e) {
 	Entity *original = e;
 	if (e->kind == Entity_Procedure && e->decl_info != nullptr && e->decl_info->proc != nullptr) {
 		fp_add(h, fp_type_id(proc_entity_full_type(e)));
-		fp_add(h, e->Procedure.link_name);
+		fp_add(h, entity_procedure_cold(e)->link_name);
 
 		if (DeclInfo *parent = enclosing_proc_decl(e->decl_info)) {
 			fp_add(h, e->scope->index);
@@ -515,7 +515,7 @@ gb_internal void fp_signature(FingerprintContext *c, Fingerprint *h, Type *t) {
 			if (v->kind == Entity_Constant) {
 				fp_value(c, h, v->Constant.value);
 			} else if (v->kind == Entity_Variable) {
-				auto &pv = v->Variable.param_value;
+				auto const &pv = v->Variable.param_value != nullptr ? *v->Variable.param_value : ParameterValue{};
 				fp_add(h, pv.kind);
 				switch (pv.kind) {
 				case ParameterValue_Invalid:
@@ -623,10 +623,10 @@ gb_internal u64 fp_interface(FingerprintContext *c, Entity *e) {
 		break;
 
 	case Entity_Variable:
-		fp_add(&h, e->Variable.link_name);
-		fp_add(&h, e->Variable.thread_local_model);
-		fp_add(&h, e->Variable.link_section);
-		fp_add(&h, e->Variable.custom_align);
+		fp_add(&h, entity_variable_cold(e)->link_name);
+		fp_add(&h, entity_variable_cold(e)->thread_local_model);
+		fp_add(&h, entity_variable_cold(e)->link_section);
+		fp_add(&h, entity_variable_cold(e)->custom_align);
 		fp_add(&h, e->Variable.is_foreign);
 		fp_add(&h, e->Variable.is_export);
 		fp_add(&h, e->Variable.is_rodata);
@@ -774,8 +774,8 @@ gb_internal u64 fp_site(FingerprintContext *c, FingerprintSource const &source, 
 			TypeProc *pt = &base_type(t)->Proc;
 			for (isize i = call.split_args->positional.count; i < pt->param_count; i++) {
 				Entity *param = pt->params->Tuple.variables[i];
-				if (param->kind == Entity_Variable && param->Variable.param_value.kind == ParameterValue_Expression) {
-					Ast *expr = caller_expression(node, pt, param->Variable.param_value);
+				if (param->kind == Entity_Variable && param->Variable.param_value != nullptr && param->Variable.param_value->kind == ParameterValue_Expression) {
+					Ast *expr = caller_expression(node, pt, *param->Variable.param_value);
 					fp_add(&h, make_string_c(expr_to_string_exact(expr, temporary_allocator())));
 				}
 			}
