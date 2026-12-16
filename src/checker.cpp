@@ -6664,12 +6664,6 @@ gb_internal void check_collect_entities(CheckerContext *c, Slice<Ast *> const &n
 	}
 }
 
-gb_internal CheckerContext *create_checker_context(Checker *c) {
-	CheckerContext *ctx = permanent_alloc_item<CheckerContext>();
-	init_checker_context(ctx, c);
-	return ctx;
-}
-
 gb_internal void check_single_global_entity(Checker *c, Entity *e, DeclInfo *d, UntypedExprInfoMap *untyped) {
 	GB_ASSERT(e != nullptr);
 	if (e->state == EntityState_Resolved)  {
@@ -6683,17 +6677,19 @@ gb_internal void check_single_global_entity(Checker *c, Entity *e, DeclInfo *d, 
 		return;
 	}
 
-	CheckerContext *ctx = create_checker_context(c);
+	CheckerContext ctx = {};
+	init_checker_context(&ctx, c);
+	defer (destroy_checker_context(&ctx));
 
 	AstFile *file = scope->file;
-	add_curr_ast_file(ctx, file);
+	add_curr_ast_file(&ctx, file);
 	AstPackage *pkg = file->pkg;
 
-	GB_ASSERT(ctx->pkg != nullptr);
+	GB_ASSERT(ctx.pkg != nullptr);
 	GB_ASSERT(e->pkg != nullptr);
-	ctx->decl = d;
-	ctx->scope = scope;
-	ctx->untyped = untyped;
+	ctx.decl = d;
+	ctx.scope = scope;
+	ctx.untyped = untyped;
 
 	if (pkg->kind == Package_Init) {
 		if (e->kind != Entity_Procedure && e->token.string == "main") {
@@ -6702,7 +6698,7 @@ gb_internal void check_single_global_entity(Checker *c, Entity *e, DeclInfo *d, 
 		}
 	}
 
-	check_entity_decl(ctx, e, d, nullptr);
+	check_entity_decl(&ctx, e, d, nullptr);
 }
 
 gb_internal bool is_string_an_identifier(String s) {
