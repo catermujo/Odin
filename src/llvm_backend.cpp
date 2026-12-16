@@ -3578,6 +3578,9 @@ gb_internal WORKER_TASK_PROC(lb_llvm_module_pass_worker_proc) {
 			&wd->global_count,
 			&wd->basic_block_count,
 			&wd->instruction_count);
+		wd->m->post_pass_instruction_count = wd->instruction_count;
+	} else if (wd->m->mod != nullptr) {
+		wd->m->post_pass_instruction_count = lb_module_cost(wd->m);
 	}
 	if (LLVM_IGNORE_VERIFICATION) {
 		return 0;
@@ -3673,6 +3676,24 @@ gb_internal Array<lbModule *> lb_modules_by_cost(lbGenerator *gen) {
 			return x->estimated_cost > y->estimated_cost ? -1 : +1;
 		}
 		return lb_module_cmp(x, y);
+	});
+	return modules;
+}
+
+gb_internal Array<lbModule *> lb_modules_by_post_pass_cost(lbGenerator *gen) {
+	auto modules = array_make<lbModule *>(heap_allocator(), 0, gen->modules.count);
+	for (auto const &entry : gen->modules) {
+		array_add(&modules, entry.value);
+	}
+	array_sort(modules, [](void const *a, void const *b) -> int {
+		lbModule *x = *cast(lbModule **)a;
+		lbModule *y = *cast(lbModule **)b;
+		i64 x_cost = x->post_pass_instruction_count > 0 ? x->post_pass_instruction_count : x->estimated_cost;
+		i64 y_cost = y->post_pass_instruction_count > 0 ? y->post_pass_instruction_count : y->estimated_cost;
+		if (x_cost != y_cost) {
+			return x_cost > y_cost ? -1 : +1;
+		}
+		return gb_strcmp(x->module_name, y->module_name);
 	});
 	return modules;
 }
@@ -4370,7 +4391,9 @@ gb_internal bool lb_llvm_object_generation(lbGenerator *gen, bool do_threading) 
 			array_init(&profile_workers, heap_allocator());
 		}
 		defer (array_free(&profile_workers));
-		for (lbModule *m : lb_modules_by_cost(gen)) {
+		Array<lbModule *> ordered_modules = lb_modules_by_post_pass_cost(gen);
+		defer (array_free(&ordered_modules));
+		for (lbModule *m : ordered_modules) {
 			if (!m->is_non_empty) {
 				lb_dispose_module_llvm_resources(m);
 				continue;
