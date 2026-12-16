@@ -218,6 +218,62 @@ struct AsmTemplateEntityDecl {
 	bool overwritten; // an input whose register the template writes, lowered as tied to a discarded output
 };
 
+struct EntityDiagInfo {
+	String deprecated_message;
+	String warning_message;
+};
+
+struct EntityVariableCold {
+	String        thread_local_model;
+	Entity *      foreign_library;
+	Ast *         foreign_library_ident;
+	String        link_name;
+	String        link_prefix;
+	String        link_suffix;
+	String        link_section;
+	i64           custom_align;
+	CommentGroup *docs;
+	CommentGroup *comment;
+	Entity *      guarded_by;      // mutex guarding this global or struct field
+	Ast *         guarded_by_expr; // unresolved @(guarded_by=...) expression on globals
+};
+
+struct EntityProcedureCold {
+	Entity *          foreign_library;
+	Ast *             foreign_library_ident;
+	String            link_name;
+	String            link_prefix;
+	String            link_suffix;
+	String            link_section;
+	String            objc_selector_name;
+	Entity *          objc_class;
+	DeferredProcedure deferred_procedure;
+	u64               fast_math_flags;
+	ProcedureFutex    futex;
+	i32               futex_parameter; // the index of what `futex` waits on or wakes
+	u8                synchronizes;        // OdinAtomicMemoryOrder, see `@(synchronizes=...)`
+	bool              synchronizes_shared; // see `@(synchronizes_shared=...)`
+};
+
+struct EntityAsmTemplate {
+	Ast *node;
+	Type *proc_type; // of its signature, as an asm group can make the entity's type invalid before its body is checked
+	bool is_volatile;
+	bool is_align_stack;
+	bool is_pure;
+
+	bool has_observable_side_effect;
+
+	Scope *param_scope;
+	Scope *label_scope;
+	Array<AsmTemplateEntityDecl> decls;
+
+	StringSet clobber_registers_set;
+	StringSet preserve_registers_set;
+	bool      clobber_flags;
+	bool      clobber_memory;
+};
+
 // An Entity is a named "thing" in the language
 struct Entity {
 	EntityKind  kind;
@@ -250,9 +306,8 @@ struct Entity {
 	std::atomic<struct lbProcedure *> code_gen_procedure;
 	std::atomic<String *>             ir_mangled_name; // the backend's name for it, published once as modules may name it in parallel
 
-	u64         order_in_src;
-	String      deprecated_message;
-	String      warning_message;
+	u64             order_in_src;
+	EntityDiagInfo *diag;
 
 	// IMPORTANT NOTE(bill): This must be a discriminated union because of patching
 	// later entity kinds
@@ -262,7 +317,7 @@ struct Entity {
 		} Dummy;
 		struct {
 			ExactValue value;
-			ParameterValue param_value;
+			ParameterValue *param_value;
 			u32 flags;
 			i32 field_group_index;
 			CommentGroup *docs;
@@ -276,25 +331,14 @@ struct Entity {
 			i32  field_group_index;
 			u8   bit_field_bit_size;
 
-			ParameterValue param_value;
+			ParameterValue *param_value;
 
 			Type *for_loop_parent_type;
 
-			String     thread_local_model;
-			Entity *   foreign_library;
-			Ast *      foreign_library_ident;
-			String     link_name;
-			String     link_prefix;
-			String     link_suffix;
-			String     link_section;
-			i64        custom_align;
-			CommentGroup *docs;
-			CommentGroup *comment;
+			EntityVariableCold *cold;
 			bool       is_foreign;
 			bool       is_export;
 			bool       is_global;
-			Entity *   guarded_by;      // mutex guarding this global or struct field
-			Ast *      guarded_by_expr; // unresolved @(guarded_by=...) expression on globals
 			bool       is_rodata;
 		} Variable;
 		struct {
@@ -310,25 +354,11 @@ struct Entity {
 		} TypeName;
 		struct {
 			u64     tags;
-			Entity *foreign_library;
-			Ast *   foreign_library_ident;
-			String  link_name;
-			String  link_prefix;
-			String  link_suffix;
-			String  link_section;
-			String  objc_selector_name;
-			Entity *objc_class;
-			DeferredProcedure deferred_procedure;
+			EntityProcedureCold *cold;
 
 			struct GenProcsData *gen_procs;
 			BlockingMutex gen_procs_mutex;
 			ProcedureOptimizationMode optimization_mode;
-			ProcedureFutex            futex;
-			i32                       futex_parameter; // the index of what `futex` waits on or wakes
-			u8                        synchronizes;        // OdinAtomicMemoryOrder, see `@(synchronizes=...)`
-			bool                      synchronizes_shared; // see `@(synchronizes_shared=...)`
-
-			u64     fast_math_flags;
 
 			bool    is_foreign                 : 1;
 			bool    is_export                  : 1;
@@ -373,26 +403,71 @@ struct Entity {
 
 			i32 asm_block_index;
 		} Label;
-		struct {
-			Ast *node;
-			Type *proc_type; // of its signature, as an asm group can make the entity's type invalid before its body is checked
-			bool is_volatile;
-			bool is_align_stack;
-			bool is_pure;
-
-			bool has_observable_side_effect;
-
-			Scope *param_scope;
-			Scope *label_scope;
-			Array<AsmTemplateEntityDecl> decls;
-
-			StringSet clobber_registers_set;
-			StringSet preserve_registers_set;
-			bool      clobber_flags;
-			bool      clobber_memory;
-		} AsmTemplate;
+		EntityAsmTemplate *AsmTemplate;
 	};
 };
+
+gb_internal gb_inline String entity_deprecated_message(Entity const *e) {
+	return (e != nullptr && e->diag != nullptr) ? e->diag->deprecated_message : String{};
+}
+gb_internal gb_inline String entity_warning_message(Entity const *e) {
+	return (e != nullptr && e->diag != nullptr) ? e->diag->warning_message : String{};
+}
+gb_internal gb_inline void entity_set_deprecated_message(Entity *e, String msg) {
+	if (msg.len == 0 && e->diag == nullptr) {
+		return;
+	}
+	if (e->diag == nullptr) {
+		e->diag = permanent_alloc_item<EntityDiagInfo>();
+	}
+	e->diag->deprecated_message = msg;
+}
+gb_internal gb_inline void entity_set_warning_message(Entity *e, String msg) {
+	if (msg.len == 0 && e->diag == nullptr) {
+		return;
+	}
+	if (e->diag == nullptr) {
+		e->diag = permanent_alloc_item<EntityDiagInfo>();
+	}
+	e->diag->warning_message = msg;
+}
+
+gb_internal gb_inline ParameterValue *alloc_parameter_value(ParameterValue const &pv) {
+	if (pv.kind == ParameterValue_Invalid) {
+		return nullptr;
+	}
+	ParameterValue *dst = permanent_alloc_item<ParameterValue>();
+	*dst = pv;
+	return dst;
+}
+gb_internal gb_inline ParameterValue entity_variable_param_value(Entity const *e) {
+	return (e != nullptr && e->Variable.param_value != nullptr) ? *e->Variable.param_value : ParameterValue{};
+}
+gb_internal gb_inline ParameterValue entity_constant_param_value(Entity const *e) {
+	return (e != nullptr && e->Constant.param_value != nullptr) ? *e->Constant.param_value : ParameterValue{};
+}
+
+gb_internal gb_inline EntityVariableCold *entity_variable_cold_mut(Entity *e) {
+	if (e->Variable.cold == nullptr) {
+		e->Variable.cold = permanent_alloc_item<EntityVariableCold>();
+	}
+	return e->Variable.cold;
+}
+gb_internal gb_inline EntityVariableCold const *entity_variable_cold(Entity const *e) {
+	gb_local_persist EntityVariableCold const empty = {};
+	return (e != nullptr && e->Variable.cold != nullptr) ? e->Variable.cold : &empty;
+}
+
+gb_internal gb_inline EntityProcedureCold *entity_procedure_cold_mut(Entity *e) {
+	if (e->Procedure.cold == nullptr) {
+		e->Procedure.cold = permanent_alloc_item<EntityProcedureCold>();
+	}
+	return e->Procedure.cold;
+}
+gb_internal gb_inline EntityProcedureCold const *entity_procedure_cold(Entity const *e) {
+	gb_local_persist EntityProcedureCold const empty = {};
+	return (e != nullptr && e->Procedure.cold != nullptr) ? e->Procedure.cold : &empty;
+}
 
 
 gb_internal AsmRegClass check_asm_reg_class_from_type(Type *type);
@@ -464,11 +539,10 @@ gb_internal bool is_entity_exported(Entity *e, bool allow_builtin = false) {
 gb_internal bool entity_has_deferred_procedure(Entity *e) {
 	GB_ASSERT(e != nullptr);
 	if (e->kind == Entity_Procedure) {
-		return e->Procedure.deferred_procedure.entity != nullptr;
+		return entity_procedure_cold(e)->deferred_procedure.entity != nullptr;
 	}
 	return false;
 }
-
 
 gb_global std::atomic<u64> global_entity_id;
 
@@ -616,7 +690,8 @@ gb_internal Entity *alloc_entity_library_name(Scope *scope, Token token, Type *t
 gb_internal Entity *alloc_entity_asm_template(Scope *scope, Token token, Type *type, Ast *node) {
 	GB_ASSERT(node->kind == Ast_AsmTemplate);
 	Entity *entity = alloc_entity(Entity_AsmTemplate, scope, token, type);
-	entity->AsmTemplate.node = node;
+	entity->AsmTemplate = permanent_alloc_item<EntityAsmTemplate>();
+	entity->AsmTemplate->node = node;
 	return entity;
 }
 

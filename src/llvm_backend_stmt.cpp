@@ -242,7 +242,7 @@ gb_internal void lb_scan_for_sret_rvo(lbProcedure *p) {
 					Ast *rhs = unparen_expr(vd->values[0]);
 					// NOTE(bill): the caller's return slot only has the type's alignment and not @(align=N)'s
 					if (rhs->kind == Ast_CallExpr &&
-					    e->Variable.custom_align == 0 &&
+					    entity_variable_cold(e)->custom_align == 0 &&
 					    lb_call_sret_eligible(p, rhs, e->type)) {
 						decl_index = i;
 					}
@@ -358,11 +358,11 @@ gb_internal void lb_build_constant_value_decl(lbProcedure *p, AstValueDecl *vd) 
 			String name = original_name;
 
 			if (e->Procedure.is_foreign) {
-				lb_add_foreign_library_path(p->module, e->Procedure.foreign_library);
+				lb_add_foreign_library_path(p->module, entity_procedure_cold(e)->foreign_library);
 			}
 
-			if (e->Procedure.link_name.len > 0) {
-				name = e->Procedure.link_name;
+			if (entity_procedure_cold(e)->link_name.len > 0) {
+				name = entity_procedure_cold(e)->link_name;
 			}
 
 			lbValue *prev_value = string_map_get(&p->module->members, name);
@@ -372,7 +372,7 @@ gb_internal void lb_build_constant_value_decl(lbProcedure *p, AstValueDecl *vd) 
 				continue;
 			}
 
-			e->Procedure.link_name = name;
+			entity_procedure_cold_mut(e)->link_name = name;
 
 			lbProcedure *nested_proc = lb_create_procedure(p->module, e);
 
@@ -3268,14 +3268,14 @@ gb_internal void lb_build_static_variables(lbProcedure *p, AstValueDecl *vd) {
 		char *c_name = alloc_cstring(permanent_allocator(), mangled_name);
 
 		LLVMValueRef global = LLVMAddGlobal(p->module->mod, lb_type(p->module, e->type), c_name);
-		LLVMSetAlignment(global, cast(u32)gb_max(type_align_of(e->type), e->Variable.custom_align));
+		LLVMSetAlignment(global, cast(u32)gb_max(type_align_of(e->type), entity_variable_cold(e)->custom_align));
 		LLVMSetInitializer(global, LLVMConstNull(lb_type(p->module, e->type)));
 
 		if (e->Variable.is_rodata) {
 			LLVMSetGlobalConstant(global, true);
 		}
 
-		lb_apply_thread_local_model(global, e->Variable.thread_local_model);
+		lb_apply_thread_local_model(global, entity_variable_cold(e)->thread_local_model);
 		lb_set_static_variable_linkage(p->module, global, c_name);
 
 		if (value.value != nullptr) {
@@ -3292,7 +3292,7 @@ gb_internal void lb_build_static_variables(lbProcedure *p, AstValueDecl *vd) {
 					LLVMSetGlobalConstant(var_global_ref, true);
 				}
 
-				lb_apply_thread_local_model(var_global_ref, e->Variable.thread_local_model);
+				lb_apply_thread_local_model(var_global_ref, entity_variable_cold(e)->thread_local_model);
 				lb_set_static_variable_linkage(p->module, var_global_ref, var_name);
 
 				auto vals = array_make<LLVMValueRef>(temporary_allocator(), 0, 3);
@@ -3313,11 +3313,11 @@ gb_internal void lb_build_static_variables(lbProcedure *p, AstValueDecl *vd) {
 				if (actual_type != expected_type) {
 					LLVMDeleteGlobal(global);
 					global = LLVMAddGlobal(p->module->mod, actual_type, c_name);
-					LLVMSetAlignment(global, cast(u32)gb_max(type_align_of(e->type), e->Variable.custom_align));
+					LLVMSetAlignment(global, cast(u32)gb_max(type_align_of(e->type), entity_variable_cold(e)->custom_align));
 					if (e->Variable.is_rodata) {
 						LLVMSetGlobalConstant(global, true);
 					}
-					lb_apply_thread_local_model(global, e->Variable.thread_local_model);
+					lb_apply_thread_local_model(global, entity_variable_cold(e)->thread_local_model);
 					lb_set_static_variable_linkage(p->module, global, c_name);
 				}
 				LLVMSetInitializer(global, value.value);
@@ -5302,7 +5302,7 @@ gb_internal void lb_build_stmt(lbProcedure *p, Ast *node) {
 					if (comp_lit_addr && are_types_identical(lb_addr_type(*comp_lit_addr), type_of_expr(vd->names[lval_index]))) {
 						Entity *e = entity_of_node(vd->names[lval_index]);
 						// NOTE(bill): the literal's storage only has the type's alignment and not @(align=N)'s
-						if (e != nullptr && e->Variable.custom_align == 0) {
+						if (e != nullptr && entity_variable_cold(e)->custom_align == 0) {
 							lbValue val = comp_lit_addr->addr;
 							lb_add_entity(p->module, e, val);
 							lb_add_debug_local_variable(p, val.value, e->type, e->token);

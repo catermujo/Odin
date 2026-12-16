@@ -302,11 +302,11 @@ gb_internal void check_struct_fields(CheckerContext *ctx, Ast *node, Slice<Entit
 				field->flags |= EntityFlag_SoaSplit;
 			}
 
-			if (j == 0) {
-				field->Variable.docs = docs;
+			if (j == 0 && docs != nullptr) {
+				entity_variable_cold_mut(field)->docs = docs;
 			}
-			if (j+1 == p->names.count) {
-				field->Variable.comment = comment;
+			if (j+1 == p->names.count && comment != nullptr) {
+				entity_variable_cold_mut(field)->comment = comment;
 			}
 
 			array_add(&fields_array, field);
@@ -674,7 +674,7 @@ gb_internal Type *check_record_polymorphic_params(CheckerContext *ctx, Ast *poly
 						}
 						if (e == nullptr) {
 							e = alloc_entity_const_param(scope, token, t, operand.value, is_type_polymorphic(t));
-							e->Constant.param_value = param_value;
+							e->Constant.param_value = alloc_parameter_value(param_value);
 							e->Constant.field_group_index = field_group_index;
 						}
 					}
@@ -686,7 +686,7 @@ gb_internal Type *check_record_polymorphic_params(CheckerContext *ctx, Ast *poly
 					} else {
 						e = alloc_entity_const_param(scope, token, type, param_value.value, is_type_polymorphic(type));
 						e->Constant.field_group_index = field_group_index;
-						e->Constant.param_value = param_value;
+						e->Constant.param_value = alloc_parameter_value(param_value);
 					}
 				}
 
@@ -998,7 +998,7 @@ gb_internal void check_struct_type(CheckerContext *ctx, Type *struct_type, Ast *
 					} else {
 						for (isize k = 0; k < n && field_idx + k < struct_type->Struct.fields.count; k++) {
 							Entity *fe = struct_type->Struct.fields[field_idx + k];
-							fe->Variable.guarded_by = guard;
+							entity_variable_cold_mut(fe)->guarded_by = guard;
 							per_thread_array_add(&ctx->info->guarded_entities_queue, fe);
 						}
 					}
@@ -1488,8 +1488,12 @@ gb_internal void check_bit_field_type(CheckerContext *ctx, Type *bit_field_type,
 			bit_size_u8 = cast(u8)bit_size_i64;
 
 			Entity *e = alloc_entity_field(ctx->scope, f->name->Ident.token, type, false, field_src_index);
-			e->Variable.docs    = docs;
-			e->Variable.comment = comment;
+			if (docs != nullptr) {
+				entity_variable_cold_mut(e)->docs    = docs;
+			}
+			if (comment != nullptr) {
+				entity_variable_cold_mut(e)->comment = comment;
+			}
 			e->Variable.bit_field_bit_size = bit_size_u8;
 			e->flags |= EntityFlag_BitFieldField;
 
@@ -4069,7 +4073,7 @@ gb_internal Type *check_get_params(CheckerContext *ctx, Scope *scope, Ast *_para
 					param->interned_name.store(name->Ident.interned);
 					param->interned_name_hash.store(name->Ident.hash);
 
-					param->Variable.param_value = param_value;
+					param->Variable.param_value = alloc_parameter_value(param_value);
 					param->Variable.field_group_index = field_group_index;
 					param->Variable.type_expr = type_expr;
 				}
@@ -4288,7 +4292,7 @@ gb_internal Type *check_get_results(CheckerContext *ctx, Scope *scope, Ast *_res
 			param->state = EntityState_Resolved;
 			param->flags |= EntityFlag_Used|EntityFlag_Param|EntityFlag_Result;
 
-			param->Variable.param_value = param_value;
+			param->Variable.param_value = alloc_parameter_value(param_value);
 			param->Variable.field_group_index = -1;
 			array_add(&variables, param);
 		} else {
@@ -4321,7 +4325,7 @@ gb_internal Type *check_get_results(CheckerContext *ctx, Scope *scope, Ast *_res
 					param->interned_name_hash.store(name->Ident.hash);
 				}
 
-				param->Variable.param_value = param_value;
+				param->Variable.param_value = alloc_parameter_value(param_value);
 				param->Variable.field_group_index = field_group_index;
 				array_add(&variables, param);
 				add_entity(ctx, scope, name, param);

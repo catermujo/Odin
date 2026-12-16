@@ -1803,7 +1803,7 @@ gb_internal void add_declaration_dependency(CheckerContext *c, Entity *e) {
 			if (e->flags & EntityFlag_Static) {
 				break;
 			}
-			if (e->Variable.is_global || e->Variable.thread_local_model.len != 0) {
+			if (e->Variable.is_global || entity_variable_cold(e)->thread_local_model.len != 0) {
 				break;
 			}
 
@@ -3027,15 +3027,88 @@ gb_internal bool redeclaration_error(String name, Entity *prev, Entity *found) {
 	return false;
 }
 
+gb_internal bool is_path_under_dir(String path, String dir) {
+	if (dir.len == 0 || path.len < dir.len) {
+		return false;
+	}
+	for (isize i = 0; i < dir.len; i++) {
+		u8 a = path[i];
+		u8 b = dir[i];
+		if (a == '\\') a = '/';
+		if (b == '\\') b = '/';
+#if defined(GB_SYSTEM_WINDOWS)
+		if (gb_char_to_lower(a) != gb_char_to_lower(b)) {
+			return false;
+		}
+#else
+		if (a != b) {
+			return false;
+		}
+#endif
+	}
+	if (path.len == dir.len) {
+		return true;
+	}
+	u8 prev = dir[dir.len - 1];
+	if (prev == '/' || prev == '\\') {
+		return true;
+	}
+	u8 next = path[dir.len];
+	return next == '/' || next == '\\';
+}
+
+gb_internal bool is_stdlib_collection_package(AstPackage *pkg) {
+	if (pkg == nullptr || pkg->kind != Package_Normal) {
+		return false;
+	}
+	String root = build_context.ODIN_ROOT;
+	if (!is_path_under_dir(pkg->fullpath, root)) {
+		return false;
+	}
+	isize offset = root.len;
+	while (offset < pkg->fullpath.len && (pkg->fullpath[offset] == '/' || pkg->fullpath[offset] == '\\')) {
+		offset += 1;
+	}
+	String rest = substring(pkg->fullpath, offset, pkg->fullpath.len);
+	String const stdlib_dirs[] = {str_lit("base"), str_lit("core"), str_lit("vendor")};
+	for (isize i = 0; i < gb_count_of(stdlib_dirs); i++) {
+		if (is_path_under_dir(rest, stdlib_dirs[i])) {
+			return true;
+		}
+	}
+	return false;
+}
+
+gb_internal bool is_package_auto_lazy(AstPackage *pkg) {
+	if (!is_stdlib_collection_package(pkg)) {
+		return false;
+	}
+	if (build_context.ignore_lazy || build_context.command_kind == Command_doc) {
+		return false;
+	}
+	if (build_context.command_kind == Command_test) {
+		if (build_context.test_all_packages || pkg->name == "testing") {
+			return false;
+		}
+	}
+	if (build_context.vet_packages.entries.count > 0 && string_set_exists(&build_context.vet_packages, pkg->name)) {
+		return false;
+	}
+	return true;
+}
+
 gb_internal void add_entity_flags_from_file(CheckerContext *c, Entity *e, Scope *scope) {
-	if (c->file != nullptr && (c->file->flags & AstFile_IsLazy) != 0 && scope->flags & ScopeFlag_File) {
+	if (c->file != nullptr && (scope->flags & ScopeFlag_File) != 0) {
 		AstPackage *pkg = c->file->pkg;
-		if (pkg->kind == Package_Init && e->kind == Entity_Procedure && e->token.string == "main") {
-			// Do nothing
-		} else if (e->flags & (EntityFlag_Test|EntityFlag_Init|EntityFlag_Fini)) {
-			// Do nothing
-		} else {
-			e->flags |= EntityFlag_Lazy;
+		bool is_lazy_file = (c->file->flags & AstFile_IsLazy) != 0 || is_package_auto_lazy(pkg);
+		if (is_lazy_file) {
+			if (pkg->kind == Package_Init && e->kind == Entity_Procedure && e->token.string == "main") {
+				// Do nothing
+			} else if (e->flags & (EntityFlag_Test|EntityFlag_Init|EntityFlag_Fini)) {
+				// Do nothing
+			} else {
+				e->flags |= EntityFlag_Lazy;
+			}
 		}
 	}
 }
@@ -3115,7 +3188,7 @@ gb_internal void add_entity_use(CheckerContext *c, Ast *identifier, Entity *enti
 		}
 	}
 	if (entity_has_deferred_procedure(entity)) {
-		Entity *deferred = entity->Procedure.deferred_procedure.entity;
+		Entity *deferred = entity_procedure_cold(entity)->deferred_procedure.entity;
 		if (deferred != entity) {
 			add_entity_use(c, nullptr, deferred);
 		}
@@ -3133,11 +3206,11 @@ gb_internal void add_entity_use(CheckerContext *c, Ast *identifier, Entity *enti
 		// a call which picks this member reports it instead
 		return;
 	}
-	String dmsg = entity->deprecated_message;
+	String dmsg = entity_deprecated_message(entity);
 	if (dmsg.len > 0) {
 		warning(identifier, "%.*s is deprecated: %.*s", LIT(entity->token.string), LIT(dmsg));
 	}
-	String wmsg = entity->warning_message;
+	String wmsg = entity_warning_message(entity);
 	if (wmsg.len > 0) {
 		warning(identifier, "%.*s: %.*s", LIT(entity->token.string), LIT(wmsg));
 	}
@@ -3183,7 +3256,15 @@ gb_internal bool could_entity_be_lazy(Entity *e, DeclInfo *d) {
 					return false;
 				} else if (name == "init") {
 					return false;
+				} else if (name == "fini") {
+					return false;
+				} else if (name == "require") {
+					return false;
 				} else if (name == "linkage") {
+					return false;
+				} else if (name == "disabled") {
+					return false;
+				} else if (string_starts_with(name, str_lit("objc_"))) {
 					return false;
 				}
 			}
@@ -3887,7 +3968,7 @@ gb_internal void add_dependency_to_set(Checker *c, Entity *entity) {
 		switch (e->kind) {
 		case Entity_Procedure:
 			if (e->Procedure.is_foreign) {
-				Entity *fl = e->Procedure.foreign_library;
+				Entity *fl = entity_procedure_cold(e)->foreign_library;
 				if (fl != nullptr) {
 					GB_ASSERT_MSG(fl->kind == Entity_LibraryName &&
 					              (fl->flags&EntityFlag_Used),
@@ -3898,7 +3979,7 @@ gb_internal void add_dependency_to_set(Checker *c, Entity *entity) {
 			break;
 		case Entity_Variable:
 			if (e->Variable.is_foreign) {
-				Entity *fl = e->Variable.foreign_library;
+				Entity *fl = entity_variable_cold(e)->foreign_library;
 				if (fl != nullptr) {
 					GB_ASSERT_MSG(fl->kind == Entity_LibraryName &&
 					              (fl->flags&EntityFlag_Used),
@@ -3966,12 +4047,12 @@ gb_internal WORKER_TASK_PROC(add_dependency_to_set_worker) {
 			switch (e->kind) {
 			case Entity_Procedure:
 				if (e->Procedure.is_foreign) {
-					fl = e->Procedure.foreign_library;
+					fl = entity_procedure_cold(e)->foreign_library;
 				}
 				break;
 			case Entity_Variable:
 				if (e->Variable.is_foreign) {
-					fl = e->Variable.foreign_library;
+					fl = entity_variable_cold(e)->foreign_library;
 				}
 				break;
 			}
@@ -6364,10 +6445,14 @@ gb_internal void check_collect_value_decl(CheckerContext *c, Ast *decl) {
 			if (fl != nullptr) {
 				GB_ASSERT(fl->kind == Ast_Ident);
 				e->Variable.is_foreign = true;
-				e->Variable.foreign_library_ident = fl;
+				entity_variable_cold_mut(e)->foreign_library_ident = fl;
 
-				e->Variable.link_prefix = c->foreign_context.link_prefix;
-				e->Variable.link_suffix = c->foreign_context.link_suffix;
+				if (c->foreign_context.link_prefix.len > 0) {
+					entity_variable_cold_mut(e)->link_prefix = c->foreign_context.link_prefix;
+				}
+				if (c->foreign_context.link_suffix.len > 0) {
+					entity_variable_cold_mut(e)->link_suffix = c->foreign_context.link_suffix;
+				}
 			}
 
 			Ast *init_expr = value;
@@ -6425,7 +6510,7 @@ gb_internal void check_collect_value_decl(CheckerContext *c, Ast *decl) {
 				d->foreign_require_results = c->foreign_context.require_results;
 				if (fl != nullptr) {
 					GB_ASSERT(fl->kind == Ast_Ident);
-					e->Procedure.foreign_library_ident = fl;
+					entity_procedure_cold_mut(e)->foreign_library_ident = fl;
 					e->Procedure.is_foreign = true;
 
 					GB_ASSERT(pl->type->kind == Ast_ProcType);
@@ -6442,8 +6527,12 @@ gb_internal void check_collect_value_decl(CheckerContext *c, Ast *decl) {
 							error_line("\tSuggestion: when dealing with normal Odin code (e.g. js_wasm32), use \"contextless\"; when dealing with Emscripten like code, use \"c\"\n");
 						}
 					}
-					e->Procedure.link_prefix = c->foreign_context.link_prefix;
-					e->Procedure.link_suffix = c->foreign_context.link_suffix;
+					if (c->foreign_context.link_prefix.len > 0) {
+						entity_procedure_cold_mut(e)->link_prefix = c->foreign_context.link_prefix;
+					}
+					if (c->foreign_context.link_suffix.len > 0) {
+						entity_procedure_cold_mut(e)->link_suffix = c->foreign_context.link_suffix;
+					}
 
 					GB_ASSERT(cc != ProcCC_Invalid);
 					pl->type->ProcType.calling_convention = cc;
@@ -7665,10 +7754,10 @@ gb_internal void check_foreign_import_fullpaths(Checker *c) {
 		if (!is_arch_wasm()) {
 			continue;
 		}
-		Entity *foreign_library = e->Procedure.foreign_library;
+		Entity *foreign_library = entity_procedure_cold(e)->foreign_library;
 		GB_ASSERT(foreign_library != nullptr);
 
-		String name = e->Procedure.link_name;
+		String name = entity_procedure_cold(e)->link_name;
 
 		String module_name = str_lit("env");
 		GB_ASSERT (foreign_library->kind == Entity_LibraryName);
@@ -7684,7 +7773,7 @@ gb_internal void check_foreign_import_fullpaths(Checker *c) {
 		if (!is_wasm_foreign_library_file_path(module_name)) {
 			name = concatenate3_strings(permanent_allocator(), module_name, WASM_MODULE_NAME_SEPARATOR, name);
 		}
-		e->Procedure.link_name = name;
+		entity_procedure_cold_mut(e)->link_name = name;
 
 		check_foreign_procedure(&ctx, e, e->decl_info);
 	}
@@ -8719,7 +8808,7 @@ gb_internal void check_min_dep_bodies_were_checked(Checker *c) {
 		while ((e->flags & EntityFlag_Overridden) && e->aliased_of != nullptr) {
 			e = e->aliased_of;
 		}
-		if (e->Procedure.is_foreign || (e->flags & EntityFlag_ProcBodyChecked) != 0) {
+		if (e->Procedure.is_foreign || (e->flags & (EntityFlag_ProcBodyChecked|EntityFlag_Disabled)) != 0) {
 			continue;
 		}
 		Type *type = base_type(e->type);
@@ -8994,8 +9083,8 @@ gb_internal void check_deferred_procedures(Checker *c) {
 	for (Entity *src = nullptr; mpsc_dequeue(&c->procs_with_deferred_to_check, &src); /**/) {
 		GB_ASSERT(src->kind == Entity_Procedure);
 
-		DeferredProcedureKind dst_kind = src->Procedure.deferred_procedure.kind;
-		Entity *dst = src->Procedure.deferred_procedure.entity;
+		DeferredProcedureKind dst_kind = entity_procedure_cold(src)->deferred_procedure.kind;
+		Entity *dst = entity_procedure_cold(src)->deferred_procedure.entity;
 		GB_ASSERT(dst != nullptr);
 		GB_ASSERT(dst->kind == Entity_Procedure);
 
@@ -9043,7 +9132,7 @@ gb_internal void check_deferred_procedures(Checker *c) {
 
 		if (dst->flags & EntityFlag_Disabled) {
 			// Prevent procedures that have been disabled from acting as deferrals.
-			src->Procedure.deferred_procedure = {};
+			entity_procedure_cold_mut(src)->deferred_procedure = {};
 			continue;
 		}
 
@@ -9700,10 +9789,16 @@ gb_internal WORKER_TASK_PROC(check_scope_usage_pkg_worker) {
 gb_internal void start_check_all_scope_usages(Checker *c, TaskGroup *group) {
 	for (auto const &entry : c->info.files) {
 		AstFile *f = entry.value;
+		if ((f->flags & AstFile_IsLazy) != 0 || is_package_auto_lazy(f->pkg)) {
+			continue;
+		}
 		thread_pool_add_task(group, check_scope_usage_file_worker, f);
 	}
 	for (auto const &entry : c->info.packages) {
 		AstPackage *pkg = entry.value;
+		if (is_package_auto_lazy(pkg)) {
+			continue;
+		}
 		thread_pool_add_task(group, check_scope_usage_pkg_worker, pkg);
 	}
 }
@@ -9844,7 +9939,13 @@ gb_internal void check_parsed_files(Checker *c) {
 	c->builtin_ctx.decl = make_decl_info(nullptr, nullptr);
 
 	TIME_SECTION("check procedure bodies");
+	isize entity_count_before_bodies = c->info.entities.count;
 	check_procedure_bodies(c);
+
+	// NOTE(bill): lazy entities checked during procedure bodies are added from worker threads in no fixed order
+	natural_merge_sort(c->info.entities.data + entity_count_before_bodies, c->info.entities.count - entity_count_before_bodies, [](Entity *const &x, Entity *const &y) -> int {
+		return entity_source_order_cmp(x, y);
+	});
 
 	TIME_SECTION("check foreign import fullpaths");
 	check_foreign_import_fullpaths(c);

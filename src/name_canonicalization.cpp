@@ -484,7 +484,7 @@ gb_internal void write_canonical_params(TypeWriter *w, Type *params) {
 				// writing to the odin doc format
 				Ast *expr = v->Variable.init_expr;
 				if (expr == nullptr) {
-					expr = v->Variable.param_value.original_ast_expr;
+					expr = v->Variable.param_value != nullptr ? v->Variable.param_value->original_ast_expr : nullptr;
 				}
 				if (expr != nullptr) {
 					type_writer_appendc(w, "=");
@@ -740,15 +740,15 @@ gb_internal void write_canonical_entity_name(TypeWriter *w, Entity *e) {
 	if (e->kind == Entity_Variable) {
 		bool is_foreign = e->Variable.is_foreign;
 		bool is_export  = e->Variable.is_export;
-		if (e->Variable.link_name.len > 0) {
-			type_writer_append(w, e->Variable.link_name.text, e->Variable.link_name.len);
+		if (entity_variable_cold(e)->link_name.len > 0) {
+			type_writer_append(w, entity_variable_cold(e)->link_name.text, entity_variable_cold(e)->link_name.len);
 			return;
 		} else if (is_foreign || is_export) {
 			type_writer_append(w, e->token.string.text, e->token.string.len);
 			return;
 		}
-	} else if (e->kind == Entity_Procedure && e->Procedure.link_name.len > 0) {
-		type_writer_append(w, e->Procedure.link_name.text, e->Procedure.link_name.len);
+	} else if (e->kind == Entity_Procedure && entity_procedure_cold(e)->link_name.len > 0) {
+		type_writer_append(w, entity_procedure_cold(e)->link_name.text, entity_procedure_cold(e)->link_name.len);
 		return;
 	} else if (e->kind == Entity_Procedure && e->Procedure.is_export) {
 		type_writer_append(w, e->token.string.text, e->token.string.len);

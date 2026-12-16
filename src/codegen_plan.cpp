@@ -86,7 +86,7 @@ gb_internal void codegen_build_global_plan(CodeGenGlobalPlan *plan, CheckerInfo 
 				continue;
 			}
 			if (e->Procedure.is_foreign && e->Procedure.is_objc_impl_or_import) {
-				array_add(&plan->foreign_libraries, e->Procedure.foreign_library);
+				array_add(&plan->foreign_libraries, entity_procedure_cold(e)->foreign_library);
 				continue;
 			}
 		}

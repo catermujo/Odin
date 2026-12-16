@@ -2496,7 +2496,7 @@ gb_internal void lb_create_global_variable(lbModule *m, lbGlobalVariable *var) {
 		LLVMValueRef found = LLVMGetNamedGlobal(m->mod, alloc_cstring(permanent_allocator(), name));
 		if (found != nullptr) {
 			// NOTE: Another foreign block already imported this symbol; share its declaration.
-			lb_add_foreign_library_path(m, e->Variable.foreign_library);
+			lb_add_foreign_library_path(m, entity_variable_cold(e)->foreign_library);
 			g.value = found;
 			var->var = g;
 			lb_add_entity(m, e, g);
@@ -2515,7 +2515,7 @@ gb_internal void lb_create_global_variable(lbModule *m, lbGlobalVariable *var) {
 					auto cc = LB_CONST_CONTEXT_DEFAULT;
 					cc.is_rodata = e->kind == Entity_Variable && e->Variable.is_rodata;
 					cc.allow_local = false;
-					cc.link_section = e->Variable.link_section;
+					cc.link_section = entity_variable_cold(e)->link_section;
 
 					ExactValue v = tav.value;
 					lbValue init = lb_const_value(m, e->type, v, tav.type, cc, decl->init_expr);
@@ -2542,12 +2542,12 @@ gb_internal void lb_create_global_variable(lbModule *m, lbGlobalVariable *var) {
 		LLVMSetGlobalConstant(g.value, true);
 	}
 
-	lb_apply_thread_local_model(g.value, e->Variable.thread_local_model);
+	lb_apply_thread_local_model(g.value, entity_variable_cold(e)->thread_local_model);
 
-	u32 alignment = cast(u32)gb_max(type_align_of(e->type), e->Variable.custom_align);
+	u32 alignment = cast(u32)gb_max(type_align_of(e->type), entity_variable_cold(e)->custom_align);
 
 	#ifdef __BIONIC__
-	if (e->Variable.thread_local_model != "") {
+	if (entity_variable_cold(e)->thread_local_model != "") {
 		alignment = gb_max(alignment, 64);
 	}
 	#endif
@@ -2556,7 +2556,7 @@ gb_internal void lb_create_global_variable(lbModule *m, lbGlobalVariable *var) {
 		LLVMSetLinkage(g.value, LLVMExternalLinkage);
 		LLVMSetDLLStorageClass(g.value, LLVMDLLImportStorageClass);
 		LLVMSetExternallyInitialized(g.value, true);
-		lb_add_foreign_library_path(m, e->Variable.foreign_library);
+		lb_add_foreign_library_path(m, entity_variable_cold(e)->foreign_library);
 	} else if (LLVMGetInitializer(g.value) == nullptr) {
 		LLVMSetInitializer(g.value, LLVMConstNull(lb_type(m, e->type)));
 	}
@@ -2570,8 +2570,8 @@ gb_internal void lb_create_global_variable(lbModule *m, lbGlobalVariable *var) {
 	lb_set_linkage_from_entity_flags(m, g.value, e->flags, !is_foreign);
 	LLVMSetAlignment(g.value, alignment);
 
-	if (e->Variable.link_section.len > 0) {
-		LLVMSetSection(g.value, alloc_cstring(permanent_allocator(), e->Variable.link_section));
+	if (entity_variable_cold(e)->link_section.len > 0) {
+		LLVMSetSection(g.value, alloc_cstring(permanent_allocator(), entity_variable_cold(e)->link_section));
 	}
 	if (e->flags & EntityFlag_Require) {
 		lb_append_to_compiler_used(m, g.value);
@@ -2977,13 +2977,11 @@ gb_global lbObjectCache lb_object_cache;
 
 gb_internal void lb_object_cache_init(char const *target_triple, String llvm_cpu, char const *llvm_features,
                                       LLVMCodeGenOptLevel code_gen_level, LLVMCodeModel code_mode) {
-#if defined(GB_SYSTEM_WINDOWS)
-	// Not yet: Windows needs its own lock (LockFileEx) and a rename that replaces (MoveFileEx).
-#else
 	if (!lb_environment_flag_enabled("ODIN_OBJECT_CACHE")) {
 		return;
 	}
-	if (!USE_SEPARATE_MODULES || build_context.lto_kind != LTO_None || build_context.keep_object_files) {
+	if (!USE_SEPARATE_MODULES || build_context.lto_kind != LTO_None || build_context.keep_object_files ||
+	    build_context.keep_temp_files || build_context.build_diagnostics || build_context.warn_excessive_inlining) {
 		return;
 	}
 	switch (build_context.build_mode) {
@@ -3005,7 +3003,22 @@ gb_internal void lb_object_cache_init(char const *target_triple, String llvm_cpu
 	}
 	// Two builds of the same output may run at once; one could remove objects the other is about to link. The
 	// build that holds the lock uses the cache, and the lock ends with the process; any other builds the usual way.
-	char const *lock_path = alloc_cstring(permanent_allocator(), concatenate_strings(permanent_allocator(), dir, str_lit("/.lock")));
+	TEMPORARY_ALLOCATOR_GUARD();
+#if defined(GB_SYSTEM_WINDOWS)
+	String lock_path = concatenate_strings(temporary_allocator(), dir, str_lit("/.lock"));
+	String16 wlock = string_to_string16(temporary_allocator(), lock_path);
+	HANDLE lock = CreateFileW(cast(wchar_t const *)wlock.text, GENERIC_READ | GENERIC_WRITE,
+		FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+	if (lock == INVALID_HANDLE_VALUE) {
+		return;
+	}
+	OVERLAPPED ov = {};
+	if (!LockFileEx(lock, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov)) {
+		CloseHandle(lock);
+		return;
+	}
+#else
+	char const *lock_path = alloc_cstring(temporary_allocator(), concatenate_strings(temporary_allocator(), dir, str_lit("/.lock")));
 	int lock = open(lock_path, O_CREAT | O_RDWR, 0644);
 	if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB) != 0) {
 		if (lock >= 0) {
@@ -3013,18 +3026,29 @@ gb_internal void lb_object_cache_init(char const *target_triple, String llvm_cpu
 		}
 		return;
 	}
+#endif
 
-	TEMPORARY_ALLOCATOR_GUARD();
 	gbString config = gb_string_make(temporary_allocator(), "");
-	config = gb_string_append_fmt(config, "%s|%.*s|%s|%d|%d|%d|%d|%s|%s %s",
+	config = gb_string_append_fmt(config, "v2|%s|%.*s|%s|%d|%d|%d|%d|%d|%d|%u|%s|%s %s",
 		target_triple, LIT(llvm_cpu), llvm_features,
 		cast(int)code_gen_level, cast(int)get_reloc_mode(), cast(int)code_mode, cast(int)build_context.fast_isel,
+		cast(int)build_context.optimization_level, cast(int)build_context.ODIN_DEBUG, cast(unsigned)build_context.sanitizer_flags,
 		LLVM_VERSION_STRING, __DATE__, __TIME__);
 
 	lb_object_cache.dir = concatenate_strings(permanent_allocator(), dir, str_lit("/"));
 	lb_object_cache.config_hash = gb_murmur64(config, gb_string_length(config));
 	string_set_init(&lb_object_cache.used, 1024);
 	lb_object_cache.enabled = true;
+}
+
+gb_internal bool lb_object_cache_move_file(char const *src, char const *dst) {
+#if defined(GB_SYSTEM_WINDOWS)
+	TEMPORARY_ALLOCATOR_GUARD();
+	String16 wsrc = string_to_string16(temporary_allocator(), make_string_c(src));
+	String16 wdst = string_to_string16(temporary_allocator(), make_string_c(dst));
+	return !!MoveFileExW(cast(wchar_t const *)wsrc.text, cast(wchar_t const *)wdst.text, MOVEFILE_REPLACE_EXISTING);
+#else
+	return !!gb_file_move(src, dst);
 #endif
 }
 
@@ -3038,8 +3062,9 @@ gb_internal String lb_object_cache_path(lbModule *m) {
 	u64 h1 = gb_murmur64_seed(data, size, ~seed ^ 0x9e3779b97f4a7c15ull);
 	LLVMDisposeMemoryBuffer(bitcode);
 
-	char name[40] = {};
-	gb_snprintf(name, gb_size_of(name), "%016llx%016llx.o", cast(unsigned long long)h0, cast(unsigned long long)h1);
+	String ext = infer_object_extension_from_build_context();
+	char name[48] = {};
+	gb_snprintf(name, gb_size_of(name), "%016llx%016llx.%.*s", cast(unsigned long long)h0, cast(unsigned long long)h1, LIT(ext));
 	String file_name = copy_string(permanent_allocator(), make_string_c(name));
 	{
 		MUTEX_GUARD(&lb_object_cache.mutex);
@@ -3095,25 +3120,32 @@ gb_internal bool lb_try_emit_cached_object(lbLLVMEmitWorker *wd) {
 	if (!lb_object_cache.enabled || wd->code_gen_file_type != LLVMObjectFile) {
 		return false;
 	}
-	String cached = lb_object_cache_path(wd->m);
-	char const *cached_c = alloc_cstring(permanent_allocator(), cached);
-	if (gb_file_exists(cached_c)) {
-		lb_object_cache.hits.fetch_add(1);
-		wd->m->object_path = cached;
-		return true;
+	String cached = wd->m->cache_path;
+	if (cached.len == 0) {
+		cached = lb_object_cache_path(wd->m);
+		char const *cached_c = alloc_cstring(permanent_allocator(), cached);
+		if (gb_file_exists(cached_c)) {
+			lb_object_cache.hits.fetch_add(1);
+			wd->m->object_path = cached;
+			return true;
+		}
+		lb_object_cache.misses.fetch_add(1);
 	}
-	lb_object_cache.misses.fetch_add(1);
 
+	char const *cached_c = alloc_cstring(heap_allocator(), cached);
+	defer (gb_free(heap_allocator(), cast(void *)cached_c));
 	// Publish only complete objects. Use the ordinary output path if cache I/O fails.
-	String temporary = concatenate_strings(permanent_allocator(), cached, str_lit(".tmp"));
-	char const *temporary_c = alloc_cstring(permanent_allocator(), temporary);
+	String temporary = concatenate_strings(heap_allocator(), cached, str_lit(".tmp"));
+	defer (gb_free(heap_allocator(), cast(void *)temporary.text));
+	char const *temporary_c = alloc_cstring(heap_allocator(), temporary);
+	defer (gb_free(heap_allocator(), cast(void *)temporary_c));
 	defer (gb_file_remove(temporary_c));
 	char *llvm_error = nullptr;
 	if (LLVMTargetMachineEmitToFile(wd->target_machine, wd->m->mod, cast(char *)temporary_c, wd->code_gen_file_type, &llvm_error)) {
 		LLVMDisposeMessage(llvm_error);
 		return false;
 	}
-	if (!gb_file_move(temporary_c, cached_c)) {
+	if (!lb_object_cache_move_file(temporary_c, cached_c)) {
 		return false;
 	}
 	wd->m->object_path = cached;
@@ -3426,6 +3458,27 @@ gb_internal bool lb_run_module_passes(lbLLVMModulePassWorkerData *wd, Array<char
 gb_internal WORKER_TASK_PROC(lb_llvm_module_pass_worker_proc) {
 	auto wd = cast(lbLLVMModulePassWorkerData *)data;
 	u64 start = wd->profile_enabled ? time_stamp_time_now() : 0;
+
+	// Pre-pass object cache lookup: hash the finalized pre-pass IR so unchanged
+	// modules skip both LLVM module optimization passes and object emission.
+	if (lb_object_cache.enabled && !lb_is_module_empty(wd->m)) {
+		String cached = lb_object_cache_path(wd->m);
+		wd->m->cache_path = cached;
+		char const *cached_c = alloc_cstring(heap_allocator(), cached);
+		defer (gb_free(heap_allocator(), cast(void *)cached_c));
+		if (gb_file_exists(cached_c)) {
+			lb_object_cache.hits.fetch_add(1);
+			wd->m->cache_hit = true;
+			wd->m->is_non_empty = true;
+			wd->m->object_path = cached;
+			lb_dispose_module_llvm_resources(wd->m);
+			if (wd->profile_enabled) {
+				wd->profile_ticks = time_stamp_time_now()-start;
+			}
+			return 0;
+		}
+		lb_object_cache.misses.fetch_add(1);
+	}
 
 	LLVMPassManagerRef module_pass_manager = LLVMCreatePassManager();
 	defer (LLVMDisposePassManager(module_pass_manager));
@@ -4300,6 +4353,9 @@ gb_internal bool lb_llvm_object_generation(lbGenerator *gen, bool do_threading) 
 				lb_dispose_module_llvm_resources(m);
 				continue;
 			}
+			if (m->cache_hit) {
+				continue;
+			}
 			auto *wd = permanent_alloc_item<lbLLVMEmitWorker>();
 			wd->target_machine = m->target_machine;
 			wd->code_gen_file_type = code_gen_file_type;
@@ -4344,9 +4400,12 @@ gb_internal bool lb_llvm_object_generation(lbGenerator *gen, bool do_threading) 
 				lb_dispose_module_llvm_resources(m);
 				continue;
 			}
+			if (m->cache_hit) {
+				array_add(&gen->output_object_paths, m->object_path);
+				continue;
+			}
 
 			String filepath_obj = lb_filepath_obj_for_module(m);
-			array_add(&gen->output_object_paths, filepath_obj);
 
 			String short_name = remove_directory_from_path(filepath_obj);
 			gbString section_name = gb_string_make(permanent_allocator(), "LLVM Generate Object: ");
@@ -4354,20 +4413,30 @@ gb_internal bool lb_llvm_object_generation(lbGenerator *gen, bool do_threading) 
 
 			TIME_SECTION_WITH_LEN(section_name, gb_string_length(section_name));
 
+			lbLLVMEmitWorker wd = {};
+			wd.target_machine = m->target_machine;
+			wd.code_gen_file_type = code_gen_file_type;
+			wd.filepath_obj = filepath_obj;
+			wd.m = m;
+			m->object_path = filepath_obj;
+
 			if (build_context.lto_kind != LTO_None) {
 				if (!lb_write_lto_bitcode(m, m->target_machine, filepath_obj)) {
 					gb_printf_err("Failed to write bitcode file: %.*s\n", LIT(filepath_obj));
 					exit_with_errors();
 					return false;
 				}
-			} else if (LLVMTargetMachineEmitToFile(m->target_machine, m->mod, cast(char *)filepath_obj.text, code_gen_file_type, &llvm_error)) {
+			} else if (!lb_try_emit_cached_object(&wd) &&
+			           LLVMTargetMachineEmitToFile(m->target_machine, m->mod, cast(char *)filepath_obj.text, code_gen_file_type, &llvm_error)) {
 				gb_printf_err("LLVM Error: %s\n", llvm_error);
 				exit_with_errors();
 				return false;
 			}
+			array_add(&gen->output_object_paths, m->object_path);
 			lb_dispose_module_llvm_resources(m);
-			debugf("Generated File: %.*s\n", LIT(filepath_obj));
+			debugf("Generated File: %.*s\n", LIT(m->object_path));
 		}
+		lb_object_cache_finish();
 	}
 	return true;
 }
@@ -5233,8 +5302,8 @@ gb_internal bool lb_generate_code(lbGenerator *gen, CodeGenGlobalPlan const &pla
 				GB_ASSERT(e == info->entry_point);
 			}
 			if (build_context.command_kind == Command_test &&
-			    (e->Procedure.is_export || e->Procedure.link_name.len > 0)) {
-				String link_name = e->Procedure.link_name;
+			    (e->Procedure.is_export || entity_procedure_cold(e)->link_name.len > 0)) {
+				String link_name = entity_procedure_cold(e)->link_name;
 				if (e->pkg->kind == Package_Runtime) {
 					if (link_name == "main"           ||
 					    link_name == "_main"          ||
@@ -5546,6 +5615,11 @@ gb_internal bool lb_generate_code(lbGenerator *gen, CodeGenGlobalPlan const &pla
 		lb_snapshot_force_inline_call_counts(gen);
 	}
 
+	// Correct cross-module linkage before pre-pass object caching and module passes
+	// so pre-pass IR hashes capture final linkage and cached modules stay exact.
+	TIME_SECTION("LLVM Correct Entity Linkage");
+	lb_correct_entity_linkage(gen);
+
 	TIME_SECTION("Release Frontend and Codegen Memory");
 	lb_release_frontend_and_codegen_memory(gen);
 
@@ -5554,9 +5628,6 @@ gb_internal bool lb_generate_code(lbGenerator *gen, CodeGenGlobalPlan const &pla
 
 	TIME_SECTION("LLVM Excessive Force-Inline Warnings");
 	lb_warn_excessive_force_inline(gen);
-
-	TIME_SECTION("LLVM Correct Entity Linkage");
-	lb_correct_entity_linkage(gen);
 
 	if (build_context.build_diagnostics) {
 		lb_do_build_diagnostics(gen);
@@ -5590,7 +5661,11 @@ gb_internal bool lb_generate_code(lbGenerator *gen, CodeGenGlobalPlan const &pla
 	////////////////////////////////////////////
 	for (auto const &entry: gen->modules) {
 		lbModule *m = entry.value;
-		m->is_non_empty = !lb_is_module_empty(m);
+		if (m->cache_hit) {
+			m->is_non_empty = true;
+		} else {
+			m->is_non_empty = !lb_is_module_empty(m);
+		}
 		if (m->is_non_empty) {
 			gen->used_module_count += 1;
 		}
