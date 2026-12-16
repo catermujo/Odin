@@ -3072,6 +3072,23 @@ gb_internal GB_COMPARE_PROC(lb_llvm_emit_worker_profile_cmp) {
 	return string_compare(x->filepath_obj, y->filepath_obj);
 }
 
+gb_internal void lb_dispose_module_llvm_resources(lbModule *m) {
+	if (m == nullptr || build_context.overlay_mode >= OverlayMode_VerifyObjects) {
+		return;
+	}
+	if (m->mod != nullptr) {
+		LLVMDisposeModule(m->mod);
+		m->mod = nullptr;
+	}
+	if (m->ctx != nullptr) {
+		LLVMContextDispose(m->ctx);
+		m->ctx = nullptr;
+	}
+	if (m->target_machine != nullptr) {
+		LLVMDisposeTargetMachine(m->target_machine);
+		m->target_machine = nullptr;
+	}
+}
 gb_internal WORKER_TASK_PROC(lb_llvm_emit_worker_proc) {
 	GB_ASSERT(MULTITHREAD_OBJECT_GENERATION);
 
@@ -3081,6 +3098,7 @@ gb_internal WORKER_TASK_PROC(lb_llvm_emit_worker_proc) {
 		lb_record_worker_failure();
 		return 1;
 	}
+	lb_dispose_module_llvm_resources(wd->m);
 	if (wd->profile_enabled) {
 		wd->profile_ticks = time_stamp_time_now()-start;
 	}
@@ -4007,6 +4025,15 @@ gb_internal void lb_release_frontend_and_codegen_memory(lbGenerator *gen) {
 		array_free(&m->pad_types);                              gb_zero_item(&m->pad_types);
 	}
 
+	// Free raw #load(...) file bytes now that all LLVM IR constants are emitted,
+	// unless the first incremental pass may still need them for a full retry.
+	bool keep_frontend_bytes = build_context.show_import_graph ||
+	                           build_context.build_diagnostics ||
+	                           (build_uses_object_cache() && gen->previous == nullptr);
+	if (gen->info != nullptr && !keep_frontend_bytes) {
+		checker_info_free_load_file_cache_data(gen->info);
+	}
+
 	if (default_temporary_arena.temp_count == 0) {
 		arena_free_all(&default_temporary_arena);
 	}
@@ -4353,16 +4380,18 @@ gb_internal bool lb_llvm_object_generation(lbGenerator *gen, bool do_threading) 
 		}
 		defer (array_free(&profile_workers));
 		for (lbModule *m : lb_modules_by_cost(gen)) {
-			if (m->object_path.len != 0) {
-				auto *wd = permanent_alloc_item<lbLLVMEmitWorker>();
-				wd->filepath_obj = m->object_path;
-				wd->m = m;
-				wd->profile_enabled = profile_enabled;
-				if (profile_enabled) {
-					array_add(&profile_workers, wd);
-				}
-				thread_pool_add_task(lb_llvm_emit_worker_proc, wd);
+			if (m->object_path.len == 0) {
+				lb_dispose_module_llvm_resources(m);
+				continue;
 			}
+			auto *wd = permanent_alloc_item<lbLLVMEmitWorker>();
+			wd->filepath_obj = m->object_path;
+			wd->m = m;
+			wd->profile_enabled = profile_enabled;
+			if (profile_enabled) {
+				array_add(&profile_workers, wd);
+			}
+			thread_pool_add_task(lb_llvm_emit_worker_proc, wd);
 		}
 
 		thread_pool_wait(&global_thread_pool);
@@ -4383,6 +4412,7 @@ gb_internal bool lb_llvm_object_generation(lbGenerator *gen, bool do_threading) 
 	} else {
 		for (lbModule *m : modules) {
 			if (m->object_path.len == 0) {
+				lb_dispose_module_llvm_resources(m);
 				continue;
 			}
 
@@ -4395,6 +4425,7 @@ gb_internal bool lb_llvm_object_generation(lbGenerator *gen, bool do_threading) 
 				exit_with_errors();
 				return false;
 			}
+			lb_dispose_module_llvm_resources(m);
 		}
 	}
 

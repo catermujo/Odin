@@ -71,7 +71,11 @@ struct Arena {
 	bool          custom_arena;
 };
 
-enum { DEFAULT_MINIMUM_BLOCK_SIZE = 8ll*1024ll*1024ll };
+enum {
+	DEFAULT_MINIMUM_BLOCK_SIZE         = 8ll*1024ll*1024ll,
+	TEMPORARY_ARENA_MINIMUM_BLOCK_SIZE = 1ll*1024ll*1024ll,
+	AST_ARENA_MINIMUM_BLOCK_SIZE       = 2ll*1024ll*1024ll,
+};
 
 gb_global isize DEFAULT_PAGE_SIZE = 4096;
 
@@ -103,8 +107,8 @@ gb_internal void thread_init_arenas(Thread *t) {
 	t->ast_arena->parent_thread       = t;
 
 	t->permanent_arena->minimum_block_size = DEFAULT_MINIMUM_BLOCK_SIZE;
-	t->temporary_arena->minimum_block_size = DEFAULT_MINIMUM_BLOCK_SIZE;
-	t->ast_arena->minimum_block_size       = DEFAULT_MINIMUM_BLOCK_SIZE;
+	t->temporary_arena->minimum_block_size = TEMPORARY_ARENA_MINIMUM_BLOCK_SIZE;
+	t->ast_arena->minimum_block_size       = AST_ARENA_MINIMUM_BLOCK_SIZE;
 }
 
 gb_internal void *arena_alloc(Arena *arena, isize min_size, isize alignment) {
@@ -118,7 +122,9 @@ gb_internal void *arena_alloc(Arena *arena, isize min_size, isize alignment) {
 
 	if (arena->curr_block == nullptr || (arena->curr_block->used + size) > arena->curr_block->size) {
 		size = align_formula_isize(min_size, alignment);
-		arena->minimum_block_size = gb_max(DEFAULT_MINIMUM_BLOCK_SIZE, arena->minimum_block_size);
+		if (arena->minimum_block_size <= 0) {
+			arena->minimum_block_size = DEFAULT_MINIMUM_BLOCK_SIZE;
+		}
 		
 		isize block_size = gb_max(size, arena->minimum_block_size);
 		
@@ -564,8 +570,8 @@ enum ThreadArenaKind : uintptr {
 };
 
 gb_global Arena default_permanent_arena = {nullptr, DEFAULT_MINIMUM_BLOCK_SIZE};
-gb_global Arena default_temporary_arena = {nullptr, DEFAULT_MINIMUM_BLOCK_SIZE};
-gb_global Arena default_ast_arena       = {nullptr, DEFAULT_MINIMUM_BLOCK_SIZE};
+gb_global Arena default_temporary_arena = {nullptr, TEMPORARY_ARENA_MINIMUM_BLOCK_SIZE};
+gb_global Arena default_ast_arena       = {nullptr, AST_ARENA_MINIMUM_BLOCK_SIZE};
 
 
 gb_internal Arena *get_arena(ThreadArenaKind kind) {
