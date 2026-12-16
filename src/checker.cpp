@@ -2524,9 +2524,23 @@ gb_internal void destroy_checker_info(CheckerInfo *i) {
 	//               when there's checker errors and the queue is still full as it did not reach the generation stage.
 	// mpsc_destroy(&i->objc_class_implementations);
 
+	checker_info_free_load_file_cache_data(i);
 	string_map_destroy(&i->load_file_cache);
 	string_map_destroy(&i->load_directory_cache);
 	map_destroy(&i->load_directory_map);
+}
+
+gb_internal void checker_info_free_load_file_cache_data(CheckerInfo *info) {
+	if (info == nullptr) {
+		return;
+	}
+	for (auto const &entry : info->load_file_cache) {
+		LoadFileCache *cache = entry.value;
+		if (cache != nullptr && cache->data.text != nullptr) {
+			gb_free(heap_allocator(), cache->data.text);
+			cache->data = {};
+		}
+	}
 }
 
 gb_internal void init_checker_context(CheckerContext *ctx, Checker *c) {
@@ -2736,20 +2750,56 @@ gb_internal Type *proc_entity_full_type(Entity *e) {
 // 	}
 // 	return nullptr;
 // }
-gb_internal ExprInfo *check_get_expr_info(CheckerContext *c, Ast *expr) {
+gb_internal bool check_get_expr_info(CheckerContext *c, Ast *expr, ExprInfo *out) {
 	if (c->untyped != nullptr) {
-		ExprInfo **found = map_get(c->untyped, expr);
+		ExprInfo *found = map_get(c->untyped, expr);
 		if (found) {
-			return *found;
+			if (out) *out = *found;
+			return true;
 		}
-		return nullptr;
+		return false;
 	} else {
 		// NOTE: read under the lock, as another thread's insert may move the entries
 		rw_mutex_shared_lock(&c->info->global_untyped_mutex);
-		ExprInfo **found = map_get(&c->info->global_untyped, expr);
-		ExprInfo *info = found ? *found : nullptr;
+		ExprInfo *found = map_get(&c->info->global_untyped, expr);
+		bool ok = found != nullptr;
+		if (ok && out) {
+			*out = *found;
+		}
 		rw_mutex_shared_unlock(&c->info->global_untyped_mutex);
-		return info;
+		return ok;
+	}
+}
+
+gb_internal void check_update_expr_info_type(CheckerContext *c, Ast *expr, Type *type) {
+	if (c->untyped != nullptr) {
+		ExprInfo *found = map_get(c->untyped, expr);
+		if (found) {
+			found->type = type;
+		}
+	} else {
+		rw_mutex_lock(&c->info->global_untyped_mutex);
+		ExprInfo *found = map_get(&c->info->global_untyped, expr);
+		if (found) {
+			found->type = type;
+		}
+		rw_mutex_unlock(&c->info->global_untyped_mutex);
+	}
+}
+
+gb_internal void check_update_expr_info_value(CheckerContext *c, Ast *expr, ExactValue value) {
+	if (c->untyped != nullptr) {
+		ExprInfo *found = map_get(c->untyped, expr);
+		if (found) {
+			found->value = value;
+		}
+	} else {
+		rw_mutex_lock(&c->info->global_untyped_mutex);
+		ExprInfo *found = map_get(&c->info->global_untyped, expr);
+		if (found) {
+			found->value = value;
+		}
+		rw_mutex_unlock(&c->info->global_untyped_mutex);
 	}
 }
 
@@ -6953,12 +7003,22 @@ gb_internal void trigger_trace_prepend(TriggerTraceFrame const **frames_ptr, i32
 	*count_ptr = new_count;
 }
 
+gb_internal TriggerTraceFrame const *trigger_trace_persist(CheckerContext const *ctx, i32 count) {
+	if (!ctx->trigger_trace_is_transient) {
+		return ctx->trigger_trace;
+	}
+	TriggerTraceFrame *dst = permanent_alloc_array<TriggerTraceFrame>(count);
+	gb_memmove(dst, ctx->trigger_trace, count*gb_size_of(TriggerTraceFrame));
+	return dst;
+}
+
 gb_internal void checker_context_clear_trigger_trace(CheckerContext *ctx) {
 	if (ctx == nullptr) {
 		return;
 	}
 	ctx->trigger_trace = nullptr;
 	ctx->trigger_trace_count = 0;
+	ctx->trigger_trace_is_transient = false;
 }
 
 gb_internal void checker_context_copy_trigger_trace(CheckerContext *dst, CheckerContext const *src) {
@@ -6967,12 +7027,14 @@ gb_internal void checker_context_copy_trigger_trace(CheckerContext *dst, Checker
 	}
 	dst->trigger_trace = nullptr;
 	dst->trigger_trace_count = 0;
+	dst->trigger_trace_is_transient = false;
 	if (src == nullptr || src->trigger_trace == nullptr || src->trigger_trace_count <= 0) {
 		return;
 	}
 
 	dst->trigger_trace = src->trigger_trace;
 	dst->trigger_trace_count = gb_clamp(src->trigger_trace_count, 0, MAX_TRIGGER_TRACE_FRAMES);
+	dst->trigger_trace_is_transient = src->trigger_trace_is_transient;
 }
 
 gb_internal void checker_context_set_trigger_trace_from_proc_info(CheckerContext *ctx, ProcInfo const *pi) {
@@ -6981,6 +7043,7 @@ gb_internal void checker_context_set_trigger_trace_from_proc_info(CheckerContext
 	}
 	ctx->trigger_trace = nullptr;
 	ctx->trigger_trace_count = 0;
+	ctx->trigger_trace_is_transient = false;
 	if (pi == nullptr || pi->trigger_trace == nullptr || pi->trigger_trace_count <= 0) {
 		return;
 	}
@@ -6995,6 +7058,7 @@ gb_internal void checker_context_set_trigger_trace_from_scope(CheckerContext *ct
 	}
 	ctx->trigger_trace = nullptr;
 	ctx->trigger_trace_count = 0;
+	ctx->trigger_trace_is_transient = false;
 	if (scope == nullptr || scope->trigger_trace == nullptr || scope->trigger_trace_count <= 0) {
 		return;
 	}
@@ -7007,7 +7071,41 @@ gb_internal void checker_context_prepend_trigger_trace(CheckerContext *ctx, Trig
 	if (ctx == nullptr) {
 		return;
 	}
+	TriggerTraceFrame const *prev = ctx->trigger_trace;
 	trigger_trace_prepend(&ctx->trigger_trace, &ctx->trigger_trace_count, kind, pos, name);
+	if (ctx->trigger_trace != prev) {
+		ctx->trigger_trace_is_transient = false;
+	}
+}
+
+gb_internal void checker_context_prepend_trigger_trace_transient(CheckerContext *ctx, TriggerTraceFrame *buf, TriggerTraceKind kind, TokenPos pos, String name) {
+	if (ctx == nullptr || buf == nullptr || pos.line == 0) {
+		return;
+	}
+
+	TriggerTraceFrame const *old_frames = ctx->trigger_trace;
+	i32 count = old_frames != nullptr ? gb_clamp(ctx->trigger_trace_count, 0, MAX_TRIGGER_TRACE_FRAMES) : 0;
+	if (count > 0) {
+		TriggerTraceFrame const *first = &old_frames[0];
+		if (first->kind == kind &&
+		    trigger_trace_positions_match(first->pos, pos) &&
+		    first->name == name) {
+			return;
+		}
+	}
+
+	if (count >= MAX_TRIGGER_TRACE_FRAMES) {
+		count = MAX_TRIGGER_TRACE_FRAMES-1;
+	}
+	if (count > 0) {
+		gb_memmove(buf+1, old_frames, count*gb_size_of(TriggerTraceFrame));
+	}
+	buf[0].kind = kind;
+	buf[0].pos  = pos;
+	buf[0].name = name;
+	ctx->trigger_trace = buf;
+	ctx->trigger_trace_count = count+1;
+	ctx->trigger_trace_is_transient = true;
 }
 
 gb_internal void decl_info_copy_trigger_trace(DeclInfo *decl, CheckerContext const *ctx) {
@@ -7020,8 +7118,9 @@ gb_internal void decl_info_copy_trigger_trace(DeclInfo *decl, CheckerContext con
 		return;
 	}
 
-	decl->trigger_trace = ctx->trigger_trace;
-	decl->trigger_trace_count = gb_clamp(ctx->trigger_trace_count, 0, MAX_TRIGGER_TRACE_FRAMES);
+	i32 count = gb_clamp(ctx->trigger_trace_count, 0, MAX_TRIGGER_TRACE_FRAMES);
+	decl->trigger_trace = trigger_trace_persist(ctx, count);
+	decl->trigger_trace_count = count;
 }
 
 gb_internal void proc_info_copy_trigger_trace(ProcInfo *pi, CheckerContext const *ctx) {
@@ -7034,9 +7133,14 @@ gb_internal void proc_info_copy_trigger_trace(ProcInfo *pi, CheckerContext const
 		return;
 	}
 
-	pi->trigger_trace = ctx->trigger_trace;
-	pi->trigger_trace_count = gb_clamp(ctx->trigger_trace_count, 0, MAX_TRIGGER_TRACE_FRAMES);
-	decl_info_copy_trigger_trace(pi->decl, ctx);
+	i32 count = gb_clamp(ctx->trigger_trace_count, 0, MAX_TRIGGER_TRACE_FRAMES);
+	TriggerTraceFrame const *frames = trigger_trace_persist(ctx, count);
+	pi->trigger_trace = frames;
+	pi->trigger_trace_count = count;
+	if (pi->decl != nullptr) {
+		pi->decl->trigger_trace = frames;
+		pi->decl->trigger_trace_count = count;
+	}
 }
 
 gb_internal void proc_info_prepend_trigger_trace(ProcInfo *pi, TriggerTraceKind kind, TokenPos pos, String name) {
@@ -7056,7 +7160,7 @@ gb_internal void scope_copy_trigger_trace_if_shorter(Scope *scope, CheckerContex
 		return;
 	}
 
-	scope->trigger_trace = ctx->trigger_trace;
+	scope->trigger_trace = trigger_trace_persist(ctx, count);
 	scope->trigger_trace_count = count;
 }
 
@@ -7138,8 +7242,9 @@ gb_internal void checker_build_active_import_trigger_traces(Checker *c) {
 				}
 
 				CheckerContext child_ctx = {};
+				TriggerTraceFrame child_frames[MAX_TRIGGER_TRACE_FRAMES];
 				checker_context_copy_trigger_trace(&child_ctx, &pkg_ctx);
-				checker_context_prepend_trigger_trace(&child_ctx, TriggerTrace_Import, id->relpath.pos, trigger_trace_import_name(id->relpath.string));
+				checker_context_prepend_trigger_trace_transient(&child_ctx, child_frames, TriggerTrace_Import, id->relpath.pos, trigger_trace_import_name(id->relpath.string));
 
 				i32 prev_count = child->scope->trigger_trace_count;
 				scope_copy_trigger_trace_if_shorter(child->scope, &child_ctx);
@@ -8858,9 +8963,8 @@ gb_internal void add_untyped_expressions(CheckerInfo *cinfo, UntypedExprInfoMap 
 	}
 	for (auto const &entry : *untyped) {
 		Ast *expr = entry.key;
-		ExprInfo *info = entry.value;
-		if (expr != nullptr && info != nullptr) {
-			per_thread_array_add(&cinfo->checker->global_untyped_queue, UntypedExprInfo{expr, info});
+		if (expr != nullptr) {
+			per_thread_array_add(&cinfo->checker->global_untyped_queue, UntypedExprInfo{expr, entry.value});
 		}
 	}
 	map_clear(untyped);
@@ -9609,11 +9713,11 @@ gb_internal void add_untyped_expression_values(UntypedExprInfo *untyped, isize c
 	Checker *c = global_checker_ptr.load(std::memory_order_relaxed);
 	for (isize i = 0; i < count; i++) {
 		UntypedExprInfo const &u = untyped[i];
-		GB_ASSERT(u.expr != nullptr && u.info != nullptr);
-		if (is_type_typed(u.info->type)) {
-			compiler_error("%s (type %s) is typed!", expr_to_string(u.expr), type_to_string(u.info->type));
+		GB_ASSERT(u.expr != nullptr);
+		if (is_type_typed(u.info.type)) {
+			compiler_error("%s (type %s) is typed!", expr_to_string(u.expr), type_to_string(u.info.type));
 		}
-		add_type_and_value(&c->builtin_ctx, u.expr, u.info->mode, u.info->type, u.info->value);
+		add_type_and_value(&c->builtin_ctx, u.expr, u.info.mode, u.info.type, u.info.value);
 	}
 }
 
