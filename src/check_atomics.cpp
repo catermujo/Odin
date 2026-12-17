@@ -1038,6 +1038,11 @@ gb_internal void check_atomic_scan(AtomicScan *s, Ast *node, bool addr) {
 		check_atomic_scan_arm(s, node, 1, is->else_stmt);
 	case_end;
 
+	case_ast_node(ws, WithStmt, node);
+		check_atomic_scan(s, ws->opener, false);
+		check_atomic_scan(s, ws->body, false);
+	case_end;
+
 	case_ast_node(ws, WhenStmt, node);
 		if (ws->is_cond_determined) {
 			if (ws->determined_cond) {

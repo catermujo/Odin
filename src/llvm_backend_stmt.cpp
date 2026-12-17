@@ -3848,6 +3848,41 @@ gb_internal void lb_build_return_stmt(lbProcedure *p, Slice<Ast *> const &return
 	lb_build_return_stmt_internal(p, res, pos);
 }
 
+gb_internal void lb_build_with_stmt(lbProcedure *p, Ast *node) {
+	ast_node(ws, WithStmt, node);
+	if (ws->body == nullptr) {
+		lb_build_stmt(p, ws->opener);
+		return;
+	}
+
+	lb_open_scope(p, ws->scope);
+	defer (lb_close_scope(p, lbDeferExit_Default, nullptr, node));
+
+	lbBlock *done = nullptr;
+	if (ws->label != nullptr) {
+		done = lb_create_block(p, "with.done");
+		if (p->debug_info != nullptr) {
+			lbBlock *label = lb_create_block(p, "with.label");
+			lb_emit_jump(p, label);
+			lb_start_block(p, label);
+
+			LLVMSetCurrentDebugLocation2(p->builder, lb_debug_location_from_ast(p, ws->label));
+			lb_add_debug_label(p, ws->label, label);
+		}
+		lbTargetList *tl = lb_push_target_list(p, ws->label, done, nullptr, nullptr);
+		tl->is_block = true;
+	}
+
+	lb_build_stmt(p, ws->opener);
+	lb_build_stmt(p, ws->body);
+
+	if (ws->label != nullptr) {
+		lb_pop_target_list(p);
+		lb_emit_jump(p, done);
+		lb_start_block(p, done);
+	}
+}
+
 gb_internal void lb_build_if_stmt(lbProcedure *p, Ast *node) {
 	ast_node(is, IfStmt, node);
 	lb_open_scope(p, is->scope); // Scope #1
@@ -4422,6 +4457,10 @@ gb_internal void lb_build_stmt(lbProcedure *p, Ast *node) {
 
 	case_ast_node(is, IfStmt, node);
 		lb_build_if_stmt(p, node);
+	case_end;
+
+	case_ast_node(ws, WithStmt, node);
+		lb_build_with_stmt(p, node);
 	case_end;
 
 	case_ast_node(fs, ForStmt, node);

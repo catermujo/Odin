@@ -127,6 +127,7 @@ Stmt             = EmptyStmt
                  | ForStmt
                  | SwitchStmt
                  | TypeSwitchStmt
+                 | WithStmt
                  | DeferStmt
                  | ReturnStmt ";"
                  | BranchStmt ";"
@@ -213,6 +214,8 @@ BranchStmt       = "break" [ IDENT ]
                  | "fallthrough" ;
 
 DeferStmt        = "defer" ( Stmt | ( "{" StmtList "}" ) ) ;
+
+WithStmt         = [ Label ] "with" SimpleStmt [ "{" StmtList "}" ] ;
 
 ReturnStmt       = [ ReturnStmtDirectivePrefix ] "return" [ ExprList ] ;
 ReturnStmtDirectivePrefix = "#force_inline" | "#force_no_inline" | "#must_tail" ;

@@ -10404,6 +10404,9 @@ gb_internal ExprKind check_call_expr(CheckerContext *c, Operand *operand, Ast *c
 
 	if (initial_entity != nullptr && initial_entity->kind == Entity_Procedure) {
 		if (initial_entity->Procedure.deferred_procedure.entity != nullptr) {
+			if ((check_vet_flags(c) & VetFlag_RequireWith) != 0 && c->with_opener_call != call) {
+				error(operand->expr, "Deferred procedure call requires a 'with' statement (-vet-require-with)");
+			}
 			call->viral_state_flags |= ViralStateFlag_ContainsDeferredProcedure;
 			if (c->decl && c->decl->proc) {
 				poly_dep_capture_unreplayable(c);
@@ -10450,6 +10453,9 @@ gb_internal ExprKind check_call_expr(CheckerContext *c, Operand *operand, Ast *c
 	if (callee != nullptr && callee->kind == Entity_Procedure) {
 		if ((call->viral_state_flags & ViralStateFlag_ContainsDeferredProcedure) == 0 &&
 		    callee->Procedure.deferred_procedure.entity != nullptr) {
+			if ((check_vet_flags(c) & VetFlag_RequireWith) != 0 && c->with_opener_call != call) {
+				error(call->CallExpr.proc, "Deferred procedure call requires a 'with' statement (-vet-require-with)");
+			}
 			call->viral_state_flags |= ViralStateFlag_ContainsDeferredProcedure;
 			if (c->decl && c->decl->proc) {
 				poly_dep_capture_unreplayable(c);
@@ -11980,6 +11986,7 @@ gb_internal ExprKind check_or_branch_expr(CheckerContext *c, Operand *o, Ast *no
 		switch (parent->kind) {
 		case Ast_BlockStmt:
 		case Ast_IfStmt:
+		case Ast_WithStmt:
 		case Ast_SwitchStmt:
 			if (be->token.kind != Token_or_break) {
 				error(label, "Label '%.*s' can only be used with 'or_break'", LIT(e->token.string));

@@ -761,6 +761,13 @@ AST_KIND(_ComplexStmtBegin, "", bool) \
 		bool partial; \
 	}) \
 	AST_KIND(DeferStmt,  "defer statement",  struct { Token token; Ast *stmt; }) \
+	AST_KIND(WithStmt, "with statement", struct { \
+		Scope *scope; \
+		Token token; \
+		Ast *label; \
+		Ast *opener; \
+		Ast *body; \
+	}) \
 	AST_KIND(BranchStmt, "branch statement", struct { Token token; Ast *label; }) \
 	AST_KIND(UsingStmt,  "using statement",  struct { \
 		Token token; \
