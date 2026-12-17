@@ -607,7 +607,7 @@ fix_advance_to_next_stmt :: proc(p: ^Parser) {
 
 		case .Package, .Foreign, .Import,
 		     .If, .For, .When, .Return, .Switch,
-		     .Defer, .Using,
+		     .Defer, .With, .Using,
 		     .Break, .Continue, .Fallthrough,
 		     .Hash:
 
@@ -644,6 +644,9 @@ is_semicolon_optional_for_node :: proc(p: ^Parser, node: ^ast.Node) -> bool {
 	     ^ast.For_Stmt, ^ast.Range_Stmt,
 	     ^ast.Switch_Stmt, ^ast.Type_Switch_Stmt:
 		return true
+
+	case ^ast.With_Stmt:
+		return n.body != nil
 
 	case ^ast.Helper_Type:
 		return is_semicolon_optional_for_node(p, n.type)
@@ -1513,7 +1516,7 @@ apply_state_directive :: proc(p: ^Parser, node: ^ast.Node, tag: tokenizer.Token,
 	case ^ast.Block_Stmt, ^ast.If_Stmt, ^ast.When_Stmt,
 	     ^ast.For_Stmt, ^ast.Range_Stmt,
 	     ^ast.Switch_Stmt, ^ast.Type_Switch_Stmt,
-	     ^ast.Return_Stmt, ^ast.Defer_Stmt, ^ast.Assign_Stmt:
+	     ^ast.Return_Stmt, ^ast.Defer_Stmt, ^ast.With_Stmt, ^ast.Assign_Stmt:
 		// Okay
 		
 	case ^ast.Bad_Stmt, ^ast.Bad_Decl, ^ast.Bad_Expr:
@@ -1527,6 +1530,43 @@ apply_state_directive :: proc(p: ^Parser, node: ^ast.Node, tag: tokenizer.Token,
 	case:
 		error(p, tag.pos, "#%s may only be applied to the following statements: '{{}}', 'if', 'when', 'for', 'switch', 'return', 'defer', assignment, variable declaration", tag.text)
 	}
+}
+
+parse_with_stmt :: proc(p: ^Parser) -> ^ast.Stmt {
+	if p.curr_proc == nil {
+		tok := expect_token(p, .With)
+		error(p, tok.pos, "you cannot use a with statement in the file scope")
+		return ast.new(ast.Bad_Stmt, tok.pos, end_pos(tok))
+	}
+
+	tok := expect_token(p, .With)
+	prev_level := p.expr_level
+	p.expr_level = -1
+	opener := parse_simple_stmt(p, {})
+	p.expr_level = prev_level
+
+	body: ^ast.Stmt
+	if p.curr_tok.kind == .Open_Brace {
+		body = parse_block_stmt(p, false)
+	} else if p.curr_tok.kind == .Semicolon &&
+	          tokenizer.is_newline(p.curr_tok) &&
+	          peek_token(p).kind == .Open_Brace {
+		advance_token(p)
+		body = parse_block_stmt(p, false)
+	} else if p.curr_tok.kind == .Do {
+		error(p, p.curr_tok.pos, "a 'with' statement requires a block body")
+		advance_token(p)
+		body = parse_stmt(p)
+	} else {
+		expect_semicolon(p, opener)
+	}
+
+	end := body != nil ? body.end : opener.end
+	stmt := ast.new(ast.With_Stmt, tok.pos, end)
+	stmt.tok = tok
+	stmt.opener = opener
+	stmt.body = body
+	return stmt
 }
 
 parse_stmt :: proc(p: ^Parser) -> ^ast.Stmt {
@@ -1554,6 +1594,7 @@ parse_stmt :: proc(p: ^Parser) -> ^ast.Stmt {
 	case .When:    return parse_when_stmt(p)
 	case .For:     return parse_for_stmt(p)
 	case .Switch:  return parse_switch_stmt(p)
+	case .With:    return parse_with_stmt(p)
 
 	case .Defer:
 		tok := advance_token(p)
@@ -3993,7 +4034,7 @@ parse_simple_stmt :: proc(p: ^Parser, flags: Stmt_Allow_Flags) -> ^ast.Stmt {
 
 			// `parse_stmt` takes `#unroll(...) for` whole, with its arguments
 			#partial switch is_unroll ? tokenizer.Token_Kind.For : p.curr_tok.kind {
-			case .Open_Brace, .If, .For, .Switch:
+			case .Open_Brace, .If, .For, .Switch, .With:
 				label := lhs[0]
 				stmt := parse_stmt(p)
 
@@ -4005,6 +4046,7 @@ parse_simple_stmt :: proc(p: ^Parser, flags: Stmt_Allow_Flags) -> ^ast.Stmt {
 					case ^ast.Switch_Stmt:      n.label = label
 					case ^ast.Type_Switch_Stmt: n.label = label
 					case ^ast.Range_Stmt:       n.label = label
+					case ^ast.With_Stmt:        n.label = label
 					}
 
 					if is_partial {

@@ -342,6 +342,7 @@ gb_internal void add_scope(CheckerContext *c, Ast *node, Scope *scope) {
 	SET_SCOPE(CaseClause);
 	SET_SCOPE(SwitchStmt);
 	SET_SCOPE(TypeSwitchStmt);
+	SET_SCOPE(WithStmt);
 	SET_SCOPE(StructType);
 	SET_SCOPE(UnionType);
 	SET_SCOPE(EnumType);
@@ -364,6 +365,7 @@ gb_internal Scope *scope_of_node(Ast *node) {
 	case Ast_CaseClause:      return node->CaseClause.scope;
 	case Ast_SwitchStmt:      return node->SwitchStmt.scope;
 	case Ast_TypeSwitchStmt:  return node->TypeSwitchStmt.scope;
+	case Ast_WithStmt:        return node->WithStmt.scope;
 	case Ast_ProcType:        return node->ProcType.scope;
 	case Ast_StructType:      return node->StructType.scope;
 	case Ast_UnionType:       return node->UnionType.scope;

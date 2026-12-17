@@ -102,6 +102,7 @@ TOKEN_KIND(Token__KeywordBegin, ""), \
 	TOKEN_KIND(Token_continue,    "continue"),    \
 	TOKEN_KIND(Token_fallthrough, "fallthrough"), \
 	TOKEN_KIND(Token_defer,       "defer"),       \
+	TOKEN_KIND(Token_with,        "with"),        \
 	TOKEN_KIND(Token_return,      "return"),      \
 	TOKEN_KIND(Token_proc,        "proc"),        \
 	TOKEN_KIND(Token_struct,      "struct"),      \

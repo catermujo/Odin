@@ -252,6 +252,10 @@ clone_one :: proc(node: ^Node) -> (res: ^Node, next: ^^Node) {
 			r.results = clone(r.results)
 		case ^Defer_Stmt:
 			r.stmt = clone(r.stmt)
+		case ^With_Stmt:
+			r.label  = clone(r.label)
+			r.opener = clone(r.opener)
+			r.body   = clone(r.body)
 		case ^For_Stmt:
 			r.label = clone(r.label)
 			r.unroll_args = clone(r.unroll_args)

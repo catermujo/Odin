@@ -399,6 +399,14 @@ Defer_Stmt :: struct {
 	stmt: ^Stmt,
 }
 
+With_Stmt :: struct {
+	using node: Stmt,
+	tok:    tokenizer.Token,
+	label:  ^Expr, // possibly nil
+	opener: ^Stmt,
+	body:   ^Stmt, // possibly nil (inline with)
+}
+
 For_Stmt :: struct {
 	using node:  Stmt,
 	label:       ^Expr,   // possibly nil
@@ -1021,6 +1029,7 @@ Any_Node :: union {
 	^When_Stmt,
 	^Return_Stmt,
 	^Defer_Stmt,
+	^With_Stmt,
 	^For_Stmt,
 	^Range_Stmt,
 	^Case_Clause,
@@ -1126,6 +1135,7 @@ Any_Stmt :: union {
 	^When_Stmt,
 	^Return_Stmt,
 	^Defer_Stmt,
+	^With_Stmt,
 	^For_Stmt,
 	^Range_Stmt,
 	^Case_Clause,

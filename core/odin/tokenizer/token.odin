@@ -134,6 +134,7 @@ Token_Kind :: enum u32 {
 		Continue,    // continue
 		Fallthrough, // fallthrough
 		Defer,       // defer
+		With,        // with
 		Return,      // return
 		Proc,        // proc
 		Struct,      // struct
@@ -269,6 +270,7 @@ tokens := [Token_Kind.COUNT]string {
 	"continue",
 	"fallthrough",
 	"defer",
+	"with",
 	"return",
 	"proc",
 	"struct",

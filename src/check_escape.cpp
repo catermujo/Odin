@@ -5248,6 +5248,30 @@ gb_internal void escape_stmt(EscapeAnalysis *ea, Ast *node) {
 		escape_forget(ea, is->init);
 	case_end;
 
+	case_ast_node(ws, WithStmt, node);
+		if (ws->body != nullptr) {
+			escape_open_defers(ea);
+
+			isize target_index = -1;
+			if (ws->label != nullptr) {
+				target_index = escape_push_target(ea, node, EscapeTarget_Labelled);
+			}
+
+			escape_stmt(ea, ws->opener);
+			escape_stmt(ea, ws->body);
+
+			if (target_index >= 0) {
+				escape_state_join(&ea->state, ea->targets[target_index].breaks);
+				array_pop(&ea->targets);
+			}
+
+			escape_close_defers(ea);
+			escape_forget(ea, ws->opener);
+		} else {
+			escape_stmt(ea, ws->opener);
+		}
+	case_end;
+
 	case_ast_node(ws, WhenStmt, node);
 		if (!ws->is_cond_determined) {
 			break;
@@ -6304,6 +6328,9 @@ gb_internal bool escape_range_snapshot_stmt(EscapeRangeSnapshot *s, Ast *stmt) {
 		return escape_range_snapshot_stmt(s, is->init) && escape_range_snapshot_expr(s, is->cond) &&
 		       escape_range_snapshot_stmt(s, is->body) && escape_range_snapshot_stmt(s, is->else_stmt);
 	case_end;
+	case_ast_node(ws, WithStmt, stmt);
+		return escape_range_snapshot_stmt(s, ws->opener) && escape_range_snapshot_stmt(s, ws->body);
+	case_end;
 	case_ast_node(ws, WhenStmt, stmt);
 		if (ws->is_cond_determined) {
 			return escape_range_snapshot_stmt(s, ws->determined_cond ? ws->body : ws->else_stmt);
@@ -6431,6 +6458,9 @@ gb_internal void escape_range_snapshots_in(Ast *stmt, bool bounds_off) {
 	case_ast_node(is, IfStmt, stmt);
 		escape_range_snapshots_in(is->body, bounds_off);
 		escape_range_snapshots_in(is->else_stmt, bounds_off);
+	case_end;
+	case_ast_node(ws, WithStmt, stmt);
+		escape_range_snapshots_in(ws->body, bounds_off);
 	case_end;
 	case_ast_node(ws, WhenStmt, stmt);
 		if (ws->is_cond_determined) {

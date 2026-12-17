@@ -198,6 +198,14 @@ walk :: proc(v: ^Visitor, node: ^Node) {
 		walk_expr_list(v, n.results)
 	case ^Defer_Stmt:
 		walk(v, n.stmt)
+	case ^With_Stmt:
+		if n.label != nil {
+			walk(v, n.label)
+		}
+		walk(v, n.opener)
+		if n.body != nil {
+			walk(v, n.body)
+		}
 	case ^For_Stmt:
 		if n.label != nil {
 			walk(v, n.label)

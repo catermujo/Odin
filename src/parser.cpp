@@ -453,6 +453,11 @@ gb_internal Ast *clone_ast(Ast *node, AstFile *f) {
 	case Ast_DeferStmt:
 		n->DeferStmt.stmt = clone_ast(n->DeferStmt.stmt, f);
 		break;
+	case Ast_WithStmt:
+		n->WithStmt.label  = clone_ast(n->WithStmt.label, f);
+		n->WithStmt.opener = clone_ast(n->WithStmt.opener, f);
+		n->WithStmt.body   = clone_ast(n->WithStmt.body, f);
+		break;
 	case Ast_BranchStmt:
 		n->BranchStmt.label = clone_ast(n->BranchStmt.label, f);
 		break;
@@ -1262,6 +1267,15 @@ gb_internal Ast *ast_defer_stmt(AstFile *f, Token token, Ast *stmt) {
 	return result;
 }
 
+gb_internal Ast *ast_with_stmt(AstFile *f, i32 scope_index, Token token, Ast *opener, Ast *body) {
+	Ast *result = alloc_ast_node(f, Ast_WithStmt);
+	result->WithStmt.scope_index = scope_index;
+	result->WithStmt.token  = token;
+	result->WithStmt.opener = opener;
+	result->WithStmt.body   = body;
+	return result;
+}
+
 gb_internal Ast *ast_branch_stmt(AstFile *f, Token token, Ast *label) {
 	Ast *result = alloc_ast_node(f, Ast_BranchStmt);
 	result->BranchStmt.token = token;
@@ -1952,6 +1966,7 @@ gb_internal void fix_advance_to_next_stmt(AstFile *f) {
 		case Token_when:
 		case Token_return:
 		case Token_switch:
+		case Token_with:
 		case Token_defer:
 		case Token_using:
 
@@ -2501,6 +2516,7 @@ gb_internal Ast *parse_check_directive_for_statement(Ast *s, Token const &tag_to
 		case Ast_TypeSwitchStmt:
 		case Ast_ReturnStmt:
 		case Ast_DeferStmt:
+		case Ast_WithStmt:
 		case Ast_AssignStmt:
 			// Okay
 			break;
@@ -4704,7 +4720,8 @@ gb_internal Ast *parse_simple_stmt(AstFile *f, u32 flags) {
 			case Token_OpenBrace: // block statement
 			case Token_if:
 			case Token_for:
-			case Token_switch: {
+			case Token_switch:
+			case Token_with: {
 				Ast *name = lhs[0];
 				Ast *label = ast_label_decl(f, ast_token(name), name);
 				Ast *stmt = parse_stmt(f);
@@ -4716,6 +4733,7 @@ gb_internal Ast *parse_simple_stmt(AstFile *f, u32 flags) {
 				_SET_LABEL(RangeStmt, label);
 				_SET_LABEL(SwitchStmt, label);
 				_SET_LABEL(TypeSwitchStmt, label);
+				_SET_LABEL(WithStmt, label);
 				case Ast_BadStmt:
 					// its error has been reported
 					break;
@@ -5981,6 +5999,39 @@ gb_internal Ast *parse_defer_stmt(AstFile *f) {
 	return ast_defer_stmt(f, token, stmt);
 }
 
+gb_internal Ast *parse_with_stmt(AstFile *f) {
+	if (f->curr_proc == nullptr) {
+		Token token = expect_token(f, Token_with);
+		syntax_error(token, "You cannot use a with statement in the file scope");
+		return ast_bad_stmt(f, token, token);
+	}
+
+	i32 scope_index = next_scope_index(f);
+	Token token = expect_token(f, Token_with);
+	isize prev_level = f->expr_level;
+	f->expr_level = -1;
+	Ast *opener = parse_simple_stmt(f, StmtAllowFlag_None);
+	f->expr_level = prev_level;
+
+	Ast *body = nullptr;
+	if (f->curr_token.kind == Token_OpenBrace) {
+		body = parse_block_stmt(f, false);
+	} else if (f->curr_token.kind == Token_Semicolon &&
+	           f->curr_token.string == "\n" &&
+	           peek_token(f).kind == Token_OpenBrace) {
+		advance_token(f);
+		body = parse_block_stmt(f, false);
+	} else if (f->curr_token.kind == Token_do) {
+		syntax_error(f->curr_token, "A 'with' statement requires a block body");
+		advance_token(f);
+		body = parse_stmt(f);
+	} else {
+		expect_semicolon(f);
+	}
+
+	return ast_with_stmt(f, scope_index, token, opener, body);
+}
+
 
 enum ImportDeclKind {
 	ImportDecl_Standard,
@@ -6259,6 +6310,7 @@ gb_internal Ast *parse_stmt(AstFile *f) {
 	case Token_when:   return parse_when_stmt(f);
 	case Token_for:    return parse_for_stmt(f);
 	case Token_switch: return parse_switch_stmt(f);
+	case Token_with:   return parse_with_stmt(f);
 	case Token_defer:  return parse_defer_stmt(f);
 	case Token_return: return parse_return_stmt(f);
 
