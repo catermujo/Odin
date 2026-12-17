@@ -546,6 +546,7 @@ struct BuildContext {
 	String ODIN_BUILD_PROJECT_NAME;           // Odin main/initial package's directory name
 	Windows_Subsystem ODIN_WINDOWS_SUBSYSTEM; // .Console, .Windows
 	bool   ODIN_DEBUG;                        // Odin in debug mode
+	bool   debug_line_tables_only;            // Emit line-table debug info only (-debug-line-tables)
 	bool   ODIN_DISABLE_ASSERT;               // Whether the default 'assert' et al is disabled in code or not
 	bool   ODIN_DEFAULT_TO_NIL_ALLOCATOR;     // Whether the default allocator is a "nil" allocator or not (i.e. it does nothing)
 	bool   ODIN_DEFAULT_TO_PANIC_ALLOCATOR;   // Whether the default allocator is a "panic" allocator or not (i.e. panics on any call to it)
@@ -580,6 +581,7 @@ struct BuildContext {
 	u32 sanitizer_flags;
 	StringSet vet_packages;
 	StringSet strict_style_packages;
+	StringSet lazy_collections;
 
 	bool   has_resource;
 	String link_flags;

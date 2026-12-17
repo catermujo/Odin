@@ -182,8 +182,8 @@ struct lbModule {
 	AstFile *    file; // possibly associated
 	char const * module_name;
 	String       file_stem;
-	String       object_path; // where object generation put its object file, see lb_object_cache_emit
-	String       cache_path;  // pre-pass object cache path when ODIN_OBJECT_CACHE is enabled
+	String       object_path;     // object file passed to the linker, which can be a cached object
+	String       cache_path;      // pre-pass object cache path when ODIN_OBJECT_CACHE is enabled
 
 	NamedMetaDataKind metadata_kinds[5];
 	isize metadata_kind_count;
@@ -192,8 +192,8 @@ struct lbModule {
 	i64 post_pass_instruction_count;
 	i32 split_part;
 	bool is_debug_types_module;
-	bool is_non_empty; // Cached before object generation so LLVM modules/contexts can be disposed right after emit.
-	bool cache_hit;    // True when pre-pass object cache matched; skips module passes and object generation.
+	bool is_non_empty;     // Cached before object generation so LLVM modules/contexts can be disposed right after emit.
+	bool cache_hit;        // True when object cache matched; skips module passes and object generation.
 	MPSCQueue<Type *> debug_homed_types; // the record types this debug types module defines the debug info of
 
 	// This is Set if this module defines type info entries
@@ -304,6 +304,16 @@ struct lbGenerator : LinkerData {
 	String target_cpu;
 	String target_features;
 	String tune_cpu; // empty: tune for the target CPU
+
+	// Shared target machine config for lazy per-module LLVMTargetMachine creation.
+	LLVMTargetRef       target;
+	char const *        target_triple;
+	char const *        target_cpu_cstr;
+	char const *        target_features_cstr;
+	LLVMCodeGenOptLevel code_gen_level;
+	LLVMRelocMode       reloc_mode;
+	LLVMCodeModel       code_mode;
+	char const *        data_layout_string;
 
 	lbProcedure *startup_runtime;
 	lbProcedure *cleanup_runtime;

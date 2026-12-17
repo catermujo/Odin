@@ -504,6 +504,7 @@ enum BuildFlagKind {
 	BuildFlag_ThreadCount,
 	BuildFlag_KeepTempFiles,
 	BuildFlag_Collection,
+	BuildFlag_LazyCollection,
 	BuildFlag_SandboxRoot,
 	BuildFlag_Define,
 	BuildFlag_TestFiles,
@@ -512,6 +513,7 @@ enum BuildFlagKind {
 	BuildFlag_Target,
 	BuildFlag_Subtarget,
 	BuildFlag_Debug,
+	BuildFlag_DebugLineTables,
 	BuildFlag_DisableAssert,
 	BuildFlag_EmitDowncastAssert,
 	BuildFlag_NoBoundsCheck,
@@ -719,6 +721,7 @@ gb_internal bool parse_build_flags(Array<String> args) {
 	add_flag(&build_flags, BuildFlag_ThreadCount,             str_lit("thread-count"),              BuildFlagParam_Integer, Command_all);
 	add_flag(&build_flags, BuildFlag_KeepTempFiles,           str_lit("keep-temp-files"),           BuildFlagParam_None,    Command__does_build | Command_strip_semicolon);
 	add_flag(&build_flags, BuildFlag_Collection,              str_lit("collection"),                BuildFlagParam_String,  Command__does_check);
+	add_flag(&build_flags, BuildFlag_LazyCollection,          str_lit("lazy-collection"),           BuildFlagParam_String,  Command__does_check, true);
 	add_flag(&build_flags, BuildFlag_SandboxRoot,             str_lit("sandbox-root"),              BuildFlagParam_String,  Command__does_check, true);
 	add_flag(&build_flags, BuildFlag_Define,                  str_lit("define"),                    BuildFlagParam_String,  Command__does_check, true);
 	add_flag(&build_flags, BuildFlag_TestFiles,               str_lit("test-files"),                BuildFlagParam_None,    Command_check);
@@ -727,6 +730,7 @@ gb_internal bool parse_build_flags(Array<String> args) {
 	add_flag(&build_flags, BuildFlag_Target,                  str_lit("target"),                    BuildFlagParam_String,  Command__does_check);
 	add_flag(&build_flags, BuildFlag_Subtarget,               str_lit("subtarget"),                 BuildFlagParam_String,  Command__does_check);
 	add_flag(&build_flags, BuildFlag_Debug,                   str_lit("debug"),                     BuildFlagParam_None,    Command__does_check);
+	add_flag(&build_flags, BuildFlag_DebugLineTables,         str_lit("debug-line-tables"),         BuildFlagParam_None,    Command__does_check);
 	add_flag(&build_flags, BuildFlag_DisableAssert,           str_lit("disable-assert"),            BuildFlagParam_None,    Command__does_check);
 	add_flag(&build_flags, BuildFlag_EmitDowncastAssert,      str_lit("emit-downcast-assert"),      BuildFlagParam_None,    Command__does_check);
 	add_flag(&build_flags, BuildFlag_NoBoundsCheck,           str_lit("no-bounds-check"),           BuildFlagParam_None,    Command__does_check);
@@ -1333,6 +1337,28 @@ gb_internal bool parse_build_flags(Array<String> args) {
 							// NOTE(bill): Allow for multiple library collections
 							continue;
 						}
+						case BuildFlag_LazyCollection: {
+							GB_ASSERT(value.kind == ExactValue_String);
+							String val = value.value_string;
+							String_Iterator it = {val, 0};
+							String coll = {};
+							bool any = false;
+							while (string_split_iterator_next(&it, ',', &coll)) {
+								any = true;
+								coll = string_trim_whitespace(coll);
+								if (!string_is_valid_identifier(coll)) {
+									gb_printf_err("-%.*s '%.*s' must be a valid identifier\n", LIT(name), LIT(coll));
+									bad_flags = true;
+									continue;
+								}
+								string_set_add(&build_context.lazy_collections, coll);
+							}
+							if (!any) {
+								gb_printf_err("-%.*s expects at least one collection name\n", LIT(name));
+								bad_flags = true;
+							}
+							break;
+						}
 						case BuildFlag_SandboxRoot: {
 							GB_ASSERT(value.kind == ExactValue_String);
 							String path = value.value_string;
@@ -1542,6 +1568,11 @@ gb_internal bool parse_build_flags(Array<String> args) {
 
 						case BuildFlag_Debug:
 							build_context.ODIN_DEBUG = true;
+							build_context.debug_line_tables_only = false;
+							break;
+						case BuildFlag_DebugLineTables:
+							build_context.ODIN_DEBUG = true;
+							build_context.debug_line_tables_only = true;
 							break;
 						case BuildFlag_DisableAssert:
 							build_context.ODIN_DISABLE_ASSERT = true;
@@ -3565,6 +3596,12 @@ gb_internal int print_show_help(String const arg0, String command, String option
 				print_usage_line(3, "foreign import lib \"shared:libfoo.a\"");
 		}
 
+		if (print_flag("-lazy-collection:<comma-separated-strings>")) {
+			print_usage_line(2, "Marks named library collections as lazily type-checked, like base/core/vendor.");
+			print_usage_line(2, "May be given more than once. Ignored for -ignore-lazy, doc, test -all-packages, and -vet-packages.");
+			print_usage_line(2, "Example: -lazy-collection:ext -lazy-collection:shared,thirdparty");
+		}
+
 		if (print_flag("-sandbox-root:<dirpath>")) {
 			print_usage_line(2, "Confines import, foreign import and #load paths. May be given more than once.");
 			print_usage_line(2, "The main package must lie inside a sandbox root. Plain paths must resolve inside one;");
@@ -3586,6 +3623,11 @@ gb_internal int print_show_help(String const arg0, String command, String option
 	if (run_or_build) {
 		if (print_flag("-debug")) {
 			print_usage_line(2, "Enables debug information, and defines the global constant ODIN_DEBUG to be 'true'. Sets -o:none by default.");
+		}
+
+		if (print_flag("-debug-line-tables")) {
+			print_usage_line(2, "Enables line-tables-only debug information for stack traces and file/line info without type or variable debug records.");
+			print_usage_line(2, "Defines ODIN_DEBUG to be 'true' and sets -o:none by default. Overridden by a later -debug.");
 		}
 	}
 
@@ -4984,6 +5026,7 @@ int main(int arg_count, char const **arg_ptr) {
 
 	string_set_init(&build_context.custom_attributes);
 	string_set_init(&build_context.vet_packages);
+	string_set_init(&build_context.lazy_collections);
 
 	if (!parse_build_flags(args)) {
 		return 1;

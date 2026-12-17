@@ -196,7 +196,6 @@ gb_internal void lb_add_procedure_debug_info(lbModule *m, lbProcedure *p, String
 	LLVMMetadataRef file = nullptr;
 	LLVMMetadataRef type = nullptr;
 	scope = p->module->debug_compile_unit;
-	type = lb_debug_type_internal_proc(m, bt);
 
 	Ast *ident = entity->identifier.load();
 	if (entity->file != nullptr) {
@@ -210,6 +209,12 @@ gb_internal void lb_add_procedure_debug_info(lbModule *m, lbProcedure *p, String
 		scope = file;
 	}
 	GB_ASSERT_MSG(file != nullptr, "%.*s", LIT(entity->token.string));
+
+	if (build_context.debug_line_tables_only) {
+		type = LLVMDIBuilderCreateSubroutineType(m->debug_builder, file, nullptr, 0, LLVMDIFlagZero);
+	} else {
+		type = lb_debug_type_internal_proc(m, bt);
+	}
 
 	// LLVMBool is_local_to_unit = !entity->Procedure.is_export;
 	LLVMBool is_local_to_unit = false;

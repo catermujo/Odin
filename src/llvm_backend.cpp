@@ -2577,7 +2577,7 @@ gb_internal void lb_create_global_variable(lbModule *m, lbGlobalVariable *var) {
 		lb_append_to_compiler_used(m, g.value);
 	}
 
-	if (m->debug_builder) {
+	if (m->debug_builder && !build_context.debug_line_tables_only) {
 		String global_name = e->token.string;
 		if (global_name.len != 0 && global_name != "_") {
 			gbString name = gb_string_make(heap_allocator(), "");
@@ -2811,12 +2811,6 @@ gb_internal void lb_create_global_procedures_and_types(lbGenerator *gen, CodeGen
 		lb_add_foreign_library_path(&gen->default_module, library);
 	}
 
-	if (build_context.ODIN_DEBUG) {
-		for (Entity *e : plan.constants) {
-			lb_add_debug_info_for_global_constant_from_entity(gen, e);
-		}
-	}
-
 	for (Entity *e : plan.global_entities) {
 
 		lbModule *m = &gen->default_module;
@@ -2836,17 +2830,45 @@ gb_internal void lb_create_global_procedures_and_types(lbGenerator *gen, CodeGen
 		}
 	}
 
-	for (auto const &entry : gen->modules) {
-		lbModule *m = entry.value;
-		array_sort(m->global_types_to_create, codegen_global_entity_cmp);
-		array_sort(m->global_procedures_to_create, codegen_global_entity_cmp);
-		m->estimated_cost = m->global_types_to_create.count + m->global_procedures_to_create.count;
-
-		for (Entity *e : m->global_types_to_create) {
-			(void)lb_get_entity_name(m, e);
+	{
+		TEMPORARY_ALLOCATOR_GUARD();
+		auto sorted_modules = array_make<lbModule *>(temporary_allocator(), 0, gen->modules.count);
+		for (auto const &entry : gen->modules) {
+			array_add(&sorted_modules, entry.value);
 		}
-		for (Entity *e : m->global_procedures_to_create) {
-			(void)lb_get_entity_name(m, e);
+		array_sort(sorted_modules, [](void const *a, void const *b) -> int {
+			lbModule *x = *cast(lbModule *const *)a;
+			lbModule *y = *cast(lbModule *const *)b;
+			return gb_strcmp(x->module_name ? x->module_name : "", y->module_name ? y->module_name : "");
+		});
+
+		for (lbModule *m : sorted_modules) {
+			array_sort(m->global_types_to_create, codegen_global_entity_cmp);
+			array_sort(m->global_procedures_to_create, codegen_global_entity_cmp);
+			m->estimated_cost = m->global_types_to_create.count + m->global_procedures_to_create.count;
+
+			auto sorted_var_entities = array_make<Entity *>(temporary_allocator(), 0, m->global_variables.count);
+			for (lbGlobalVariable *var : m->global_variables) {
+				if (Entity *ve = var->decl->entity.load(std::memory_order_relaxed)) {
+					array_add(&sorted_var_entities, ve);
+				}
+			}
+			array_sort(sorted_var_entities, codegen_global_entity_cmp);
+			for (Entity *e : sorted_var_entities) {
+				(void)lb_get_entity_name(m, e);
+			}
+			for (Entity *e : m->global_types_to_create) {
+				(void)lb_get_entity_name(m, e);
+			}
+			for (Entity *e : m->global_procedures_to_create) {
+				(void)lb_get_entity_name(m, e);
+			}
+		}
+	}
+
+	if (build_context.ODIN_DEBUG && !build_context.debug_line_tables_only) {
+		for (Entity *e : plan.constants) {
+			lb_add_debug_info_for_global_constant_from_entity(gen, e);
 		}
 	}
 
@@ -2885,6 +2907,9 @@ gb_internal void lb_generate_procedure(lbModule *m, lbProcedure *p);
 
 
 gb_internal bool lb_is_module_empty(lbModule *m) {
+	if (m->mod == nullptr) {
+		return true;
+	}
 	if (LLVMGetFirstFunction(m->mod) == nullptr &&
 	    LLVMGetFirstGlobal(m->mod) == nullptr) {
 		return true;
@@ -3047,10 +3072,11 @@ gb_internal void lb_object_cache_init(char const *target_triple, String llvm_cpu
 #endif
 
 	gbString config = gb_string_make(temporary_allocator(), "");
-	config = gb_string_append_fmt(config, "v2|%s|%.*s|%s|%d|%d|%d|%d|%d|%d|%u|%s|%s %s",
+	config = gb_string_append_fmt(config, "v3|%s|%.*s|%s|%d|%d|%d|%d|%d|%d|%d|%u|%s|%s %s",
 		target_triple, LIT(llvm_cpu), llvm_features,
 		cast(int)code_gen_level, cast(int)get_reloc_mode(), cast(int)code_mode, cast(int)build_context.fast_isel,
-		cast(int)build_context.optimization_level, cast(int)build_context.ODIN_DEBUG, cast(unsigned)build_context.sanitizer_flags,
+		cast(int)build_context.optimization_level, cast(int)build_context.ODIN_DEBUG, cast(int)build_context.debug_line_tables_only,
+		cast(unsigned)build_context.sanitizer_flags,
 		LLVM_VERSION_STRING, __DATE__, __TIME__);
 
 	lb_object_cache.dir = concatenate_strings(permanent_allocator(), dir, str_lit("/"));
@@ -3170,6 +3196,27 @@ gb_internal bool lb_try_emit_cached_object(lbLLVMEmitWorker *wd) {
 	return true;
 }
 
+gb_internal LLVMTargetMachineRef lb_ensure_target_machine(lbModule *m) {
+	if (m->target_machine == nullptr) {
+		lbGenerator *gen = m->gen;
+		LLVMTargetMachineRef tm = LLVMCreateTargetMachine(
+			gen->target,
+			gen->target_triple,
+			gen->target_cpu_cstr,
+			gen->target_features_cstr,
+			gen->code_gen_level,
+			gen->reloc_mode,
+			gen->code_mode);
+	#if LLVM_VERSION_MAJOR >= 18
+		if (build_context.fast_isel) {
+			LLVMSetTargetMachineFastISel(tm, true);
+		}
+	#endif
+		m->target_machine = tm;
+	}
+	return m->target_machine;
+}
+
 gb_internal void lb_dispose_module_llvm_resources(lbModule *m) {
 	if (m == nullptr) {
 		return;
@@ -3196,6 +3243,7 @@ gb_internal WORKER_TASK_PROC(lb_llvm_emit_worker_proc) {
 	auto wd = cast(lbLLVMEmitWorker *)data;
 	u64 start = wd->profile_enabled ? time_stamp_time_now() : 0;
 
+	wd->target_machine = lb_ensure_target_machine(wd->m);
 	if (build_context.lto_kind != LTO_None) {
 		if (!lb_write_lto_bitcode(wd->m, wd->target_machine, wd->filepath_obj)) {
 			gb_printf_err("Failed to write bitcode file: %.*s\n", LIT(wd->filepath_obj));
@@ -3477,8 +3525,8 @@ gb_internal WORKER_TASK_PROC(lb_llvm_module_pass_worker_proc) {
 	auto wd = cast(lbLLVMModulePassWorkerData *)data;
 	u64 start = wd->profile_enabled ? time_stamp_time_now() : 0;
 
-	// Pre-pass object cache lookup: hash the finalized pre-pass IR so unchanged
-	// modules skip both LLVM module optimization passes and object emission.
+	// Copy and range-snapshot elimination depend on callee bodies in other modules.
+	// Reuse objects only after those decisions are part of the IR we hash.
 	if (lb_object_cache.enabled && !lb_is_module_empty(wd->m)) {
 		String cached = lb_object_cache_path(wd->m);
 		wd->m->cache_path = cached;
@@ -3497,6 +3545,9 @@ gb_internal WORKER_TASK_PROC(lb_llvm_module_pass_worker_proc) {
 		}
 		lb_object_cache.misses.fetch_add(1);
 	}
+
+	LLVMTargetMachineRef target_machine = lb_ensure_target_machine(wd->m);
+	wd->target_machine = target_machine;
 
 	LLVMPassManagerRef module_pass_manager = LLVMCreatePassManager();
 	defer (LLVMDisposePassManager(module_pass_manager));
@@ -4465,14 +4516,15 @@ gb_internal bool lb_llvm_object_generation(lbGenerator *gen, bool do_threading) 
 			wd.m = m;
 			m->object_path = filepath_obj;
 
+			wd.target_machine = lb_ensure_target_machine(m);
 			if (build_context.lto_kind != LTO_None) {
-				if (!lb_write_lto_bitcode(m, m->target_machine, filepath_obj)) {
+				if (!lb_write_lto_bitcode(m, wd.target_machine, filepath_obj)) {
 					gb_printf_err("Failed to write bitcode file: %.*s\n", LIT(filepath_obj));
 					exit_with_errors();
 					return false;
 				}
 			} else if (!lb_try_emit_cached_object(&wd) &&
-			           LLVMTargetMachineEmitToFile(m->target_machine, m->mod, cast(char *)filepath_obj.text, code_gen_file_type, &llvm_error)) {
+			           LLVMTargetMachineEmitToFile(wd.target_machine, m->mod, cast(char *)filepath_obj.text, code_gen_file_type, &llvm_error)) {
 				gb_printf_err("LLVM Error: %s\n", llvm_error);
 				exit_with_errors();
 				return false;
@@ -5090,21 +5142,28 @@ gb_internal bool lb_generate_code(lbGenerator *gen, CodeGenGlobalPlan const &pla
 	lb_object_cache_init(target_triple, llvm_cpu, llvm_features, code_gen_level, code_mode);
 
 	// NOTE(bill): Target Machine Creation
-	// NOTE(bill, 2021-05-04): Target machines must be unique to each module because they are not thread safe
-	auto target_machines = array_make<LLVMTargetMachineRef>(permanent_allocator(), 0, gen->modules.count);
+	// NOTE(bill, 2021-05-04): Target machines must be unique to each module because they are not thread safe.
+	// Create one temporary TargetMachine here solely to compute the shared DataLayout string; each module
+	// creates its own TargetMachine lazily on cache miss in lb_llvm_module_pass_worker_proc / object emission.
+	gen->target               = target;
+	gen->target_triple        = target_triple;
+	gen->target_cpu_cstr      = alloc_cstring(permanent_allocator(), llvm_cpu);
+	gen->target_features_cstr = alloc_cstring(permanent_allocator(), gen->target_features);
+	gen->code_gen_level       = code_gen_level;
+	gen->reloc_mode           = get_reloc_mode();
+	gen->code_mode            = code_mode;
 
-	for (auto const &entry : gen->modules) {
-		LLVMTargetMachineRef target_machine = LLVMCreateTargetMachine(
-			target, target_triple, (const char *)llvm_cpu.text,
-			llvm_features,
-			code_gen_level,
-			get_reloc_mode(),
-			code_mode);
-		lbModule *m = entry.value;
-		m->target_machine = target_machine;
-		LLVMTargetDataRef data_layout = LLVMCreateTargetDataLayout(target_machine);
+	{
+		LLVMTargetMachineRef layout_tm = LLVMCreateTargetMachine(
+			gen->target, gen->target_triple, gen->target_cpu_cstr,
+			gen->target_features_cstr,
+			gen->code_gen_level,
+			gen->reloc_mode,
+			gen->code_mode);
+		LLVMTargetDataRef data_layout = LLVMCreateTargetDataLayout(layout_tm);
 		char *layout_string = LLVMCopyStringRepOfTargetData(data_layout);
 		LLVMDisposeTargetData(data_layout);
+		LLVMDisposeTargetMachine(layout_tm);
 		// LLVM aligns a vector to its size, but Odin caps at max_simd_align (lb_alignof);
 		// listing wider vectors with the capped ABI alignment makes LLVM's defaults (load/store, sret) claim that
 		gbString layout = gb_string_make(heap_allocator(), layout_string);
@@ -5115,16 +5174,15 @@ gb_internal bool lb_generate_code(lbGenerator *gen, CodeGenGlobalPlan const &pla
 			// v<bits>:<abi>:<preferred>; the preferred alignment stays natural (for LLVM's own stack slots)
 			layout = gb_string_append_fmt(layout, "-v%lld:%lld:%lld", cast(long long)bits, cast(long long)cap_bits, cast(long long)(8*next_pow2(bits/8)));
 		}
-		LLVMSetDataLayout(m->mod, layout);
+		gen->data_layout_string = alloc_cstring(permanent_allocator(), make_string(cast(u8 *)layout, gb_string_length(layout)));
 		gb_string_free(layout);
+	}
 
-	#if LLVM_VERSION_MAJOR >= 18
-		if (build_context.fast_isel) {
-			LLVMSetTargetMachineFastISel(m->target_machine, true);
+	for (auto const &entry : gen->modules) {
+		lbModule *m = entry.value;
+		if (m->mod != nullptr) {
+			LLVMSetDataLayout(m->mod, gen->data_layout_string);
 		}
-	#endif
-
-		array_add(&target_machines, target_machine);
 	}
 
 	for (auto const &entry : gen->modules) {
@@ -5178,12 +5236,13 @@ gb_internal bool lb_generate_code(lbGenerator *gen, CodeGenGlobalPlan const &pla
 			LLVMBool split_debug_inlining = build_context.build_mode == BuildMode_Assembly;
 			LLVMBool debug_info_for_profiling = false;
 
+			LLVMDWARFEmissionKind emission_kind = build_context.debug_line_tables_only ? LLVMDWARFEmissionLineTablesOnly : LLVMDWARFEmissionFull;
 			m->debug_compile_unit = LLVMDIBuilderCreateCompileUnit(m->debug_builder, LLVMDWARFSourceLanguageC99,
 				init_file_metadata,
 				producer, gb_string_length(producer),
 				is_optimized, "", 0,
 				1, split_name, gb_string_length(split_name),
-				LLVMDWARFEmissionFull,
+				emission_kind,
 				0, split_debug_inlining,
 				debug_info_for_profiling,
 				"", 0, // sys_root
@@ -5405,7 +5464,7 @@ gb_internal bool lb_generate_code(lbGenerator *gen, CodeGenGlobalPlan const &pla
 		}
 	}
 
-	if (build_context.ODIN_DEBUG) {
+	if (build_context.ODIN_DEBUG && !build_context.debug_line_tables_only) {
 		// NOTE(bill): gdb runs the pretty printers of `base/runtime/odin_debugger.py` from the `.debug_gdb_scripts` section of an ELF binary,
 		// once the user trusts its directory; lldb reads no such section.
 		// The section is written in assembly, as a global cannot be made a section that is never loaded into memory,
@@ -5441,7 +5500,7 @@ gb_internal bool lb_generate_code(lbGenerator *gen, CodeGenGlobalPlan const &pla
 		}
 
 		// Custom `.raddbg` section for its debugger
-		if (build_context.metrics.os == TargetOs_windows) {
+		if (build_context.metrics.os == TargetOs_windows && !build_context.debug_line_tables_only) {
 			lbModule *m = default_module;
 			LLVMModuleRef mod = m->mod;
 			LLVMContextRef ctx = m->ctx;
@@ -5521,7 +5580,7 @@ gb_internal bool lb_generate_code(lbGenerator *gen, CodeGenGlobalPlan const &pla
 		lb_debug_info_complete_types_and_finalize(gen, do_threading);
 
 		// Custom `.raddbg` section for its debugger
-		if (build_context.metrics.os == TargetOs_windows) {
+		if (build_context.metrics.os == TargetOs_windows && !build_context.debug_line_tables_only) {
 			lbModule *m = default_module;
 			LLVMModuleRef mod = m->mod;
 			LLVMContextRef ctx = m->ctx;
@@ -5656,6 +5715,10 @@ gb_internal bool lb_generate_code(lbGenerator *gen, CodeGenGlobalPlan const &pla
 	TIME_SECTION("LLVM Function Pass");
 	lb_llvm_function_passes(gen, do_threading);
 
+	// Preserve cross-module references before removing unused definitions and hashing the IR.
+	TIME_SECTION("LLVM Correct Entity Linkage");
+	lb_correct_entity_linkage(gen);
+
 	TIME_SECTION("LLVM Remove Unused Functions and Globals");
 	lb_remove_unused_functions_and_globals(gen);
 
@@ -5663,11 +5726,6 @@ gb_internal bool lb_generate_code(lbGenerator *gen, CodeGenGlobalPlan const &pla
 	if (build_context.warn_excessive_inlining) {
 		lb_snapshot_force_inline_call_counts(gen);
 	}
-
-	// Correct cross-module linkage before pre-pass object caching and module passes
-	// so pre-pass IR hashes capture final linkage and cached modules stay exact.
-	TIME_SECTION("LLVM Correct Entity Linkage");
-	lb_correct_entity_linkage(gen);
 
 	TIME_SECTION("Release Frontend and Codegen Memory");
 	lb_release_frontend_and_codegen_memory(gen);
