@@ -5823,6 +5823,7 @@ gb_internal bool check_type_internal(CheckerContext *ctx, Ast *e, Type **type, T
 		c.type_level += 1;
 
 		*type = alloc_type_struct();
+		(*type)->Struct.checking_thread.store(cast(i32)current_thread_index() + 1);
 		set_base_type(named_type, *type);
 		check_open_scope(&c, e);
 		check_struct_type(&c, *type, e, nullptr, named_type);
@@ -5837,6 +5838,7 @@ gb_internal bool check_type_internal(CheckerContext *ctx, Ast *e, Type **type, T
 		c.type_level += 1;
 
 		*type = alloc_type_union();
+		(*type)->Union.checking_thread.store(cast(i32)current_thread_index() + 1);
 		set_base_type(named_type, *type);
 		check_open_scope(&c, e);
 		check_union_type(&c, *type, e, nullptr, named_type);
