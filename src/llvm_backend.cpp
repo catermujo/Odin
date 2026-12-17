@@ -2560,7 +2560,7 @@ gb_internal void lb_create_global_variable(lbModule *m, lbGlobalVariable *var) {
 		lb_append_to_compiler_used(m, g.value);
 	}
 
-	if (m->debug_builder) {
+	if (m->debug_builder && !build_context.debug_line_tables_only) {
 		String global_name = e->token.string;
 		if (global_name.len != 0 && global_name != "_") {
 			gbString name = gb_string_make(heap_allocator(), "");
@@ -2898,10 +2898,6 @@ gb_internal void lb_create_global_procedures_and_types(lbGenerator *gen, Checker
 		}
 	}
 
-	for (lbModule *m : gen->active_modules) {
-		array_sort(m->global_types_to_create, llvm_global_entity_cmp);
-		array_sort(m->global_procedures_to_create, llvm_global_entity_cmp);
-		m->estimated_cost = m->global_types_to_create.count + m->global_procedures_to_create.count;
 	}
 
 	gen->modules_in_parallel = true;
@@ -2927,6 +2923,9 @@ gb_internal bool lb_is_module_empty(lbModule *m) {
 	// constant, even if this module has no globals or procedure bodies.
 	if (build_context.ODIN_DEBUG && m == m->gen->volatile_module) {
 		return false;
+	}
+	if (m->mod == nullptr) {
+		return true;
 	}
 	if (LLVMGetFirstFunction(m->mod) == nullptr &&
 	    LLVMGetFirstGlobal(m->mod) == nullptr) {
@@ -2993,7 +2992,7 @@ gb_internal bool lb_write_lto_bitcode(lbModule *m) {
 
 	LLVMPassBuilderOptionsRef pb_options = LLVMCreatePassBuilderOptions();
 	defer (LLVMDisposePassBuilderOptions(pb_options));
-	LLVMErrorRef llvm_err = LLVMRunPasses(m->mod, "embed-bitcode<thinlto;emit-summary>", m->target_machine, pb_options);
+	LLVMErrorRef llvm_err = LLVMRunPasses(m->mod, "embed-bitcode<thinlto;emit-summary>", lb_ensure_target_machine(m), pb_options);
 	if (llvm_err != nullptr) {
 		char *llvm_error = LLVMGetErrorMessage(llvm_err);
 		gb_printf_err("LLVM Error: %s\n", llvm_error);
@@ -3014,11 +3013,14 @@ gb_internal bool lb_write_lto_bitcode(lbModule *m) {
 	return gb_file_write(&f, data, cast(isize)size);
 }
 
+gb_internal LLVMTargetMachineRef lb_ensure_target_machine(lbModule *m);
+
 gb_internal bool lb_emit_llvm_file(lbModule *m) {
 	LLVMCodeGenFileType kind = build_context.build_mode == BuildMode_Assembly ? LLVMAssemblyFile : LLVMObjectFile;
 
 	char *error = nullptr;
-	if (LLVMTargetMachineEmitToFile(m->target_machine, m->mod, cast(char *)m->object_path.text, kind, &error)) {
+	LLVMTargetMachineRef tm = lb_ensure_target_machine(m);
+	if (LLVMTargetMachineEmitToFile(tm, m->mod, cast(char *)m->object_path.text, kind, &error)) {
 		gb_printf_err("LLVM Error: %s\n", error);
 		LLVMDisposeMessage(error);
 		return false;
@@ -3072,6 +3074,26 @@ gb_internal GB_COMPARE_PROC(lb_llvm_emit_worker_profile_cmp) {
 	return string_compare(x->filepath_obj, y->filepath_obj);
 }
 
+gb_internal LLVMTargetMachineRef lb_ensure_target_machine(lbModule *m) {
+	if (m->target_machine == nullptr) {
+		lbGenerator *gen = m->gen;
+		LLVMTargetMachineRef tm = LLVMCreateTargetMachine(
+			gen->target,
+			gen->target_triple,
+			gen->target_cpu_cstr,
+			gen->target_features_cstr,
+			gen->code_gen_level,
+			gen->reloc_mode,
+			gen->code_mode);
+	#if LLVM_VERSION_MAJOR >= 18
+		if (build_context.fast_isel) {
+			LLVMSetTargetMachineFastISel(tm, true);
+		}
+	#endif
+		m->target_machine = tm;
+	}
+	return m->target_machine;
+}
 gb_internal void lb_dispose_module_llvm_resources(lbModule *m) {
 	if (m == nullptr || build_context.overlay_mode >= OverlayMode_VerifyObjects) {
 		return;
@@ -3364,26 +3386,8 @@ gb_internal WORKER_TASK_PROC(lb_llvm_module_pass_worker_proc) {
 	auto wd = cast(lbLLVMModulePassWorkerData *)data;
 	u64 start = wd->profile_enabled ? time_stamp_time_now() : 0;
 
-	// Pre-pass object cache lookup: hash the finalized pre-pass IR so unchanged
-	// modules skip both LLVM module optimization passes and object emission.
-	if (lb_object_cache.enabled && !lb_is_module_empty(wd->m)) {
-		String cached = lb_object_cache_path(wd->m);
-		wd->m->cache_path = cached;
-		char const *cached_c = alloc_cstring(heap_allocator(), cached);
-		defer (gb_free(heap_allocator(), cast(void *)cached_c));
-		if (gb_file_exists(cached_c)) {
-			lb_object_cache.hits.fetch_add(1);
-			wd->m->cache_hit = true;
-			wd->m->is_non_empty = true;
-			wd->m->object_path = cached;
-			lb_dispose_module_llvm_resources(wd->m);
-			if (wd->profile_enabled) {
-				wd->profile_ticks = time_stamp_time_now()-start;
-			}
-			return 0;
-		}
-		lb_object_cache.misses.fetch_add(1);
-	}
+	LLVMTargetMachineRef target_machine = lb_ensure_target_machine(wd->m);
+	wd->target_machine = target_machine;
 
 	LLVMPassManagerRef module_pass_manager = LLVMCreatePassManager();
 	defer (LLVMDisposePassManager(module_pass_manager));
@@ -5093,18 +5097,28 @@ gb_internal void lb_init_ir_modules(lbGenerator *gen, bool do_threading, String 
 	}
 
 	// NOTE(bill): Target Machine Creation
-	// NOTE(bill, 2021-05-04): Target machines must be unique to each module because they are not thread safe
-	for (lbModule *m : modules) {
-		LLVMTargetMachineRef target_machine = LLVMCreateTargetMachine(
-			target, target_triple, (const char *)llvm_cpu.text,
-			llvm_features,
-			code_gen_level,
-			get_reloc_mode(),
-			code_mode);
-		m->target_machine = target_machine;
-		LLVMTargetDataRef data_layout = LLVMCreateTargetDataLayout(target_machine);
+	// NOTE(bill, 2021-05-04): Target machines must be unique to each module because they are not thread safe.
+	// Create one temporary TargetMachine here solely to compute the shared DataLayout string; each module
+	// creates its own TargetMachine lazily on demand in module passes / object emission.
+	gen->target               = target;
+	gen->target_triple        = target_triple;
+	gen->target_cpu_cstr      = alloc_cstring(permanent_allocator(), llvm_cpu);
+	gen->target_features_cstr = alloc_cstring(permanent_allocator(), gen->target_features);
+	gen->code_gen_level       = code_gen_level;
+	gen->reloc_mode           = get_reloc_mode();
+	gen->code_mode            = code_mode;
+
+	{
+		LLVMTargetMachineRef layout_tm = LLVMCreateTargetMachine(
+			gen->target, gen->target_triple, gen->target_cpu_cstr,
+			gen->target_features_cstr,
+			gen->code_gen_level,
+			gen->reloc_mode,
+			gen->code_mode);
+		LLVMTargetDataRef data_layout = LLVMCreateTargetDataLayout(layout_tm);
 		char *layout_string = LLVMCopyStringRepOfTargetData(data_layout);
 		LLVMDisposeTargetData(data_layout);
+		LLVMDisposeTargetMachine(layout_tm);
 		// LLVM aligns a vector to its size, but Odin caps at max_simd_align (lb_alignof);
 		// listing wider vectors with the capped ABI alignment makes LLVM's defaults (load/store, sret) claim that
 		gbString layout = gb_string_make(heap_allocator(), layout_string);
@@ -5115,14 +5129,14 @@ gb_internal void lb_init_ir_modules(lbGenerator *gen, bool do_threading, String 
 			// v<bits>:<abi>:<preferred>; the preferred alignment stays natural (for LLVM's own stack slots)
 			layout = gb_string_append_fmt(layout, "-v%lld:%lld:%lld", cast(long long)bits, cast(long long)cap_bits, cast(long long)(8*next_pow2(bits/8)));
 		}
-		LLVMSetDataLayout(m->mod, layout);
+		gen->data_layout_string = alloc_cstring(permanent_allocator(), make_string(cast(u8 *)layout, gb_string_length(layout)));
 		gb_string_free(layout);
+	}
 
-	#if LLVM_VERSION_MAJOR >= 18
-		if (build_context.fast_isel) {
-			LLVMSetTargetMachineFastISel(m->target_machine, true);
+	for (lbModule *m : modules) {
+		if (m->mod != nullptr) {
+			LLVMSetDataLayout(m->mod, gen->data_layout_string);
 		}
-	#endif
 	}
 
 	for (lbModule *m : modules) {
@@ -5150,12 +5164,13 @@ gb_internal void lb_init_ir_modules(lbGenerator *gen, bool do_threading, String 
 			LLVMBool split_debug_inlining = build_context.build_mode == BuildMode_Assembly;
 			LLVMBool debug_info_for_profiling = false;
 
+			LLVMDWARFEmissionKind emission_kind = build_context.debug_line_tables_only ? LLVMDWARFEmissionLineTablesOnly : LLVMDWARFEmissionFull;
 			m->debug_compile_unit = LLVMDIBuilderCreateCompileUnit(m->debug_builder, LLVMDWARFSourceLanguageC99,
 				init_file_metadata,
 				producer, gb_string_length(producer),
 				is_optimized, "", 0,
 				1, split_name, gb_string_length(split_name),
-				LLVMDWARFEmissionFull,
+				emission_kind,
 				0, split_debug_inlining,
 				debug_info_for_profiling,
 				"", 0, // sys_root
@@ -5224,7 +5239,9 @@ gb_internal void lb_generate_independent_overlays(lbGenerator *gen, Array<lbModu
 		}
 		LLVMDisposeBuilder(patch->const_dummy_builder);
 		LLVMDisposeModule(patch->mod);
-		LLVMDisposeTargetMachine(patch->target_machine);
+		if (patch->target_machine != nullptr) {
+			LLVMDisposeTargetMachine(patch->target_machine);
+		}
 		patch->mod = nullptr;
 	}
 }
@@ -5481,7 +5498,7 @@ gb_internal bool lb_generate_ir(lbGenerator *gen, Array<lbModule *> patches, boo
 			gb_string_free(start);
 		}
 
-		if (build_context.ODIN_DEBUG) {
+		if (build_context.ODIN_DEBUG && !build_context.debug_line_tables_only) {
 			// NOTE(bill): gdb runs the pretty printers of `base/runtime/odin_debugger.py` from the `.debug_gdb_scripts` section of an ELF binary,
 			// once the user trusts its directory; lldb reads no such section.
 			// The section is written in assembly, as a global cannot be made a section that is never loaded into memory,
@@ -5510,41 +5527,24 @@ gb_internal bool lb_generate_ir(lbGenerator *gen, Array<lbModule *> patches, boo
 				s = gb_string_appendc(s, "\"\n.byte 0\n.popsection\n");
 				LLVMAppendModuleInlineAsm(default_module->mod, s, gb_string_length(s));
 			}
+		if (build_context.metrics.os == TargetOs_windows && !build_context.debug_line_tables_only) {
+			lbModule *m = default_module;
+			LLVMModuleRef mod = m->mod;
+			LLVMContextRef ctx = m->ctx;
 
-			// Custom `.raddbg` section for its debugger
-			if (build_context.metrics.os == TargetOs_windows) {
-				lbModule *m = default_module;
-				LLVMModuleRef mod = m->mod;
-				LLVMContextRef ctx = m->ctx;
+			{
+				LLVMTypeRef type = LLVMArrayType(LLVMInt8TypeInContext(ctx), 1);
+				LLVMValueRef global = LLVMAddGlobal(mod, type, "raddbg_is_attached_byte_marker");
+				LLVMSetInitializer(global, LLVMConstNull(type));
+				LLVMSetSection(global, ".raddbg");
+			}
 
-				{
-					LLVMTypeRef type = LLVMArrayType(LLVMInt8TypeInContext(ctx), 1);
-					LLVMValueRef global = LLVMAddGlobal(mod, type, "raddbg_is_attached_byte_marker");
-					LLVMSetInitializer(global, LLVMConstNull(type));
-					LLVMSetSection(global, ".raddbg");
-				}
-
-				if (gen->info->entry_point) {
-					String mangled_name = lb_get_entity_name(m, gen->info->entry_point);
-					char const *str = alloc_cstring(temporary_allocator(), mangled_name);
-					lb_add_raddbg_string(m, "entry_point: \"", str, "\"");
-				}
+			if (gen->info->entry_point) {
+				String mangled_name = lb_get_entity_name(m, gen->info->entry_point);
+				char const *str = alloc_cstring(temporary_allocator(), mangled_name);
+				lb_add_raddbg_string(m, "entry_point: \"", str, "\"");
 			}
 		}
-
-		type_observer = default_module->type_observer;
-		defer (type_observer = nullptr);
-
-		TIME_SECTION("LLVM Runtime Objective-C Names Creation");
-		gen->objc_names = lb_create_objc_names(default_module);
-
-		TIME_SECTION("LLVM Runtime Startup Creation (Global Variables & @(init))");
-		gen->startup_runtime = lb_create_startup_runtime(default_module, gen->objc_names);
-
-		TIME_SECTION("LLVM Runtime Cleanup Creation & @(fini)");
-		gen->cleanup_runtime = lb_create_cleanup_runtime(default_module);
-
-
 	}
 
 	if (build_context.ODIN_DEBUG) {
@@ -5604,7 +5604,7 @@ gb_internal bool lb_generate_ir(lbGenerator *gen, Array<lbModule *> patches, boo
 		lb_debug_info_complete_types_and_finalize(gen, do_threading);
 
 		// Custom `.raddbg` section for its debugger
-		if (!default_module->cached && build_context.metrics.os == TargetOs_windows) {
+		if (!default_module->cached && build_context.metrics.os == TargetOs_windows && !build_context.debug_line_tables_only) {
 			lbModule *m = default_module;
 			LLVMModuleRef mod = m->mod;
 			LLVMContextRef ctx = m->ctx;

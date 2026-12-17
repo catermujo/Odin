@@ -196,8 +196,8 @@ struct lbModule {
 	i64 estimated_cost;
 	i32 split_part;
 	bool is_debug_types_module;
-	bool is_non_empty; // Cached before object generation so LLVM modules/contexts can be disposed right after emit.
-	bool cache_hit;    // True when pre-pass object cache matched; skips module passes and object generation.
+	bool is_non_empty;     // Cached before object generation so LLVM modules/contexts can be disposed right after emit.
+	bool cache_hit;        // True when object cache matched; skips module passes and object generation.
 	MPSCQueue<Type *> debug_homed_types; // the record types this debug types module defines the debug info of
 
 	// This is Set if this module defines type info entries
@@ -328,6 +328,16 @@ struct lbGenerator : LinkerData {
 	String     tune_cpu;             // empty: tune for the target CPU
 	String     gdb_script;
 	Slice<u64> glibc_other_bindings; // glibc_symbols indices bound to other libraries
+
+	// Shared target machine config for lazy per-module LLVMTargetMachine creation.
+	LLVMTargetRef       target;
+	char const *        target_triple;
+	char const *        target_cpu_cstr;
+	char const *        target_features_cstr;
+	LLVMCodeGenOptLevel code_gen_level;
+	LLVMRelocMode       reloc_mode;
+	LLVMCodeModel       code_mode;
+	char const *        data_layout_string;
 
 	lbProcedure *startup_runtime;
 	lbProcedure *cleanup_runtime;

@@ -481,10 +481,14 @@ gb_internal void lb_open_scope(lbProcedure *p, Scope *s, bool lifetime_scope=fal
 			GB_ASSERT_MSG(scope != nullptr, "%.*s", LIT(p->name));
 
 			if (m->debug_builder) {
-				LLVMMetadataRef res = LLVMDIBuilderCreateLexicalBlock(m->debug_builder, scope,
-					file, line, column
-				);
-				lb_set_procedure_scope_metadata(p, s, res);
+				if (build_context.debug_line_tables_only) {
+					lb_set_procedure_scope_metadata(p, s, scope);
+				} else {
+					LLVMMetadataRef res = LLVMDIBuilderCreateLexicalBlock(m->debug_builder, scope,
+						file, line, column
+					);
+					lb_set_procedure_scope_metadata(p, s, res);
+				}
 			}
 		}
 	}

@@ -908,7 +908,7 @@ gb_internal WORKER_TASK_PROC(lb_overlay_emit_patch) {
 	}
 	auto options = LLVMCreatePassBuilderOptions();
 	defer (LLVMDisposePassBuilderOptions(options));
-	LLVMErrorRef error = LLVMRunPasses(patch->mod, "elim-avail-extern,globaldce", patch->target_machine, options);
+	LLVMErrorRef error = LLVMRunPasses(patch->mod, "elim-avail-extern,globaldce", lb_ensure_target_machine(patch), options);
 	if (error != nullptr) {
 		char *message = LLVMGetErrorMessage(error);
 		gb_printf_err("Cannot prepare overlay: %s\n", message);
@@ -917,7 +917,7 @@ gb_internal WORKER_TASK_PROC(lb_overlay_emit_patch) {
 		return 1;
 	}
 	stats.prepare_ticks = time_stamp_time_now()-start;
-	LLVMMemoryBufferRef buffer = lb_overlay_emit(patch->mod, patch->target_machine, &stats.emit_ticks);
+	LLVMMemoryBufferRef buffer = lb_overlay_emit(patch->mod, lb_ensure_target_machine(patch), &stats.emit_ticks);
 	if (buffer == nullptr) {
 		lb_record_worker_failure();
 		return 1;
@@ -1011,7 +1011,7 @@ gb_internal bool lb_overlay_prepare_module(lbModule *m) {
 		return false;
 	}
 
-	LLVMMemoryBufferRef reference = lb_overlay_emit(full, m->target_machine, &stats.full_ticks);
+	LLVMMemoryBufferRef reference = lb_overlay_emit(full, lb_ensure_target_machine(m), &stats.full_ticks);
 	if (reference == nullptr) {
 		return false;
 	}
