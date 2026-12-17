@@ -641,7 +641,7 @@ gb_internal bool lb_init_generator(lbGenerator *gen, Checker *c) {
 	}
 
 	array_init(&gen->debug_types_modules, heap_allocator());
-	if (build_context.ODIN_DEBUG && USE_SEPARATE_MODULES) {
+	if (build_context.ODIN_DEBUG && !build_context.debug_line_tables_only && USE_SEPARATE_MODULES) {
 		isize const debug_types_module_count = 8;
 		for (isize i = 0; i < debug_types_module_count; i++) {
 			lbModule *m = permanent_alloc_item<lbModule>();
@@ -4944,7 +4944,7 @@ gb_internal lbValue lb_find_procedure_value_from_entity(lbModule *m, Entity *e) 
 	if (!ignore_body) {
 		GB_ASSERT_MSG(!gen->modules_in_parallel, "missing procedure '%.*s' (%s)", LIT(e->token.string), token_pos_to_string(e->token.pos));
 		mpsc_enqueue(&m->procedures_to_generate, proc);
-	} else {
+	} else if (!other_module->pre_ir_cache_hit) {
 		rw_mutex_shared_lock(&other_module->values_mutex);
 		auto *found = map_get(&other_module->values, e);
 		rw_mutex_shared_unlock(&other_module->values_mutex);

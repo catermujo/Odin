@@ -3079,8 +3079,23 @@ gb_internal bool is_stdlib_collection_package(AstPackage *pkg) {
 	return false;
 }
 
+gb_internal bool is_lazy_collection_package(AstPackage *pkg) {
+	if (pkg == nullptr || pkg->kind != Package_Normal) {
+		return false;
+	}
+	if (build_context.lazy_collections.entries.count == 0) {
+		return false;
+	}
+	for (auto const &lc : library_collections) {
+		if (string_set_exists(&build_context.lazy_collections, lc.name) && is_path_under_dir(pkg->fullpath, lc.path)) {
+			return true;
+		}
+	}
+	return false;
+}
+
 gb_internal bool is_package_auto_lazy(AstPackage *pkg) {
-	if (!is_stdlib_collection_package(pkg)) {
+	if (!is_stdlib_collection_package(pkg) && !is_lazy_collection_package(pkg)) {
 		return false;
 	}
 	if (build_context.ignore_lazy || build_context.command_kind == Command_doc) {

@@ -1609,6 +1609,9 @@ gb_internal LLVMValueRef lb_debug_storage(lbProcedure *p, LLVMValueRef storage, 
 }
 
 gb_internal void lb_add_debug_local_variable(lbProcedure *p, LLVMValueRef ptr, Type *type, Token const &token) {
+	if (build_context.debug_line_tables_only) {
+		return;
+	}
 	if (p->debug_info == nullptr) {
 		return;
 	}
@@ -1676,6 +1679,9 @@ gb_internal void lb_add_debug_local_variable(lbProcedure *p, LLVMValueRef ptr, T
 }
 
 gb_internal void lb_add_debug_param_variable(lbProcedure *p, LLVMValueRef ptr, Type *type, Token const &token, unsigned arg_number, lbBlock *block) {
+	if (build_context.debug_line_tables_only) {
+		return;
+	}
 	if (p->debug_info == nullptr) {
 		return;
 	}
@@ -1769,6 +1775,9 @@ gb_internal void lb_add_debug_context_variable(lbProcedure *p, lbAddr const &ctx
 }
 
 gb_internal void lb_add_debug_info_static_variable(lbProcedure *p, Entity *e, LLVMValueRef global) {
+	if (build_context.debug_line_tables_only) {
+		return;
+	}
 	if (p->debug_info == nullptr) {
 		return;
 	}
@@ -1865,6 +1874,9 @@ gb_internal void lb_add_debug_info_for_global_constant_internal_i64(lbModule *m,
 }
 
 gb_internal void lb_add_debug_info_for_global_constant_from_entity(lbGenerator *gen, Entity *e) {
+	if (build_context.debug_line_tables_only) {
+		return;
+	}
 	if (e == nullptr || e->kind != Entity_Constant) {
 		return;
 	}

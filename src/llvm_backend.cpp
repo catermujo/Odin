@@ -273,6 +273,9 @@ gb_internal void lb_set_entity_from_other_modules_linkage_correctly(lbModule *ot
 
 gb_internal void lb_correct_entity_linkage(lbGenerator *gen) {
 	for (lbEntityCorrection ec = {}; mpsc_dequeue(&gen->entities_to_correct_linkage, &ec); /**/) {
+		if (ec.other_module == nullptr || ec.other_module->pre_ir_cache_hit || ec.other_module->mod == nullptr) {
+			continue;
+		}
 		LLVMValueRef other_global = nullptr;
 		if (ec.e->kind == Entity_Variable) {
 			other_global = LLVMGetNamedGlobal(ec.other_module->mod, ec.cname);
@@ -2577,7 +2580,7 @@ gb_internal void lb_create_global_variable(lbModule *m, lbGlobalVariable *var) {
 		lb_append_to_compiler_used(m, g.value);
 	}
 
-	if (m->debug_builder) {
+	if (m->debug_builder && !build_context.debug_line_tables_only) {
 		String global_name = e->token.string;
 		if (global_name.len != 0 && global_name != "_") {
 			gbString name = gb_string_make(heap_allocator(), "");
@@ -2785,18 +2788,13 @@ gb_internal GB_COMPARE_PROC(llvm_global_entity_cmp) {
 }
 
 gb_internal Array<lbModule *> lb_modules_by_cost(lbGenerator *gen);
+gb_internal void lb_pre_ir_try_cache_modules(lbGenerator *gen);
 
 gb_internal void lb_create_global_procedures_and_types(lbGenerator *gen, CodeGenGlobalPlan const &plan) {
 	lb_procedure_import_preflight_finished.store(false, std::memory_order_relaxed);
 
 	for (Entity *library : plan.foreign_libraries) {
 		lb_add_foreign_library_path(&gen->default_module, library);
-	}
-
-	if (build_context.ODIN_DEBUG) {
-		for (Entity *e : plan.constants) {
-			lb_add_debug_info_for_global_constant_from_entity(gen, e);
-		}
 	}
 
 	for (Entity *e : plan.global_entities) {
@@ -2818,23 +2816,60 @@ gb_internal void lb_create_global_procedures_and_types(lbGenerator *gen, CodeGen
 		}
 	}
 
-	for (auto const &entry : gen->modules) {
-		lbModule *m = entry.value;
-		array_sort(m->global_types_to_create, codegen_global_entity_cmp);
-		array_sort(m->global_procedures_to_create, codegen_global_entity_cmp);
-		m->estimated_cost = m->global_types_to_create.count + m->global_procedures_to_create.count;
-
-		for (Entity *e : m->global_types_to_create) {
-			(void)lb_get_entity_name(m, e);
+	{
+		TEMPORARY_ALLOCATOR_GUARD();
+		auto sorted_modules = array_make<lbModule *>(temporary_allocator(), 0, gen->modules.count);
+		for (auto const &entry : gen->modules) {
+			array_add(&sorted_modules, entry.value);
 		}
-		for (Entity *e : m->global_procedures_to_create) {
-			(void)lb_get_entity_name(m, e);
+		array_sort(sorted_modules, [](void const *a, void const *b) -> int {
+			lbModule *x = *cast(lbModule *const *)a;
+			lbModule *y = *cast(lbModule *const *)b;
+			return gb_strcmp(x->module_name ? x->module_name : "", y->module_name ? y->module_name : "");
+		});
+
+		for (lbModule *m : sorted_modules) {
+			array_sort(m->global_types_to_create, codegen_global_entity_cmp);
+			array_sort(m->global_procedures_to_create, codegen_global_entity_cmp);
+			m->estimated_cost = m->global_types_to_create.count + m->global_procedures_to_create.count;
+
+			auto sorted_var_entities = array_make<Entity *>(temporary_allocator(), 0, m->global_variables.count);
+			for (lbGlobalVariable *var : m->global_variables) {
+				if (Entity *ve = var->decl->entity.load(std::memory_order_relaxed)) {
+					array_add(&sorted_var_entities, ve);
+				}
+			}
+			array_sort(sorted_var_entities, codegen_global_entity_cmp);
+			for (Entity *e : sorted_var_entities) {
+				(void)lb_get_entity_name(m, e);
+			}
+			for (Entity *e : m->global_types_to_create) {
+				(void)lb_get_entity_name(m, e);
+			}
+			for (Entity *e : m->global_procedures_to_create) {
+				(void)lb_get_entity_name(m, e);
+			}
+		}
+	}
+
+	lb_pre_ir_try_cache_modules(gen);
+
+	if (build_context.ODIN_DEBUG && !build_context.debug_line_tables_only) {
+		for (Entity *e : plan.constants) {
+			lbModule *cm = USE_SEPARATE_MODULES ? lb_module_of_entity(gen, e, &gen->default_module) : &gen->default_module;
+			if (cm != nullptr && cm->pre_ir_cache_hit) {
+				continue;
+			}
+			lb_add_debug_info_for_global_constant_from_entity(gen, e);
 		}
 	}
 
 	gen->modules_in_parallel = true;
 	for (auto const &entry : gen->modules) {
 		lbModule *m = entry.value;
+		if (m->pre_ir_cache_hit) {
+			continue;
+		}
 		for (Entity *e : m->global_types_to_create) {
 			(void)lb_type(m, e->type);
 		}
@@ -2846,6 +2881,9 @@ gb_internal void lb_create_global_procedures_and_types(lbGenerator *gen, CodeGen
 
 	for (CodeGenProcedureImport const &import : plan.procedure_imports) {
 		lbModule *requester_module = lb_module_of_entity(gen, import.requester, &gen->default_module);
+		if (requester_module->pre_ir_cache_hit) {
+			continue;
+		}
 		lbModule *procedure_module = lb_module_of_entity(gen, import.procedure, &gen->default_module);
 		if (requester_module != procedure_module) {
 			(void)lb_create_procedure(requester_module, import.procedure, true);
@@ -2857,6 +2895,9 @@ gb_internal void lb_create_global_procedures_and_types(lbGenerator *gen, CodeGen
 		if (USE_SEPARATE_MODULES) {
 			m = lb_module_of_entity(gen, e, m);
 		}
+		if (m->pre_ir_cache_hit) {
+			continue;
+		}
 		mpsc_enqueue(&m->procedures_to_generate, lb_create_procedure(m, e));
 	}
 	lb_procedure_import_preflight_finished.store(true, std::memory_order_relaxed);
@@ -2867,6 +2908,12 @@ gb_internal void lb_generate_procedure(lbModule *m, lbProcedure *p);
 
 
 gb_internal bool lb_is_module_empty(lbModule *m) {
+	if (m->pre_ir_cache_hit) {
+		return false;
+	}
+	if (m->mod == nullptr) {
+		return true;
+	}
 	if (LLVMGetFirstFunction(m->mod) == nullptr &&
 	    LLVMGetFirstGlobal(m->mod) == nullptr) {
 		return true;
@@ -2968,9 +3015,11 @@ struct lbObjectCache {
 	bool               enabled;
 	String             dir; // ends with a separator
 	u64                config_hash;
+	u64                pre_ir_config_hash;
 	BlockingMutex      mutex;
 	StringSet          used; // file names in dir that this build used
 	std::atomic<isize> hits;
+	std::atomic<isize> pre_ir_hits;
 	std::atomic<isize> misses;
 };
 gb_global lbObjectCache lb_object_cache;
@@ -3029,10 +3078,11 @@ gb_internal void lb_object_cache_init(char const *target_triple, String llvm_cpu
 #endif
 
 	gbString config = gb_string_make(temporary_allocator(), "");
-	config = gb_string_append_fmt(config, "v2|%s|%.*s|%s|%d|%d|%d|%d|%d|%d|%u|%s|%s %s",
+	config = gb_string_append_fmt(config, "v3|%s|%.*s|%s|%d|%d|%d|%d|%d|%d|%d|%u|%s|%s %s",
 		target_triple, LIT(llvm_cpu), llvm_features,
 		cast(int)code_gen_level, cast(int)get_reloc_mode(), cast(int)code_mode, cast(int)build_context.fast_isel,
-		cast(int)build_context.optimization_level, cast(int)build_context.ODIN_DEBUG, cast(unsigned)build_context.sanitizer_flags,
+		cast(int)build_context.optimization_level, cast(int)build_context.ODIN_DEBUG, cast(int)build_context.debug_line_tables_only,
+		cast(unsigned)build_context.sanitizer_flags,
 		LLVM_VERSION_STRING, __DATE__, __TIME__);
 
 	lb_object_cache.dir = concatenate_strings(permanent_allocator(), dir, str_lit("/"));
@@ -3088,7 +3138,43 @@ gb_internal void lb_object_cache_finish(void) {
 			}
 		}
 	}
-	gb_printf_err("object cache: %td reused, %td generated\n", lb_object_cache.hits.load(), lb_object_cache.misses.load());
+	isize total_hits = lb_object_cache.hits.load();
+	isize pre_ir_hits = lb_object_cache.pre_ir_hits.load();
+	if (pre_ir_hits > 0) {
+		gb_printf_err("object cache: %td reused (%td pre-IR), %td generated\n", total_hits, pre_ir_hits, lb_object_cache.misses.load());
+	} else {
+		gb_printf_err("object cache: %td reused, %td generated\n", total_hits, lb_object_cache.misses.load());
+	}
+}
+
+// Writes a pre-IR reference file pointing at the cached bitcode-keyed object basename.
+gb_internal void lb_object_cache_write_pre_ir_ref(lbModule *m, String const &object_path) {
+	if (!lb_object_cache.enabled || m == nullptr || m->pre_ir_ref_path.len == 0 || object_path.len == 0) {
+		return;
+	}
+	if (!string_starts_with(object_path, lb_object_cache.dir) || object_path.len <= lb_object_cache.dir.len) {
+		return;
+	}
+	String target_name = substring(object_path, lb_object_cache.dir.len, object_path.len);
+
+	char const *ref_c = alloc_cstring(heap_allocator(), m->pre_ir_ref_path);
+	defer (gb_free(heap_allocator(), cast(void *)ref_c));
+	String temporary = concatenate_strings(heap_allocator(), m->pre_ir_ref_path, str_lit(".tmp"));
+	defer (gb_free(heap_allocator(), cast(void *)temporary.text));
+	char const *temporary_c = alloc_cstring(heap_allocator(), temporary);
+	defer (gb_free(heap_allocator(), cast(void *)temporary_c));
+	defer (gb_file_remove(temporary_c));
+
+	gbFile f = {};
+	if (gb_file_create(&f, temporary_c) != gbFileError_None) {
+		return;
+	}
+	b32 wrote = gb_file_write(&f, target_name.text, target_name.len);
+	gb_file_close(&f);
+	if (!wrote) {
+		return;
+	}
+	(void)lb_object_cache_move_file(temporary_c, ref_c);
 }
 
 struct lbLLVMEmitWorker {
@@ -3127,6 +3213,7 @@ gb_internal bool lb_try_emit_cached_object(lbLLVMEmitWorker *wd) {
 		if (gb_file_exists(cached_c)) {
 			lb_object_cache.hits.fetch_add(1);
 			wd->m->object_path = cached;
+			lb_object_cache_write_pre_ir_ref(wd->m, cached);
 			return true;
 		}
 		lb_object_cache.misses.fetch_add(1);
@@ -3149,7 +3236,29 @@ gb_internal bool lb_try_emit_cached_object(lbLLVMEmitWorker *wd) {
 		return false;
 	}
 	wd->m->object_path = cached;
+	lb_object_cache_write_pre_ir_ref(wd->m, cached);
 	return true;
+}
+
+gb_internal LLVMTargetMachineRef lb_ensure_target_machine(lbModule *m) {
+	if (m->target_machine == nullptr) {
+		lbGenerator *gen = m->gen;
+		LLVMTargetMachineRef tm = LLVMCreateTargetMachine(
+			gen->target,
+			gen->target_triple,
+			gen->target_cpu_cstr,
+			gen->target_features_cstr,
+			gen->code_gen_level,
+			gen->reloc_mode,
+			gen->code_mode);
+	#if LLVM_VERSION_MAJOR >= 18
+		if (build_context.fast_isel) {
+			LLVMSetTargetMachineFastISel(tm, true);
+		}
+	#endif
+		m->target_machine = tm;
+	}
+	return m->target_machine;
 }
 
 gb_internal void lb_dispose_module_llvm_resources(lbModule *m) {
@@ -3170,6 +3279,967 @@ gb_internal void lb_dispose_module_llvm_resources(lbModule *m) {
 	}
 }
 
+// Pre-IR module caching: hashes each eligible module's frontend inputs (config, defines, #load
+// files, owned source files, owned entities, structural types + RTTI indices, and cross-module
+// dependencies) before LLVM IR emission. On a hit, the module reuses its cached bitcode-keyed
+// object file via a `pre_<hash>.ref` indirection and disposes its empty LLVMContext immediately.
+struct lbPreIRHasher {
+	u64 h0;
+	u64 h1;
+};
+
+gb_internal lbPreIRHasher lb_pre_ir_hash_init(u64 seed) {
+	lbPreIRHasher h = {};
+	h.h0 = seed;
+	h.h1 = ~seed ^ 0x9e3779b97f4a7c15ull;
+	return h;
+}
+
+gb_internal void lb_pre_ir_hash_bytes(lbPreIRHasher *h, void const *data, isize len) {
+	u64 ulen = cast(u64)len;
+	h->h0 = gb_murmur64_seed(&ulen, gb_size_of(ulen), h->h0);
+	h->h1 = gb_murmur64_seed(&ulen, gb_size_of(ulen), h->h1);
+	if (len > 0 && data != nullptr) {
+		h->h0 = gb_murmur64_seed(data, len, h->h0);
+		h->h1 = gb_murmur64_seed(data, len, h->h1);
+	}
+}
+
+gb_internal void lb_pre_ir_hash_u64(lbPreIRHasher *h, u64 v) {
+	h->h0 = gb_murmur64_seed(&v, gb_size_of(v), h->h0);
+	h->h1 = gb_murmur64_seed(&v, gb_size_of(v), h->h1);
+}
+
+gb_internal void lb_pre_ir_hash_i64(lbPreIRHasher *h, i64 v) {
+	lb_pre_ir_hash_u64(h, cast(u64)v);
+}
+
+gb_internal void lb_pre_ir_hash_bool(lbPreIRHasher *h, bool v) {
+	lb_pre_ir_hash_u64(h, v ? 1ull : 0ull);
+}
+
+gb_internal void lb_pre_ir_hash_string(lbPreIRHasher *h, String const &s) {
+	lb_pre_ir_hash_bytes(h, s.text, s.len);
+}
+
+gb_internal void lb_pre_ir_hash_cstr(lbPreIRHasher *h, char const *s) {
+	if (s == nullptr) {
+		lb_pre_ir_hash_u64(h, 0);
+		return;
+	}
+	lb_pre_ir_hash_bytes(h, s, gb_strlen(s));
+}
+
+gb_internal u64 lb_pre_ir_stable_entity_flags(Entity *e) {
+	u64 const transient_mask = EntityFlag_Visited | EntityFlag_Used | EntityFlag_ProcBodyChecked;
+	return e->flags.load(std::memory_order_relaxed) & ~transient_mask;
+}
+
+gb_internal u64 lb_pre_ir_compute_global_seed(lbGenerator *gen) {
+	TEMPORARY_ALLOCATOR_GUARD();
+	lbPreIRHasher h = lb_pre_ir_hash_init(lb_object_cache.config_hash ^ 0x5052454952563100ull);
+	lb_pre_ir_hash_cstr(&h, "pre-ir-v2");
+
+	BuildContext *bc = &build_context;
+	lb_pre_ir_hash_i64(&h, cast(i64)bc->metrics.os);
+	lb_pre_ir_hash_i64(&h, cast(i64)bc->metrics.arch);
+	lb_pre_ir_hash_i64(&h, cast(i64)bc->metrics.abi);
+	lb_pre_ir_hash_i64(&h, cast(i64)bc->endian_kind);
+	lb_pre_ir_hash_i64(&h, bc->ptr_size);
+	lb_pre_ir_hash_i64(&h, bc->int_size);
+	lb_pre_ir_hash_i64(&h, bc->max_align);
+	lb_pre_ir_hash_i64(&h, bc->max_simd_align);
+	lb_pre_ir_hash_i64(&h, cast(i64)bc->build_mode);
+	lb_pre_ir_hash_i64(&h, cast(i64)bc->command_kind);
+	lb_pre_ir_hash_i64(&h, cast(i64)bc->ODIN_WINDOWS_SUBSYSTEM);
+	lb_pre_ir_hash_i64(&h, cast(i64)bc->ODIN_ERROR_POS_STYLE);
+	lb_pre_ir_hash_bool(&h, bc->ODIN_DEBUG);
+	lb_pre_ir_hash_bool(&h, bc->debug_line_tables_only);
+	lb_pre_ir_hash_bool(&h, bc->ODIN_DISABLE_ASSERT);
+	lb_pre_ir_hash_bool(&h, bc->ODIN_DEFAULT_TO_NIL_ALLOCATOR);
+	lb_pre_ir_hash_bool(&h, bc->ODIN_DEFAULT_TO_PANIC_ALLOCATOR);
+	lb_pre_ir_hash_bool(&h, bc->ODIN_FOREIGN_ERROR_PROCEDURES);
+	lb_pre_ir_hash_bool(&h, bc->ODIN_VALGRIND_SUPPORT);
+	lb_pre_ir_hash_bool(&h, bc->no_bounds_check);
+	lb_pre_ir_hash_bool(&h, bc->no_type_assert);
+	lb_pre_ir_hash_bool(&h, bc->no_rtti);
+	lb_pre_ir_hash_bool(&h, bc->no_crt);
+	lb_pre_ir_hash_bool(&h, bc->no_thread_local);
+	lb_pre_ir_hash_bool(&h, bc->no_entry_point);
+	lb_pre_ir_hash_bool(&h, bc->dynamic_map_calls);
+	lb_pre_ir_hash_bool(&h, bc->disable_red_zone);
+	lb_pre_ir_hash_bool(&h, bc->disable_unwind);
+	lb_pre_ir_hash_bool(&h, bc->no_plt);
+	lb_pre_ir_hash_bool(&h, bc->emit_downcast_assert);
+	lb_pre_ir_hash_bool(&h, bc->no_instrumentation_force_inline);
+	lb_pre_ir_hash_bool(&h, bc->lifetime_markers);
+	lb_pre_ir_hash_bool(&h, bc->dynamic_literals);
+	lb_pre_ir_hash_bool(&h, bc->strict_style);
+	lb_pre_ir_hash_bool(&h, bc->use_separate_modules);
+	lb_pre_ir_hash_bool(&h, bc->module_per_file);
+	lb_pre_ir_hash_bool(&h, bc->internal_no_inline);
+	lb_pre_ir_hash_bool(&h, bc->internal_by_reference);
+	lb_pre_ir_hash_bool(&h, bc->internal_weak_monomorphization);
+	lb_pre_ir_hash_bool(&h, bc->enable_rvo);
+	lb_pre_ir_hash_bool(&h, bc->webkit_switch_workaround);
+	lb_pre_ir_hash_i64(&h, cast(i64)bc->integer_division_by_zero_behaviour);
+	lb_pre_ir_hash_i64(&h, cast(i64)bc->stack_protector);
+	lb_pre_ir_hash_i64(&h, cast(i64)bc->source_code_location_info);
+	lb_pre_ir_hash_bool(&h, bc->disable_non_constant_globals);
+	lb_pre_ir_hash_bool(&h, bc->disable_init_fini);
+	lb_pre_ir_hash_bool(&h, bc->bedrock);
+	lb_pre_ir_hash_string(&h, bc->minimum_os_version_string);
+	lb_pre_ir_hash_string(&h, bc->ODIN_BUILD_PROJECT_NAME);
+	lb_pre_ir_hash_string(&h, bc->ODIN_VERSION);
+	lb_pre_ir_hash_i64(&h, bc->path_prefix_maps.count);
+	for (PathPrefixMap const &ppm : bc->path_prefix_maps) {
+		lb_pre_ir_hash_string(&h, ppm.from);
+		lb_pre_ir_hash_string(&h, ppm.to);
+	}
+
+	// Sorted -define:KEY=VALUE pairs.
+	struct DefinePair {
+		char const *key;
+		String      value;
+	};
+	auto defines = array_make<DefinePair>(temporary_allocator(), 0, bc->defined_values.count);
+	for (auto const &entry : bc->defined_values) {
+		array_add(&defines, DefinePair{entry.key, entry.value});
+	}
+	array_sort(defines, [](void const *a, void const *b) -> int {
+		auto const *x = cast(DefinePair const *)a;
+		auto const *y = cast(DefinePair const *)b;
+		return gb_strcmp(x->key, y->key);
+	});
+	lb_pre_ir_hash_i64(&h, defines.count);
+	for (DefinePair const &dp : defines) {
+		lb_pre_ir_hash_cstr(&h, dp.key);
+		lb_pre_ir_hash_string(&h, dp.value);
+	}
+
+	// Sorted #load(...) / #load_directory(...) files.
+	if (gen->info != nullptr) {
+		auto loads = array_make<LoadFileCache *>(temporary_allocator(), 0, gen->info->load_file_cache.count);
+		for (auto const &entry : gen->info->load_file_cache) {
+			if (entry.value != nullptr) {
+				array_add(&loads, entry.value);
+			}
+		}
+		array_sort(loads, [](void const *a, void const *b) -> int {
+			LoadFileCache *x = *cast(LoadFileCache *const *)a;
+			LoadFileCache *y = *cast(LoadFileCache *const *)b;
+			return string_compare(x->path, y->path);
+		});
+		lb_pre_ir_hash_i64(&h, loads.count);
+		for (LoadFileCache *lfc : loads) {
+			lb_pre_ir_hash_string(&h, lfc->path);
+			lb_pre_ir_hash_bool(&h, lfc->exists);
+			lb_pre_ir_hash_bool(&h, lfc->is_dir);
+			lb_pre_ir_hash_i64(&h, lfc->data.len);
+			if (lfc->data.len > 0 && lfc->data.text != nullptr) {
+				lb_pre_ir_hash_u64(&h, gb_murmur64(lfc->data.text, lfc->data.len));
+			}
+		}
+	}
+
+	return h.h0 ^ (h.h1 * 0x9e3779b97f4a7c15ull);
+}
+
+gb_internal bool lb_module_eligible_for_pre_ir_cache(lbGenerator *gen, lbModule *m) {
+	if (m == nullptr || m->mod == nullptr) {
+		return false;
+	}
+	if (m == &gen->default_module || m == gen->equal_module) {
+		return false;
+	}
+	if (m->is_debug_types_module || m->type_info_members != nullptr) {
+		return false;
+	}
+	for (lbModule *tm : gen->type_info_modules) {
+		if (m == tm) {
+			return false;
+		}
+	}
+	if (m->pkg == nullptr || m->pkg->kind == Package_Runtime || m->pkg->kind == Package_Builtin) {
+		return false;
+	}
+	if (m->split_part > 0) {
+		return false;
+	}
+	if (m->procedures_to_generate.count.load(std::memory_order_relaxed) > 0 ||
+	    m->values.count > 0 || m->procedure_values.count > 0) {
+		return false;
+	}
+	if (m->global_variables.count == 0 &&
+	    m->global_types_to_create.count == 0 &&
+	    m->global_procedures_to_create.count == 0) {
+		return false;
+	}
+	if (build_context.metrics.os == TargetOs_darwin) {
+		for (AstFile *f : m->pkg->files) {
+			for (Ast *imp : f->imports) {
+				if (imp != nullptr && imp->kind == Ast_ImportDecl) {
+					if (string_contains_string(imp->ImportDecl.fullpath, str_lit("darwin/Foundation")) ||
+					    string_contains_string(imp->ImportDecl.fullpath, str_lit("vendor/darwin")) ||
+					    string_contains_string(imp->ImportDecl.spelled_path, str_lit("darwin/Foundation")) ||
+					    string_contains_string(imp->ImportDecl.spelled_path, str_lit("vendor/darwin"))) {
+						return false;
+					}
+				}
+			}
+		}
+		for (Entity *e : m->global_types_to_create) {
+			if (e->TypeName.objc_class_name.len > 0 || e->TypeName.objc_is_implementation) {
+				return false;
+			}
+		}
+		for (Entity *e : m->global_procedures_to_create) {
+			EntityProcedureCold const *cold = entity_procedure_cold(e);
+			if (e->Procedure.is_objc_impl_or_import || e->Procedure.is_objc_class_method ||
+			    cold->objc_selector_name.len > 0 || cold->objc_class != nullptr) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+struct lbPreIRModuleHashState {
+	lbPreIRHasher          h;
+	lbGenerator *          gen;
+	lbModule *             m;
+	PtrMap<Type *, bool>   visited_types;
+	PtrMap<Entity *, bool> visited_deps;
+	PtrMap<AstFile *, u64> *file_hashes;
+};
+
+gb_internal u64 lb_pre_ir_file_content_hash(lbPreIRModuleHashState *s, AstFile *f) {
+	if (f == nullptr) {
+		return 0;
+	}
+	if (u64 *cached = map_get(s->file_hashes, f)) {
+		return *cached;
+	}
+	u64 hash = 0;
+	if (f->tokenizer.start != nullptr && f->tokenizer.end >= f->tokenizer.start) {
+		isize len = cast(isize)(f->tokenizer.end - f->tokenizer.start);
+		hash = gb_murmur64_seed(f->tokenizer.start, len, cast(u64)len ^ 0x46494c4548415348ull);
+	}
+	map_set(s->file_hashes, f, hash);
+	return hash;
+}
+
+gb_internal void lb_pre_ir_hash_file_ref(lbPreIRModuleHashState *s, AstFile *f) {
+	if (f == nullptr) {
+		lb_pre_ir_hash_u64(&s->h, 0);
+		return;
+	}
+	lb_pre_ir_hash_u64(&s->h, 1);
+	lb_pre_ir_hash_string(&s->h, f->fullpath);
+	lb_pre_ir_hash_u64(&s->h, f->flags);
+	lb_pre_ir_hash_u64(&s->h, f->fast_math_flags);
+	lb_pre_ir_hash_u64(&s->h, lb_pre_ir_file_content_hash(s, f));
+}
+
+gb_internal void lb_pre_ir_hash_type(lbPreIRModuleHashState *s, Type *t);
+
+gb_internal void lb_pre_ir_hash_bigint(lbPreIRHasher *h, BigInt const &bi) {
+	lb_pre_ir_hash_i64(h, cast(i64)bi.sign);
+	lb_pre_ir_hash_i64(h, cast(i64)bi.used);
+	if (bi.used > 0 && bi.dp != nullptr) {
+		lb_pre_ir_hash_bytes(h, bi.dp, cast(isize)(gb_size_of(*bi.dp) * bi.used));
+	}
+}
+
+gb_internal void lb_pre_ir_hash_exact_value(lbPreIRModuleHashState *s, ExactValue const &v) {
+	lb_pre_ir_hash_i64(&s->h, cast(i64)v.kind);
+	switch (v.kind) {
+	case ExactValue_Invalid:
+		break;
+	case ExactValue_Bool:
+		lb_pre_ir_hash_bool(&s->h, v.value_bool);
+		break;
+	case ExactValue_String:
+		lb_pre_ir_hash_string(&s->h, v.value_string);
+		break;
+	case ExactValue_String16:
+		lb_pre_ir_hash_bytes(&s->h, v.value_string16.text, v.value_string16.len * cast(isize)gb_size_of(u16));
+		break;
+	case ExactValue_Integer:
+		lb_pre_ir_hash_bigint(&s->h, v.value_integer);
+		break;
+	case ExactValue_Float:
+		lb_pre_ir_hash_bytes(&s->h, &v.value_float, gb_size_of(v.value_float));
+		break;
+	case ExactValue_Rational:
+		if (v.value_rational != nullptr) {
+			lb_pre_ir_hash_bigint(&s->h, v.value_rational->num);
+			lb_pre_ir_hash_bigint(&s->h, v.value_rational->den);
+		}
+		break;
+	case ExactValue_Pointer:
+		lb_pre_ir_hash_i64(&s->h, v.value_pointer);
+		break;
+	case ExactValue_Complex:
+		if (v.value_complex != nullptr) {
+			lb_pre_ir_hash_exact_value(s, v.value_complex->real);
+			lb_pre_ir_hash_exact_value(s, v.value_complex->imag);
+		}
+		break;
+	case ExactValue_Quaternion:
+		if (v.value_quaternion != nullptr) {
+			lb_pre_ir_hash_exact_value(s, v.value_quaternion->real);
+			lb_pre_ir_hash_exact_value(s, v.value_quaternion->imag);
+			lb_pre_ir_hash_exact_value(s, v.value_quaternion->jmag);
+			lb_pre_ir_hash_exact_value(s, v.value_quaternion->kmag);
+		}
+		break;
+	case ExactValue_Typeid:
+		lb_pre_ir_hash_type(s, v.value_typeid);
+		break;
+	case ExactValue_Variant:
+		lb_pre_ir_hash_type(s, v.variant_type);
+		break;
+	case ExactValue_Compound:
+	case ExactValue_Procedure:
+	case ExactValue_AsmTemplate:
+		break;
+	default:
+		break;
+	}
+}
+
+gb_internal void lb_pre_ir_hash_type(lbPreIRModuleHashState *s, Type *t) {
+	if (t == nullptr) {
+		lb_pre_ir_hash_u64(&s->h, 0);
+		return;
+	}
+	lb_pre_ir_hash_u64(&s->h, 1);
+	lb_pre_ir_hash_i64(&s->h, cast(i64)t->kind);
+	bool concrete = is_type_typed(t) && !is_type_polymorphic(t);
+	lb_pre_ir_hash_bool(&s->h, concrete);
+	if (concrete) {
+		lb_pre_ir_hash_u64(&s->h, type_hash_canonical_type(t));
+		lb_pre_ir_hash_i64(&s->h, type_size_of(t));
+		lb_pre_ir_hash_i64(&s->h, type_align_of(t));
+		if (!build_context.no_rtti) {
+			lb_pre_ir_hash_i64(&s->h, cast(i64)lb_type_info_index(s->m->info, t, false));
+		}
+	}
+
+	if (map_get(&s->visited_types, t) != nullptr) {
+		return;
+	}
+	map_set(&s->visited_types, t, true);
+
+	if (!concrete) {
+		if (t->kind == Type_Basic) {
+			lb_pre_ir_hash_i64(&s->h, cast(i64)t->Basic.kind);
+			lb_pre_ir_hash_u64(&s->h, t->Basic.flags);
+		}
+		return;
+	}
+
+	switch (t->kind) {
+	case Type_Basic:
+		lb_pre_ir_hash_i64(&s->h, cast(i64)t->Basic.kind);
+		lb_pre_ir_hash_u64(&s->h, t->Basic.flags);
+		lb_pre_ir_hash_i64(&s->h, t->Basic.size);
+		break;
+	case Type_Named:
+		lb_pre_ir_hash_string(&s->h, t->Named.name);
+		if (t->Named.type_name != nullptr) {
+			lb_pre_ir_hash_u64(&s->h, lb_pre_ir_stable_entity_flags(t->Named.type_name));
+			lb_pre_ir_hash_bool(&s->h, t->Named.type_name->TypeName.is_type_alias);
+		}
+		lb_pre_ir_hash_type(s, t->Named.base);
+		break;
+	case Type_Pointer:
+		lb_pre_ir_hash_type(s, t->Pointer.elem);
+		break;
+	case Type_MultiPointer:
+		lb_pre_ir_hash_type(s, t->MultiPointer.elem);
+		break;
+	case Type_Slice:
+		lb_pre_ir_hash_type(s, t->Slice.elem);
+		break;
+	case Type_DynamicArray:
+		lb_pre_ir_hash_type(s, t->DynamicArray.elem);
+		break;
+	case Type_SoaPointer:
+		lb_pre_ir_hash_type(s, t->SoaPointer.elem);
+		break;
+	case Type_Array:
+		lb_pre_ir_hash_i64(&s->h, t->Array.count);
+		lb_pre_ir_hash_type(s, t->Array.elem);
+		break;
+	case Type_EnumeratedArray:
+		lb_pre_ir_hash_i64(&s->h, t->EnumeratedArray.count);
+		lb_pre_ir_hash_bool(&s->h, t->EnumeratedArray.is_sparse);
+		lb_pre_ir_hash_i64(&s->h, cast(i64)t->EnumeratedArray.op);
+		lb_pre_ir_hash_type(s, t->EnumeratedArray.elem);
+		lb_pre_ir_hash_type(s, t->EnumeratedArray.index);
+		if (t->EnumeratedArray.min_value != nullptr) {
+			lb_pre_ir_hash_exact_value(s, *t->EnumeratedArray.min_value);
+		}
+		if (t->EnumeratedArray.max_value != nullptr) {
+			lb_pre_ir_hash_exact_value(s, *t->EnumeratedArray.max_value);
+		}
+		break;
+	case Type_FixedCapacityDynamicArray:
+		lb_pre_ir_hash_i64(&s->h, t->FixedCapacityDynamicArray.capacity);
+		lb_pre_ir_hash_i64(&s->h, t->FixedCapacityDynamicArray.padding_needed);
+		lb_pre_ir_hash_type(s, t->FixedCapacityDynamicArray.elem);
+		break;
+	case Type_Map:
+		lb_pre_ir_hash_type(s, t->Map.key);
+		lb_pre_ir_hash_type(s, t->Map.value);
+		break;
+	case Type_SimdVector:
+		lb_pre_ir_hash_i64(&s->h, t->SimdVector.count);
+		lb_pre_ir_hash_type(s, t->SimdVector.elem);
+		break;
+	case Type_Matrix:
+		lb_pre_ir_hash_i64(&s->h, t->Matrix.row_count);
+		lb_pre_ir_hash_i64(&s->h, t->Matrix.column_count);
+		lb_pre_ir_hash_i64(&s->h, t->Matrix.stride_in_bytes);
+		lb_pre_ir_hash_bool(&s->h, t->Matrix.is_row_major);
+		lb_pre_ir_hash_type(s, t->Matrix.elem);
+		break;
+	case Type_BitSet:
+		lb_pre_ir_hash_i64(&s->h, t->BitSet.lower);
+		lb_pre_ir_hash_i64(&s->h, t->BitSet.upper);
+		lb_pre_ir_hash_type(s, t->BitSet.elem);
+		lb_pre_ir_hash_type(s, t->BitSet.underlying);
+		break;
+	case Type_Tuple:
+		lb_pre_ir_hash_bool(&s->h, t->Tuple.is_packed);
+		lb_pre_ir_hash_i64(&s->h, t->Tuple.variables.count);
+		for (Entity *v : t->Tuple.variables) {
+			lb_pre_ir_hash_string(&s->h, v->token.string);
+			lb_pre_ir_hash_u64(&s->h, lb_pre_ir_stable_entity_flags(v));
+			lb_pre_ir_hash_type(s, v->type);
+		}
+		break;
+	case Type_Struct:
+		type_set_offsets(t);
+		lb_pre_ir_hash_i64(&s->h, t->Struct.custom_align);
+		lb_pre_ir_hash_i64(&s->h, t->Struct.custom_min_field_align);
+		lb_pre_ir_hash_i64(&s->h, t->Struct.custom_max_field_align);
+		lb_pre_ir_hash_bool(&s->h, t->Struct.is_packed);
+		lb_pre_ir_hash_bool(&s->h, t->Struct.is_raw_union);
+		lb_pre_ir_hash_bool(&s->h, t->Struct.is_no_copy);
+		lb_pre_ir_hash_bool(&s->h, t->Struct.is_all_or_none);
+		lb_pre_ir_hash_i64(&s->h, cast(i64)t->Struct.soa_kind);
+		lb_pre_ir_hash_i64(&s->h, cast(i64)t->Struct.soa_count);
+		lb_pre_ir_hash_i64(&s->h, t->Struct.fields.count);
+		for_array(i, t->Struct.fields) {
+			Entity *f = t->Struct.fields[i];
+			lb_pre_ir_hash_string(&s->h, f->token.string);
+			lb_pre_ir_hash_u64(&s->h, lb_pre_ir_stable_entity_flags(f));
+			lb_pre_ir_hash_i64(&s->h, t->Struct.offsets ? t->Struct.offsets[i] : 0);
+			if (t->Struct.tags != nullptr) {
+				lb_pre_ir_hash_string(&s->h, t->Struct.tags[i]);
+			}
+			lb_pre_ir_hash_type(s, f->type);
+		}
+		break;
+	case Type_Union:
+		lb_pre_ir_hash_i64(&s->h, t->Union.custom_align);
+		lb_pre_ir_hash_i64(&s->h, cast(i64)t->Union.kind);
+		lb_pre_ir_hash_i64(&s->h, cast(i64)t->Union.tag_size.load(std::memory_order_relaxed));
+		lb_pre_ir_hash_i64(&s->h, t->Union.variants.count);
+		for (Type *v : t->Union.variants) {
+			lb_pre_ir_hash_type(s, v);
+		}
+		break;
+	case Type_BitField:
+		lb_pre_ir_hash_type(s, t->BitField.backing_type);
+		lb_pre_ir_hash_i64(&s->h, t->BitField.fields.count);
+		for_array(i, t->BitField.fields) {
+			Entity *f = t->BitField.fields[i];
+			lb_pre_ir_hash_string(&s->h, f->token.string);
+			lb_pre_ir_hash_u64(&s->h, t->BitField.bit_sizes[i]);
+			lb_pre_ir_hash_i64(&s->h, t->BitField.bit_offsets[i]);
+			if (t->BitField.tags != nullptr) {
+				lb_pre_ir_hash_string(&s->h, t->BitField.tags[i]);
+			}
+			lb_pre_ir_hash_type(s, f->type);
+		}
+		break;
+	case Type_Enum:
+		lb_pre_ir_hash_type(s, t->Enum.base_type);
+		lb_pre_ir_hash_i64(&s->h, t->Enum.fields.count);
+		for (Entity *f : t->Enum.fields) {
+			lb_pre_ir_hash_string(&s->h, f->token.string);
+			lb_pre_ir_hash_exact_value(s, f->Constant.value);
+		}
+		break;
+	case Type_Proc:
+		lb_pre_ir_hash_i64(&s->h, cast(i64)t->Proc.calling_convention);
+		lb_pre_ir_hash_bool(&s->h, t->Proc.variadic);
+		lb_pre_ir_hash_i64(&s->h, cast(i64)t->Proc.variadic_index);
+		lb_pre_ir_hash_bool(&s->h, t->Proc.c_vararg);
+		lb_pre_ir_hash_bool(&s->h, t->Proc.diverging);
+		lb_pre_ir_hash_bool(&s->h, t->Proc.return_by_pointer);
+		lb_pre_ir_hash_bool(&s->h, t->Proc.optional_ok);
+		lb_pre_ir_hash_bool(&s->h, t->Proc.is_closure);
+		lb_pre_ir_hash_string(&s->h, t->Proc.require_target_feature);
+		lb_pre_ir_hash_string(&s->h, t->Proc.enable_target_feature);
+		lb_pre_ir_hash_type(s, t->Proc.params);
+		lb_pre_ir_hash_type(s, t->Proc.results);
+		lb_pre_ir_hash_type(s, t->Proc.env_type);
+		break;
+	default:
+		break;
+	}
+}
+
+gb_internal GB_COMPARE_PROC(lb_pre_ir_entity_dep_cmp) {
+	Entity *x = *cast(Entity *const *)a;
+	Entity *y = *cast(Entity *const *)b;
+	if (x == y) {
+		return 0;
+	}
+	if (x->kind != y->kind) {
+		return cast(int)x->kind - cast(int)y->kind;
+	}
+	String px = x->pkg ? x->pkg->fullpath : String{};
+	String py = y->pkg ? y->pkg->fullpath : String{};
+	int cmp = string_compare(px, py);
+	if (cmp != 0) {
+		return cmp;
+	}
+	String fx = x->file ? x->file->fullpath : String{};
+	String fy = y->file ? y->file->fullpath : String{};
+	cmp = string_compare(fx, fy);
+	if (cmp != 0) {
+		return cmp;
+	}
+	cmp = i32_cmp(x->token.pos.offset, y->token.pos.offset);
+	if (cmp != 0) {
+		return cmp;
+	}
+	cmp = i32_cmp(x->token.pos.line, y->token.pos.line);
+	if (cmp != 0) {
+		return cmp;
+	}
+	cmp = i32_cmp(x->token.pos.column, y->token.pos.column);
+	if (cmp != 0) {
+		return cmp;
+	}
+	cmp = string_compare(x->token.string, y->token.string);
+	if (cmp != 0) {
+		return cmp;
+	}
+	u64 hx = (x->type != nullptr && is_type_typed(x->type) && !is_type_polymorphic(x->type)) ? type_hash_canonical_type(x->type) : cast(u64)(x->type ? x->type->kind : 0);
+	u64 hy = (y->type != nullptr && is_type_typed(y->type) && !is_type_polymorphic(y->type)) ? type_hash_canonical_type(y->type) : cast(u64)(y->type ? y->type->kind : 0);
+	cmp = u64_cmp(hx, hy);
+	if (cmp != 0) {
+		return cmp;
+	}
+	String *mx = x->ir_mangled_name.load(std::memory_order_relaxed);
+	String *my = y->ir_mangled_name.load(std::memory_order_relaxed);
+	return string_compare(mx ? *mx : String{}, my ? *my : String{});
+}
+
+gb_internal void lb_pre_ir_hash_decl_deps(lbPreIRModuleHashState *s, DeclInfo *decl);
+
+gb_internal void lb_pre_ir_hash_dep_entity(lbPreIRModuleHashState *s, Entity *dep) {
+	if (dep == nullptr) {
+		return;
+	}
+	if (map_get(&s->visited_deps, dep) != nullptr) {
+		return;
+	}
+	map_set(&s->visited_deps, dep, true);
+
+	lb_pre_ir_hash_i64(&s->h, cast(i64)dep->kind);
+	lb_pre_ir_hash_u64(&s->h, lb_pre_ir_stable_entity_flags(dep));
+	lb_pre_ir_hash_string(&s->h, dep->token.string);
+
+	switch (dep->kind) {
+	case Entity_Constant:
+		lb_pre_ir_hash_type(s, dep->type);
+		lb_pre_ir_hash_exact_value(s, dep->Constant.value);
+		switch (dep->Constant.value.kind) {
+		case ExactValue_Compound:
+		case ExactValue_Procedure:
+		case ExactValue_AsmTemplate:
+		case ExactValue_Variant:
+			lb_pre_ir_hash_file_ref(s, dep->file);
+			lb_pre_ir_hash_i64(&s->h, cast(i64)dep->token.pos.offset);
+			break;
+		default:
+			break;
+		}
+		lb_pre_ir_hash_decl_deps(s, dep->decl_info);
+		break;
+	case Entity_TypeName:
+		lb_pre_ir_hash_type(s, dep->type);
+		lb_pre_ir_hash_decl_deps(s, dep->decl_info);
+		break;
+	case Entity_Variable: {
+		lbModule *owner = lb_module_of_entity(s->gen, dep, &s->gen->default_module);
+		if (owner != nullptr) {
+			lb_pre_ir_hash_string(&s->h, lb_get_entity_name(owner, dep));
+		}
+		lb_pre_ir_hash_type(s, dep->type);
+		lb_pre_ir_hash_bool(&s->h, dep->Variable.is_foreign);
+		lb_pre_ir_hash_bool(&s->h, dep->Variable.is_export);
+		lb_pre_ir_hash_bool(&s->h, dep->Variable.is_rodata);
+		EntityVariableCold const *cold = entity_variable_cold(dep);
+		lb_pre_ir_hash_string(&s->h, cold->thread_local_model);
+		lb_pre_ir_hash_string(&s->h, cold->link_name);
+		lb_pre_ir_hash_string(&s->h, cold->link_prefix);
+		lb_pre_ir_hash_string(&s->h, cold->link_suffix);
+		lb_pre_ir_hash_string(&s->h, cold->link_section);
+		lb_pre_ir_hash_i64(&s->h, cold->custom_align);
+	} break;
+	case Entity_Procedure: {
+		lbModule *owner = lb_module_of_entity(s->gen, dep, &s->gen->default_module);
+		if (owner != nullptr) {
+			lb_pre_ir_hash_string(&s->h, lb_get_entity_name(owner, dep));
+		}
+		lb_pre_ir_hash_type(s, dep->type);
+		lb_pre_ir_hash_u64(&s->h, dep->Procedure.tags);
+		lb_pre_ir_hash_i64(&s->h, cast(i64)dep->Procedure.optimization_mode);
+		lb_pre_ir_hash_bool(&s->h, dep->Procedure.is_foreign);
+		lb_pre_ir_hash_bool(&s->h, dep->Procedure.is_export);
+		lb_pre_ir_hash_bool(&s->h, dep->Procedure.is_memcpy_like);
+		lb_pre_ir_hash_bool(&s->h, dep->Procedure.uses_branch_location);
+		lb_pre_ir_hash_bool(&s->h, dep->Procedure.no_sanitize_address);
+		lb_pre_ir_hash_bool(&s->h, dep->Procedure.no_sanitize_memory);
+		lb_pre_ir_hash_bool(&s->h, dep->Procedure.no_sanitize_thread);
+		EntityProcedureCold const *cold = entity_procedure_cold(dep);
+		lb_pre_ir_hash_string(&s->h, cold->link_name);
+		lb_pre_ir_hash_string(&s->h, cold->link_prefix);
+		lb_pre_ir_hash_string(&s->h, cold->link_suffix);
+		lb_pre_ir_hash_string(&s->h, cold->link_section);
+		lb_pre_ir_hash_u64(&s->h, cold->fast_math_flags);
+		lb_pre_ir_hash_i64(&s->h, cast(i64)cold->deferred_procedure.kind);
+		DeclInfo *d = dep->decl_info;
+		bool is_force_inline = d != nullptr && d->proc_lit != nullptr &&
+		                       d->proc_lit->kind == Ast_ProcLit &&
+		                       d->proc_lit->ProcLit.inlining == ProcInlining_inline;
+		lb_pre_ir_hash_bool(&s->h, is_force_inline);
+		if (is_force_inline) {
+			lb_pre_ir_hash_file_ref(s, dep->file);
+			lb_pre_ir_hash_i64(&s->h, cast(i64)dep->token.pos.offset);
+			lb_pre_ir_hash_decl_deps(s, d);
+		}
+	} break;
+	case Entity_LibraryName:
+		lb_pre_ir_hash_string(&s->h, dep->LibraryName.name);
+		lb_pre_ir_hash_i64(&s->h, dep->LibraryName.priority_index);
+		lb_pre_ir_hash_string(&s->h, dep->LibraryName.extra_linker_flags);
+		lb_pre_ir_hash_i64(&s->h, dep->LibraryName.paths.count);
+		for (String const &p : dep->LibraryName.paths) {
+			lb_pre_ir_hash_string(&s->h, p);
+		}
+		break;
+	case Entity_ProcGroup: {
+		TEMPORARY_ALLOCATOR_GUARD();
+		auto group_entities = array_make<Entity *>(temporary_allocator(), 0, dep->ProcGroup.entities.count);
+		for (Entity *pe : dep->ProcGroup.entities) {
+			if (pe != nullptr) {
+				array_add(&group_entities, pe);
+			}
+		}
+		array_sort(group_entities, lb_pre_ir_entity_dep_cmp);
+		lb_pre_ir_hash_i64(&s->h, group_entities.count);
+		for (Entity *pe : group_entities) {
+			lb_pre_ir_hash_dep_entity(s, pe);
+		}
+	} break;
+	default:
+		lb_pre_ir_hash_type(s, dep->type);
+		break;
+	}
+}
+
+gb_internal void lb_pre_ir_hash_decl_deps(lbPreIRModuleHashState *s, DeclInfo *decl) {
+	if (decl == nullptr || decl->deps.count == 0) {
+		return;
+	}
+	TEMPORARY_ALLOCATOR_GUARD();
+	auto deps = array_make<Entity *>(temporary_allocator(), 0, decl->deps.count);
+	FOR_PTR_SET(dep, decl->deps) {
+		if (dep != nullptr) {
+			array_add(&deps, dep);
+		}
+	}
+	array_sort(deps, lb_pre_ir_entity_dep_cmp);
+	lb_pre_ir_hash_i64(&s->h, deps.count);
+	for (Entity *dep : deps) {
+		lb_pre_ir_hash_dep_entity(s, dep);
+	}
+}
+
+gb_internal void lb_pre_ir_enqueue_debug_homed_types(lbGenerator *gen, PtrMap<Type *, bool> &visited_types) {
+	if (!build_context.ODIN_DEBUG || build_context.debug_line_tables_only || gen->debug_types_modules.count == 0) {
+		return;
+	}
+	TEMPORARY_ALLOCATOR_GUARD();
+	Array<lbModule *> const &types_modules = gen->debug_types_modules;
+	for (auto const &entry : visited_types) {
+		Type *type = entry.key;
+		if (type == nullptr || !is_type_typed(type) || is_type_polymorphic(type)) {
+			continue;
+		}
+		Type *record_bt = base_type(type);
+		bool is_record = false;
+		switch (record_bt->kind) {
+		case Type_Struct:
+		case Type_Union:
+		case Type_Enum:
+		case Type_BitSet:
+			is_record = true;
+			break;
+		case Type_Basic:
+			if (type->kind == Type_Basic) {
+				switch (type->Basic.kind) {
+				case Basic_typeid: is_record = !build_context.no_rtti; break;
+				case Basic_any:    is_record = true;                   break;
+				}
+			}
+			break;
+		}
+		if (is_record && record_bt->kind != Type_Tuple && !lb_debug_type_is_defined_everywhere(record_bt)) {
+			String record_name = type_to_canonical_string(temporary_allocator(), type);
+			lbModule *owner = types_modules[string_hash(record_name) % types_modules.count];
+			mpsc_enqueue(&owner->debug_homed_types, type);
+		}
+	}
+}
+
+gb_internal void lb_pre_ir_try_cache_modules(lbGenerator *gen) {
+	if (!lb_object_cache.enabled) {
+		return;
+	}
+	if (lb_object_cache.pre_ir_config_hash == 0) {
+		lb_object_cache.pre_ir_config_hash = lb_pre_ir_compute_global_seed(gen);
+	}
+
+	// Keep __$type_info_data linkage identical across cold (0 pre-IR hits) and warm builds.
+	if (!build_context.no_rtti && lb_global_type_info_data_entity != nullptr) {
+		lb_set_entity_from_other_modules_linkage_correctly(&gen->default_module, lb_global_type_info_data_entity, str_lit(LB_TYPE_INFO_DATA_NAME));
+	}
+
+	PtrMap<AstFile *, u64> file_hashes = {};
+	map_init(&file_hashes, 512);
+	defer (map_destroy(&file_hashes));
+
+	auto sorted_modules = array_make<lbModule *>(heap_allocator(), 0, gen->modules.count);
+	defer (array_free(&sorted_modules));
+	for (auto const &entry : gen->modules) {
+		array_add(&sorted_modules, entry.value);
+	}
+	array_sort(sorted_modules, [](void const *a, void const *b) -> int {
+		lbModule *x = *cast(lbModule *const *)a;
+		lbModule *y = *cast(lbModule *const *)b;
+		return gb_strcmp(x->module_name ? x->module_name : "", y->module_name ? y->module_name : "");
+	});
+
+	for (lbModule *m : sorted_modules) {
+		if (!lb_module_eligible_for_pre_ir_cache(gen, m)) {
+			continue;
+		}
+
+		TEMPORARY_ALLOCATOR_GUARD();
+		lbPreIRModuleHashState s = {};
+		s.h = lb_pre_ir_hash_init(lb_object_cache.pre_ir_config_hash);
+		s.gen = gen;
+		s.m = m;
+		map_init(&s.visited_types, 64);
+		defer (map_destroy(&s.visited_types));
+		map_init(&s.visited_deps, 64);
+		defer (map_destroy(&s.visited_deps));
+		s.file_hashes = &file_hashes;
+
+		lb_pre_ir_hash_cstr(&s.h, m->module_name);
+		lb_pre_ir_hash_string(&s.h, m->pkg->fullpath);
+		lb_pre_ir_hash_i64(&s.h, cast(i64)m->split_part);
+
+		// Sort owned global variables deterministically (m->global_variables follows variable_init_order).
+		auto sorted_vars = array_make<lbGlobalVariable *>(temporary_allocator(), 0, m->global_variables.count);
+		for (lbGlobalVariable *var : m->global_variables) {
+			if (var->decl->entity.load(std::memory_order_relaxed) != nullptr) {
+				array_add(&sorted_vars, var);
+			}
+		}
+		array_sort(sorted_vars, [](void const *a, void const *b) -> int {
+			lbGlobalVariable *vx = *cast(lbGlobalVariable *const *)a;
+			lbGlobalVariable *vy = *cast(lbGlobalVariable *const *)b;
+			Entity *ex = vx->decl->entity.load(std::memory_order_relaxed);
+			Entity *ey = vy->decl->entity.load(std::memory_order_relaxed);
+			return codegen_global_entity_cmp(&ex, &ey);
+		});
+
+		// Hash sorted owned package source files (and any external source files for poly instantiations).
+		PtrMap<AstFile *, bool> seen_files = {};
+		map_init(&seen_files, m->pkg->files.count + 16);
+		defer (map_destroy(&seen_files));
+		auto files = array_make<AstFile *>(temporary_allocator(), 0, m->pkg->files.count + 16);
+		auto add_file = [&](AstFile *f) {
+			if (f != nullptr && map_get(&seen_files, f) == nullptr) {
+				map_set(&seen_files, f, true);
+				array_add(&files, f);
+			}
+		};
+		for (AstFile *f : m->pkg->files) {
+			add_file(f);
+		}
+		for (lbGlobalVariable *var : sorted_vars) {
+			Entity *ve = var->decl->entity.load(std::memory_order_relaxed);
+			if (ve != nullptr) {
+				add_file(ve->file);
+			}
+		}
+		for (Entity *e : m->global_types_to_create) {
+			add_file(e->file);
+		}
+		for (Entity *e : m->global_procedures_to_create) {
+			add_file(e->file);
+		}
+		array_sort(files, [](void const *a, void const *b) -> int {
+			AstFile *x = *cast(AstFile *const *)a;
+			AstFile *y = *cast(AstFile *const *)b;
+			return string_compare(x->fullpath, y->fullpath);
+		});
+		lb_pre_ir_hash_i64(&s.h, files.count);
+		for (AstFile *f : files) {
+			lb_pre_ir_hash_file_ref(&s, f);
+		}
+
+		// Hash owned globals, types, and procedures + their dependencies.
+		lb_pre_ir_hash_i64(&s.h, sorted_vars.count);
+		for (lbGlobalVariable *var : sorted_vars) {
+			Entity *e = var->decl->entity.load(std::memory_order_relaxed);
+			lb_pre_ir_hash_string(&s.h, lb_get_entity_name(m, e));
+			lb_pre_ir_hash_u64(&s.h, lb_pre_ir_stable_entity_flags(e));
+			lb_pre_ir_hash_i64(&s.h, cast(i64)e->token.pos.offset);
+			lb_pre_ir_hash_type(&s, e->type);
+			lb_pre_ir_hash_decl_deps(&s, var->decl);
+		}
+
+		lb_pre_ir_hash_i64(&s.h, m->global_types_to_create.count);
+		for (Entity *e : m->global_types_to_create) {
+			lb_pre_ir_hash_string(&s.h, lb_get_entity_name(m, e));
+			lb_pre_ir_hash_u64(&s.h, lb_pre_ir_stable_entity_flags(e));
+			lb_pre_ir_hash_i64(&s.h, cast(i64)e->token.pos.offset);
+			lb_pre_ir_hash_type(&s, e->type);
+			lb_pre_ir_hash_decl_deps(&s, e->decl_info);
+		}
+
+		lb_pre_ir_hash_i64(&s.h, m->global_procedures_to_create.count);
+		for (Entity *e : m->global_procedures_to_create) {
+			lb_pre_ir_hash_string(&s.h, lb_get_entity_name(m, e));
+			lb_pre_ir_hash_u64(&s.h, lb_pre_ir_stable_entity_flags(e));
+			lb_pre_ir_hash_i64(&s.h, cast(i64)e->token.pos.offset);
+			lb_pre_ir_hash_type(&s, e->type);
+			lb_pre_ir_hash_decl_deps(&s, e->decl_info);
+		}
+
+		// Run cross-module linkage promotion and debug-type homing identically on BOTH
+		// pre-IR hits and pre-IR misses so cold (Run 1) and warm (Run 2+) produce
+		// identical IR for all non-pre-IR modules.
+		lb_pre_ir_enqueue_debug_homed_types(gen, s.visited_types);
+		auto sorted_visited_deps = array_make<Entity *>(temporary_allocator(), 0, s.visited_deps.count);
+		for (auto const &dep_entry : s.visited_deps) {
+			if (dep_entry.key != nullptr) {
+				array_add(&sorted_visited_deps, dep_entry.key);
+			}
+		}
+		array_sort(sorted_visited_deps, lb_pre_ir_entity_dep_cmp);
+		for (Entity *dep : sorted_visited_deps) {
+			if (dep->kind != Entity_Variable && dep->kind != Entity_Procedure) {
+				continue;
+			}
+			lbModule *owner = lb_module_of_entity(gen, dep, &gen->default_module);
+			if (owner != nullptr && owner != m && !owner->pre_ir_cache_hit) {
+				lb_set_entity_from_other_modules_linkage_correctly(owner, dep, lb_get_entity_name(owner, dep));
+			}
+		}
+
+		char ref_name_buf[64] = {};
+		gb_snprintf(ref_name_buf, gb_size_of(ref_name_buf), "pre_%016llx%016llx.ref",
+			cast(unsigned long long)s.h.h0, cast(unsigned long long)s.h.h1);
+		String ref_file_name = copy_string(permanent_allocator(), make_string_c(ref_name_buf));
+		String ref_full_path = concatenate_strings(permanent_allocator(), lb_object_cache.dir, ref_file_name);
+		m->pre_ir_ref_path = ref_full_path;
+		{
+			MUTEX_GUARD(&lb_object_cache.mutex);
+			string_set_add(&lb_object_cache.used, ref_file_name);
+		}
+
+		char const *ref_c = alloc_cstring(temporary_allocator(), ref_full_path);
+		gbFileContents fc = gb_file_read_contents(heap_allocator(), false, ref_c);
+		if (fc.data != nullptr && fc.size > 0 && fc.size < 128) {
+			String target_name = make_string(cast(u8 const *)fc.data, fc.size);
+			String target_full = concatenate_strings(temporary_allocator(), lb_object_cache.dir, target_name);
+			char const *target_c = alloc_cstring(temporary_allocator(), target_full);
+			if (gb_file_exists(target_c)) {
+				String perm_target_name = copy_string(permanent_allocator(), target_name);
+				String perm_target_full = concatenate_strings(permanent_allocator(), lb_object_cache.dir, perm_target_name);
+				{
+					MUTEX_GUARD(&lb_object_cache.mutex);
+					string_set_add(&lb_object_cache.used, perm_target_name);
+				}
+				gb_file_free_contents(&fc);
+
+				lb_object_cache.hits.fetch_add(1);
+				lb_object_cache.pre_ir_hits.fetch_add(1);
+				m->pre_ir_cache_hit = true;
+				m->cache_hit = true;
+				m->is_non_empty = true;
+				m->object_path = perm_target_full;
+
+				// Preserve foreign library registration that this module's IR gen would have performed.
+				auto register_foreign_lib = [&](Entity *e) {
+					if (e == nullptr) {
+						return;
+					}
+					Entity *fl = nullptr;
+					if (e->kind == Entity_LibraryName) {
+						fl = e;
+					} else if (e->kind == Entity_Procedure && e->Procedure.is_foreign) {
+						fl = entity_procedure_cold(e)->foreign_library;
+					} else if (e->kind == Entity_Variable && e->Variable.is_foreign) {
+						fl = entity_variable_cold(e)->foreign_library;
+					}
+					if (fl != nullptr && (fl->flags.load(std::memory_order_relaxed) & EntityFlag_Used)) {
+						lb_add_foreign_library_path(m, fl);
+					}
+				};
+				for (lbGlobalVariable *var : sorted_vars) {
+					register_foreign_lib(var->decl->entity.load(std::memory_order_relaxed));
+				}
+				for (Entity *e : m->global_procedures_to_create) {
+					register_foreign_lib(e);
+				}
+				for (Entity *dep : sorted_visited_deps) {
+					register_foreign_lib(dep);
+				}
+
+				if (m->debug_builder != nullptr) {
+					LLVMDisposeDIBuilder(m->debug_builder);
+					m->debug_builder = nullptr;
+				}
+				if (m->const_dummy_builder != nullptr) {
+					LLVMDisposeBuilder(m->const_dummy_builder);
+					m->const_dummy_builder = nullptr;
+				}
+				lb_dispose_module_llvm_resources(m);
+				continue;
+			}
+		}
+		if (fc.data != nullptr) {
+			gb_file_free_contents(&fc);
+		}
+	}
+}
+
 gb_internal WORKER_TASK_PROC(lb_llvm_emit_worker_proc) {
 	GB_ASSERT(MULTITHREAD_OBJECT_GENERATION);
 
@@ -3178,6 +4248,7 @@ gb_internal WORKER_TASK_PROC(lb_llvm_emit_worker_proc) {
 	auto wd = cast(lbLLVMEmitWorker *)data;
 	u64 start = wd->profile_enabled ? time_stamp_time_now() : 0;
 
+	wd->target_machine = lb_ensure_target_machine(wd->m);
 	if (build_context.lto_kind != LTO_None) {
 		if (!lb_write_lto_bitcode(wd->m, wd->target_machine, wd->filepath_obj)) {
 			gb_printf_err("Failed to write bitcode file: %.*s\n", LIT(wd->filepath_obj));
@@ -3209,6 +4280,9 @@ gb_internal i64 lb_module_cost(lbModule *m);
 
 gb_internal WORKER_TASK_PROC(lb_llvm_function_pass_per_module) {
 	lbModule *m = cast(lbModule *)data;
+	if (m->pre_ir_cache_hit || m->mod == nullptr) {
+		return 0;
+	}
 	{
 		GB_ASSERT(m->function_pass_managers[lbFunctionPassManager_default] == nullptr);
 
@@ -3275,6 +4349,9 @@ gb_internal WORKER_TASK_PROC(lb_llvm_function_pass_per_module) {
 void lb_remove_unused_functions_and_globals(lbGenerator *gen) {
 	for (auto &entry : gen->modules) {
 		lbModule *m = entry.value;
+		if (m->pre_ir_cache_hit || m->mod == nullptr) {
+			continue;
+		}
 		lb_run_remove_unused_function_pass(m);
 		lb_run_remove_unused_globals_pass(m);
 	}
@@ -3457,6 +4534,9 @@ gb_internal bool lb_run_module_passes(lbLLVMModulePassWorkerData *wd, Array<char
 
 gb_internal WORKER_TASK_PROC(lb_llvm_module_pass_worker_proc) {
 	auto wd = cast(lbLLVMModulePassWorkerData *)data;
+	if (wd->m->pre_ir_cache_hit || wd->m->cache_hit || wd->m->mod == nullptr) {
+		return 0;
+	}
 	u64 start = wd->profile_enabled ? time_stamp_time_now() : 0;
 
 	// Pre-pass object cache lookup: hash the finalized pre-pass IR so unchanged
@@ -3471,6 +4551,7 @@ gb_internal WORKER_TASK_PROC(lb_llvm_module_pass_worker_proc) {
 			wd->m->cache_hit = true;
 			wd->m->is_non_empty = true;
 			wd->m->object_path = cached;
+			lb_object_cache_write_pre_ir_ref(wd->m, cached);
 			lb_dispose_module_llvm_resources(wd->m);
 			if (wd->profile_enabled) {
 				wd->profile_ticks = time_stamp_time_now()-start;
@@ -3479,6 +4560,9 @@ gb_internal WORKER_TASK_PROC(lb_llvm_module_pass_worker_proc) {
 		}
 		lb_object_cache.misses.fetch_add(1);
 	}
+
+	LLVMTargetMachineRef target_machine = lb_ensure_target_machine(wd->m);
+	wd->target_machine = target_machine;
 
 	LLVMPassManagerRef module_pass_manager = LLVMCreatePassManager();
 	defer (LLVMDisposePassManager(module_pass_manager));
@@ -3693,6 +4777,9 @@ gb_internal i64 lb_module_cost(lbModule *m) {
 
 gb_internal WORKER_TASK_PROC(lb_generate_procedures_worker_proc) {
 	lbModule *m = cast(lbModule *)data;
+	if (m->pre_ir_cache_hit || m->mod == nullptr) {
+		return 0;
+	}
 	for (lbGlobalVariable *var : m->global_variables) {
 		lb_create_global_variable(m, var);
 	}
@@ -3732,6 +4819,9 @@ gb_internal void lb_generate_procedures(lbGenerator *gen, bool do_threading) {
 
 gb_internal WORKER_TASK_PROC(lb_generate_queued_procedures_worker_proc) {
 	lbModule *m = cast(lbModule *)data;
+	if (m->pre_ir_cache_hit || m->mod == nullptr) {
+		return 0;
+	}
 	for (lbProcedure *p = nullptr; mpsc_dequeue(&m->procedures_to_generate, &p); /**/) {
 		lb_generate_procedure(m, p);
 	}
@@ -4443,14 +5533,15 @@ gb_internal bool lb_llvm_object_generation(lbGenerator *gen, bool do_threading) 
 			wd.m = m;
 			m->object_path = filepath_obj;
 
+			wd.target_machine = lb_ensure_target_machine(m);
 			if (build_context.lto_kind != LTO_None) {
-				if (!lb_write_lto_bitcode(m, m->target_machine, filepath_obj)) {
+				if (!lb_write_lto_bitcode(m, wd.target_machine, filepath_obj)) {
 					gb_printf_err("Failed to write bitcode file: %.*s\n", LIT(filepath_obj));
 					exit_with_errors();
 					return false;
 				}
 			} else if (!lb_try_emit_cached_object(&wd) &&
-			           LLVMTargetMachineEmitToFile(m->target_machine, m->mod, cast(char *)filepath_obj.text, code_gen_file_type, &llvm_error)) {
+			           LLVMTargetMachineEmitToFile(wd.target_machine, m->mod, cast(char *)filepath_obj.text, code_gen_file_type, &llvm_error)) {
 				gb_printf_err("LLVM Error: %s\n", llvm_error);
 				exit_with_errors();
 				return false;
@@ -4892,6 +5983,9 @@ gb_internal void lb_generate_procedure(lbModule *m, lbProcedure *p) {
 
 gb_internal WORKER_TASK_PROC(lb_verify_generated_procedures_worker_proc) {
 	lbModule *m = cast(lbModule *)data;
+	if (m->pre_ir_cache_hit || m->mod == nullptr) {
+		return 0;
+	}
 	if (!LLVMVerifyModule(m->mod, LLVMReturnStatusAction, nullptr)) {
 		return 0;
 	}
@@ -5064,21 +6158,28 @@ gb_internal bool lb_generate_code(lbGenerator *gen, CodeGenGlobalPlan const &pla
 	lb_object_cache_init(target_triple, llvm_cpu, llvm_features, code_gen_level, code_mode);
 
 	// NOTE(bill): Target Machine Creation
-	// NOTE(bill, 2021-05-04): Target machines must be unique to each module because they are not thread safe
-	auto target_machines = array_make<LLVMTargetMachineRef>(permanent_allocator(), 0, gen->modules.count);
+	// NOTE(bill, 2021-05-04): Target machines must be unique to each module because they are not thread safe.
+	// Create one temporary TargetMachine here solely to compute the shared DataLayout string; each module
+	// creates its own TargetMachine lazily on cache miss in lb_llvm_module_pass_worker_proc / object emission.
+	gen->target               = target;
+	gen->target_triple        = target_triple;
+	gen->target_cpu_cstr      = alloc_cstring(permanent_allocator(), llvm_cpu);
+	gen->target_features_cstr = alloc_cstring(permanent_allocator(), gen->target_features);
+	gen->code_gen_level       = code_gen_level;
+	gen->reloc_mode           = get_reloc_mode();
+	gen->code_mode            = code_mode;
 
-	for (auto const &entry : gen->modules) {
-		LLVMTargetMachineRef target_machine = LLVMCreateTargetMachine(
-			target, target_triple, (const char *)llvm_cpu.text,
-			llvm_features,
-			code_gen_level,
-			get_reloc_mode(),
-			code_mode);
-		lbModule *m = entry.value;
-		m->target_machine = target_machine;
-		LLVMTargetDataRef data_layout = LLVMCreateTargetDataLayout(target_machine);
+	{
+		LLVMTargetMachineRef layout_tm = LLVMCreateTargetMachine(
+			gen->target, gen->target_triple, gen->target_cpu_cstr,
+			gen->target_features_cstr,
+			gen->code_gen_level,
+			gen->reloc_mode,
+			gen->code_mode);
+		LLVMTargetDataRef data_layout = LLVMCreateTargetDataLayout(layout_tm);
 		char *layout_string = LLVMCopyStringRepOfTargetData(data_layout);
 		LLVMDisposeTargetData(data_layout);
+		LLVMDisposeTargetMachine(layout_tm);
 		// LLVM aligns a vector to its size, but Odin caps at max_simd_align (lb_alignof);
 		// listing wider vectors with the capped ABI alignment makes LLVM's defaults (load/store, sret) claim that
 		gbString layout = gb_string_make(heap_allocator(), layout_string);
@@ -5089,16 +6190,15 @@ gb_internal bool lb_generate_code(lbGenerator *gen, CodeGenGlobalPlan const &pla
 			// v<bits>:<abi>:<preferred>; the preferred alignment stays natural (for LLVM's own stack slots)
 			layout = gb_string_append_fmt(layout, "-v%lld:%lld:%lld", cast(long long)bits, cast(long long)cap_bits, cast(long long)(8*next_pow2(bits/8)));
 		}
-		LLVMSetDataLayout(m->mod, layout);
+		gen->data_layout_string = alloc_cstring(permanent_allocator(), make_string(cast(u8 *)layout, gb_string_length(layout)));
 		gb_string_free(layout);
+	}
 
-	#if LLVM_VERSION_MAJOR >= 18
-		if (build_context.fast_isel) {
-			LLVMSetTargetMachineFastISel(m->target_machine, true);
+	for (auto const &entry : gen->modules) {
+		lbModule *m = entry.value;
+		if (m->mod != nullptr) {
+			LLVMSetDataLayout(m->mod, gen->data_layout_string);
 		}
-	#endif
-
-		array_add(&target_machines, target_machine);
 	}
 
 	for (auto const &entry : gen->modules) {
@@ -5152,12 +6252,13 @@ gb_internal bool lb_generate_code(lbGenerator *gen, CodeGenGlobalPlan const &pla
 			LLVMBool split_debug_inlining = build_context.build_mode == BuildMode_Assembly;
 			LLVMBool debug_info_for_profiling = false;
 
+			LLVMDWARFEmissionKind emission_kind = build_context.debug_line_tables_only ? LLVMDWARFEmissionLineTablesOnly : LLVMDWARFEmissionFull;
 			m->debug_compile_unit = LLVMDIBuilderCreateCompileUnit(m->debug_builder, LLVMDWARFSourceLanguageC99,
 				init_file_metadata,
 				producer, gb_string_length(producer),
 				is_optimized, "", 0,
 				1, split_name, gb_string_length(split_name),
-				LLVMDWARFEmissionFull,
+				emission_kind,
 				0, split_debug_inlining,
 				debug_info_for_profiling,
 				"", 0, // sys_root
@@ -5379,7 +6480,7 @@ gb_internal bool lb_generate_code(lbGenerator *gen, CodeGenGlobalPlan const &pla
 		}
 	}
 
-	if (build_context.ODIN_DEBUG) {
+	if (build_context.ODIN_DEBUG && !build_context.debug_line_tables_only) {
 		// NOTE(bill): gdb runs the pretty printers of `base/runtime/odin_debugger.py` from the `.debug_gdb_scripts` section of an ELF binary,
 		// once the user trusts its directory; lldb reads no such section.
 		// The section is written in assembly, as a global cannot be made a section that is never loaded into memory,
@@ -5415,7 +6516,7 @@ gb_internal bool lb_generate_code(lbGenerator *gen, CodeGenGlobalPlan const &pla
 		}
 
 		// Custom `.raddbg` section for its debugger
-		if (build_context.metrics.os == TargetOs_windows) {
+		if (build_context.metrics.os == TargetOs_windows && !build_context.debug_line_tables_only) {
 			lbModule *m = default_module;
 			LLVMModuleRef mod = m->mod;
 			LLVMContextRef ctx = m->ctx;
@@ -5495,7 +6596,7 @@ gb_internal bool lb_generate_code(lbGenerator *gen, CodeGenGlobalPlan const &pla
 		lb_debug_info_complete_types_and_finalize(gen, do_threading);
 
 		// Custom `.raddbg` section for its debugger
-		if (build_context.metrics.os == TargetOs_windows) {
+		if (build_context.metrics.os == TargetOs_windows && !build_context.debug_line_tables_only) {
 			lbModule *m = default_module;
 			LLVMModuleRef mod = m->mod;
 			LLVMContextRef ctx = m->ctx;
@@ -5630,6 +6731,12 @@ gb_internal bool lb_generate_code(lbGenerator *gen, CodeGenGlobalPlan const &pla
 	TIME_SECTION("LLVM Function Pass");
 	lb_llvm_function_passes(gen, do_threading);
 
+	// Correct cross-module linkage before removing unused internal definitions and
+	// before pre-pass object caching/module passes so cross-module globals/procs
+	// (including those referenced by pre-IR-cached modules) keep external/weak linkage.
+	TIME_SECTION("LLVM Correct Entity Linkage");
+	lb_correct_entity_linkage(gen);
+
 	TIME_SECTION("LLVM Remove Unused Functions and Globals");
 	lb_remove_unused_functions_and_globals(gen);
 
@@ -5637,11 +6744,6 @@ gb_internal bool lb_generate_code(lbGenerator *gen, CodeGenGlobalPlan const &pla
 	if (build_context.warn_excessive_inlining) {
 		lb_snapshot_force_inline_call_counts(gen);
 	}
-
-	// Correct cross-module linkage before pre-pass object caching and module passes
-	// so pre-pass IR hashes capture final linkage and cached modules stay exact.
-	TIME_SECTION("LLVM Correct Entity Linkage");
-	lb_correct_entity_linkage(gen);
 
 	TIME_SECTION("Release Frontend and Codegen Memory");
 	lb_release_frontend_and_codegen_memory(gen);
