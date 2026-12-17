@@ -167,7 +167,7 @@ struct TypeStruct {
 	bool            pending_using_closed;
 
 	bool            is_polymorphic;
-	bool            are_offsets_set             : 1;
+	bool            are_offsets_set;
 	bool            is_packed                   : 1;
 	bool            is_raw_union                : 1;
 	bool            is_no_copy                  : 1;
@@ -5148,7 +5148,15 @@ gb_internal i64 type_size_of(Type *t) {
 		{
 			// MUTEX_GUARD(&g_type_mutex);
 			size = type_size_of_internal(t, &path);
-			t->cached_size.store(size);
+			bool can_cache = true;
+			if (t->kind == Type_Struct && t->Struct.fields_wait_signal.futex.load() == 0) {
+				can_cache = false;
+			} else if (t->kind == Type_Union && t->Union.variants_wait_signal.futex.load() == 0) {
+				can_cache = false;
+			}
+			if (can_cache) {
+				t->cached_size.store(size);
+			}
 		}
 		type_path_free(&path);
 		return size;
@@ -5168,12 +5176,22 @@ gb_internal i64 type_align_of(Type *t) {
 
 	TypePath path{};
 	type_path_init(&path);
+	i64 align = 1;
 	{
 		// MUTEX_GUARD(&g_type_mutex);
-		t->cached_align.store(type_align_of_internal(t, &path));
+		align = type_align_of_internal(t, &path);
+		bool can_cache = true;
+		if (t->kind == Type_Struct && t->Struct.fields_wait_signal.futex.load() == 0) {
+			can_cache = false;
+		} else if (t->kind == Type_Union && t->Union.variants_wait_signal.futex.load() == 0) {
+			can_cache = false;
+		}
+		if (can_cache) {
+			t->cached_align.store(align);
+		}
 	}
 	type_path_free(&path);
-	return t->cached_align.load();
+	return align;
 }
 
 
@@ -5212,14 +5230,20 @@ gb_internal bool type_path_struct_is_incomplete(TypePath *path, Type *t) {
 }
 
 gb_internal void wait_for_struct_fields(Type *t) {
-	if (t->Struct.polymorphic_parent != nullptr) {
-		wait_for_record_signal(&t->Struct.fields_wait_signal, &t->Struct.checking_thread);
+	if (t->Struct.fields_wait_signal.futex.load() == 0) {
+		i32 owner = t->Struct.checking_thread.load();
+		if (t->Struct.polymorphic_parent != nullptr || owner != 0) {
+			thread_wait_for_owner(&t->Struct.fields_wait_signal.futex, 0, owner);
+		}
 	}
 }
 
 gb_internal void wait_for_union_variants(Type *t) {
-	if (t->Union.polymorphic_parent != nullptr) {
-		wait_for_record_signal(&t->Union.variants_wait_signal, &t->Union.checking_thread);
+	if (t->Union.variants_wait_signal.futex.load() == 0) {
+		i32 owner = t->Union.checking_thread.load();
+		if (t->Union.polymorphic_parent != nullptr || owner != 0) {
+			thread_wait_for_owner(&t->Union.variants_wait_signal.futex, 0, owner);
+		}
 	}
 }
 
@@ -5514,7 +5538,7 @@ gb_internal bool type_set_offsets(Type *t) {
 			}
 			t->Struct.offsets = type_set_offsets_of(t->Struct.fields, t->Struct.is_packed, t->Struct.is_raw_union, t->Struct.custom_min_field_align, t->Struct.custom_max_field_align, soa_column_count);
 			t->Struct.are_offsets_being_processed.store(false);
-			t->Struct.are_offsets_set = !struct_fields_are_being_checked_here(t);
+			t->Struct.are_offsets_set = t->Struct.fields_wait_signal.futex.load() != 0;
 		}
 		return true;
 	} else if (is_type_tuple(t)) {
