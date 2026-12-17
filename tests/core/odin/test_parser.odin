@@ -862,3 +862,67 @@ main :: proc() {
 	parser.parse_file(&q, &bad)
 	testing.expect_value(t, bad.syntax_error_count, 2)
 }
+
+@test
+test_parse_with_stmt :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+
+	file := ast.File{
+		fullpath = "with.odin",
+		src = `
+package main
+
+main :: proc() {
+	with guard() {}
+	with x := guard_val() {}
+	y: int
+	with y = guard_val() {}
+	lbl: with guard() {
+		break lbl
+	}
+	with guard()
+	{
+	}
+	with inline_guard()
+	with z := inline_val()
+}
+`,
+	}
+
+	p := parser.default_parser()
+	p.err = proc(pos: tokenizer.Pos, format: string, args: ..any) {
+		message := fmt.tprintf(format, ..args)
+		log.errorf("%s(%d:%d): %s", pos.file, pos.line, pos.column, message)
+	}
+
+	ok := parser.parse_file(&p, &file)
+	testing.expect(t, ok, "bad parse")
+	testing.expect_value(t, file.syntax_error_count, 0)
+
+	proc_lit := file.decls[0].derived.(^ast.Value_Decl).values[0].derived.(^ast.Proc_Lit)
+	stmts := proc_lit.body.derived.(^ast.Block_Stmt).stmts
+	testing.expect_value(t, len(stmts), 8)
+	testing.expect(t, stmts[0].derived_stmt.(^ast.With_Stmt).body != nil)
+	testing.expect(t, stmts[1].derived_stmt.(^ast.With_Stmt).body != nil)
+	testing.expect(t, stmts[3].derived_stmt.(^ast.With_Stmt).body != nil)
+	testing.expect(t, stmts[4].derived_stmt.(^ast.With_Stmt).label != nil)
+	testing.expect(t, stmts[5].derived_stmt.(^ast.With_Stmt).body != nil)
+	testing.expect(t, stmts[6].derived_stmt.(^ast.With_Stmt).body == nil)
+	testing.expect(t, stmts[7].derived_stmt.(^ast.With_Stmt).body == nil)
+
+	// File-scope with must report an error and advance without looping.
+	bad := ast.File{
+		fullpath = "with_bad.odin",
+		src = `
+package main
+
+with guard() {}
+after :: proc() {}
+`,
+	}
+	q := parser.default_parser()
+	q.err = proc(pos: tokenizer.Pos, format: string, args: ..any) {}
+	parser.parse_file(&q, &bad)
+	testing.expect(t, bad.syntax_error_count > 0, "file-scope with should error")
+}

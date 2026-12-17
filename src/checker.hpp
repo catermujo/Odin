@@ -983,6 +983,7 @@ struct CheckerContext {
 	Ast *assignment_lhs_hint;
 	Ast *asm_template_hint;
 	Ast *call_proc_hint; // the callee of the call being checked
+	Ast *with_opener_call; // the direct call opened by an enclosing 'with' statement
 
 	PolyProcDepCapture *poly_dep_capture;
 };

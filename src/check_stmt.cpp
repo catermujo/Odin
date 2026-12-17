@@ -184,6 +184,8 @@ gb_internal bool stmt_stops_defer_search(Ast *stmt) {
 	case Ast_TypeSwitchStmt:
 	case Ast_BranchStmt:
 		return true;
+	case Ast_WithStmt:
+		return stmt->WithStmt.body != nullptr || stmt_stops_defer_search(stmt->WithStmt.opener);
 	case Ast_ExprStmt:
 		return expr_has_or_exit(stmt->ExprStmt.expr);
 	case Ast_AssignStmt:
@@ -339,6 +341,8 @@ gb_internal bool check_has_break_expr_list(Slice<Ast *> const &exprs, String con
 	return false;
 }
 
+String label_string(Ast *node);
+
 gb_internal bool check_has_break(Ast *stmt, String const &label, bool implicit) {
 	switch (stmt->kind) {
 	case Ast_BranchStmt:
@@ -355,6 +359,18 @@ gb_internal bool check_has_break(Ast *stmt, String const &label, bool implicit) 
 
 	case Ast_DeferStmt:
 		return check_has_break(stmt->DeferStmt.stmt, label, implicit);
+
+	case Ast_WithStmt:
+		if (stmt->WithStmt.body == nullptr) {
+			return false;
+		}
+		if (stmt->WithStmt.label == nullptr) {
+			return check_has_break(stmt->WithStmt.body, label, implicit);
+		}
+		if (label_string(stmt->WithStmt.label) == label) {
+			return check_has_break(stmt->WithStmt.body, label, false);
+		}
+		break;
 
 	case Ast_BlockStmt:
 		return check_has_break_list(stmt->BlockStmt.stmts, label, implicit);
@@ -489,6 +505,16 @@ gb_internal bool check_is_terminating(Ast *node, String const &label) {
 			    return true;
 		    }
 		}
+	case_end;
+
+	case_ast_node(ws, WithStmt, node);
+		if (ws->body != nullptr) {
+			if (ws->label != nullptr && check_has_break(ws->body, label_string(ws->label), false)) {
+				return false;
+			}
+			return check_is_terminating(ws->body, label);
+		}
+		return false;
 	case_end;
 
 	case_ast_node(ws, WhenStmt, node);
@@ -2077,6 +2103,7 @@ gb_internal void check_block_stmt_for_errors(CheckerContext *ctx, Ast *body)  {
 		if (bs->scope->parent->node != nullptr) {
 			switch (bs->scope->parent->node->kind) {
 			case Ast_IfStmt:
+			case Ast_WithStmt:
 			case Ast_ForStmt:
 			case Ast_RangeStmt:
 			case Ast_SwitchStmt:
@@ -2992,6 +3019,67 @@ gb_internal void check_if_stmt(CheckerContext *ctx, Ast *node, u32 mod_flags) {
 	check_close_scope(ctx);
 }
 
+gb_internal Ast *with_opener_call(Ast *stmt) {
+	if (stmt == nullptr) {
+		return nullptr;
+	}
+	Ast *expr = nullptr;
+	switch (stmt->kind) {
+	case Ast_ExprStmt:
+		expr = stmt->ExprStmt.expr;
+		break;
+	case Ast_AssignStmt:
+		if (stmt->AssignStmt.rhs.count == 1) {
+			expr = stmt->AssignStmt.rhs[0];
+		}
+		break;
+	case Ast_ValueDecl:
+		if (stmt->ValueDecl.values.count == 1) {
+			expr = stmt->ValueDecl.values[0];
+		}
+		break;
+	}
+	expr = unparen_expr(expr);
+	return expr != nullptr && expr->kind == Ast_CallExpr ? expr : nullptr;
+}
+
+gb_internal void check_with_stmt(CheckerContext *ctx, Ast *node, u32 mod_flags) {
+	ast_node(ws, WithStmt, node);
+	bool has_body = ws->body != nullptr;
+	if (has_body) {
+		check_open_scope(ctx, node);
+		check_label(ctx, ws->label, node);
+	} else if (ws->label != nullptr) {
+		error(ws->label, "A 'with' statement without a block body cannot have a label");
+	}
+
+	Ast *opener_call = with_opener_call(ws->opener);
+	if (opener_call == nullptr) {
+		error(ws->opener, "A 'with' statement expects a direct '@(deferred_*)' procedure call, or a declaration/assignment whose right-hand side is one");
+	} else {
+		Ast *prev_opener_call = ctx->with_opener_call;
+		ctx->with_opener_call = opener_call;
+		check_stmt(ctx, ws->opener, 0);
+		ctx->with_opener_call = prev_opener_call;
+
+		Entity *entity = entity_of_node(opener_call->CallExpr.proc);
+		if (entity == nullptr ||
+		    entity->kind != Entity_Procedure ||
+		    !entity_has_deferred_procedure(entity)) {
+			error(opener_call, "A 'with' statement requires a procedure with a '@(deferred_*)' attribute");
+		}
+	}
+
+	if (has_body) {
+		if (ws->body->kind != Ast_BlockStmt) {
+			error(ws->body, "A 'with' statement requires a block body");
+		} else {
+			check_stmt(ctx, ws->body, mod_flags);
+		}
+		check_close_scope(ctx);
+	}
+}
+
 // returning stack memory made by the returned expression itself, where the escape analysis is disabled
 gb_internal void check_unsafe_return(Operand const &o, Type *type, Ast *expr) {
 	auto const unsafe_return_error = [](Operand const &o, char const *msg, Type *extra_type=nullptr) {
@@ -3233,6 +3321,10 @@ gb_internal void check_stmt_internal(CheckerContext *ctx, Ast *node, u32 flags) 
 		check_if_stmt(ctx, node, mod_flags);
 	case_end;
 
+	case_ast_node(ws, WithStmt, node);
+		check_with_stmt(ctx, node, mod_flags);
+	case_end;
+
 	case_ast_node(ws, WhenStmt, node);
 		check_when_stmt(ctx, ws, flags);
 	case_end;
@@ -3374,6 +3466,7 @@ gb_internal void check_stmt_internal(CheckerContext *ctx, Ast *node, u32 flags) 
 			switch (parent->kind) {
 			case Ast_BlockStmt:
 			case Ast_IfStmt:
+			case Ast_WithStmt:
 			case Ast_SwitchStmt:
 			case Ast_TypeSwitchStmt:
 				if (token.kind != Token_break) {
