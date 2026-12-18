@@ -181,7 +181,6 @@ gb_internal void override_entity_in_scope(Entity *original_entity, Entity *new_e
 	scope_map_replace(&found_scope->elements, original_intern, hash, new_entity);
 	rw_mutex_unlock(&found_scope->mutex);
 
-	original_entity->flags |= EntityFlag_Overridden;
 	original_entity->type = new_entity->type;
 	original_entity->kind = new_entity->kind;
 	original_entity->decl_info = new_entity->decl_info;
@@ -199,6 +198,11 @@ gb_internal void override_entity_in_scope(Entity *original_entity, Entity *new_e
 	isize offset = cast(u8 *)&original_entity->Dummy.start - cast(u8 *)original_entity;
 	isize size = gb_size_of(*original_entity) - offset;
 	gb_memmove(cast(u8 *)original_entity + offset, cast(u8 *)new_entity + offset, size);
+
+	// NOTE: set last, as another thread may have found the original in the scope before it was replaced: one that
+	// sees the flag follows `aliased_of` and expects the kind of what it aliases (see `check_ident`), and the atomic
+	// update publishes those with it
+	original_entity->flags |= EntityFlag_Overridden;
 }
 
 gb_internal bool entity_declares_polymorphic_record(Entity *e) {
