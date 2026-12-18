@@ -36,6 +36,18 @@ gb_internal String lb_debug_type_name(gbAllocator allocator, Type *type) {
 	return lb_debug_bounded_type_name(allocator, type_to_canonical_string(allocator, type));
 }
 
+gb_internal Type *lb_debug_codeview_enum_type(Type *type) {
+	if (build_context.metrics.os == TargetOs_windows && type->kind == Type_Enum && type->Enum.fields.count != 0) {
+		// The enumerators belong to the declared enum. Use that definition when the checker
+		// reaches its underlying type too, so CodeView emits the field list once.
+		Type *declared_type = type->Enum.fields[0]->type;
+		if (declared_type->kind == Type_Named && base_type(declared_type) == type) {
+			return declared_type;
+		}
+	}
+	return type;
+}
+
 #if LLVM_VERSION_MAJOR >= 22
 gb_internal void lb_debug_checksum_hex(u8 *hex, u8 const *digest) {
 	for (isize i = 0; i < 16; i++) {
@@ -1546,6 +1558,7 @@ gb_internal lbModule *lb_debug_type_owner(lbGenerator *gen, Type *type, Type *bt
 
 gb_internal LLVMMetadataRef lb_debug_type(lbModule *m, Type *type) {
 	GB_ASSERT(type != nullptr);
+	type = lb_debug_codeview_enum_type(type);
 
 	MUTEX_GUARD(&m->debug_values_mutex);
 

@@ -20,8 +20,10 @@ class DebugTypeAnchorTests(unittest.TestCase):
             f"        entry_{i:04}_representative_vulkan_extension_value_ = {1_000_000_000 + i},"
             for i in range(1499)
         )
+        named_enumerators = enumerators.replace("entry_", "tag_")
         source = (
-            f"package main\n\n{records}\n\nPayload :: struct {{\n{fields}\n"
+            f"package main\n\n{records}\n\nTag :: enum i32 {{\n{named_enumerators}\n}}\n"
+            f"Payload :: struct {{\n{fields}\n    tag: Tag,\n"
             f"    selection: enum i32 {{\n{enumerators}\n    }},\n}}\n\n"
             "inspect :: #force_no_inline proc(value: ^Payload) { assert(value != nil) }\n"
             "main :: proc() { value: Payload; inspect(&value) }\n"
@@ -35,7 +37,7 @@ class DebugTypeAnchorTests(unittest.TestCase):
             env = {**os.environ, "ODIN_OBJECT_CACHE": "1"}
             command = [
                 str(compiler), "build", str(input_path), "-file", "-debug",
-                "-use-separate-modules", "-thread-count:1", f"-out:{executable}",
+                "-use-separate-modules", "-thread-count:2", f"-out:{executable}",
             ]
             anchor = re.compile(rb"__\$debug_types\$\d+\$\d+\x00")
             shortened_type = re.compile(rb"__\$type\$[0-9a-f]{32}\x00")
