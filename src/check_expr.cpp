@@ -7101,6 +7101,16 @@ gb_internal ExactValue constant_zero_value_if_omitted(ExactValue value, Type *ty
 	return value;
 }
 
+gb_internal bool compound_lit_has_only_field_values(Ast *node) {
+	ast_node(cl, CompoundLit, node);
+	for (Ast *elem : cl->elems) {
+		if (elem->kind != Ast_FieldValue) {
+			return false;
+		}
+	}
+	return true;
+}
+
 gb_internal ExactValue get_constant_field(CheckerContext *c, Operand const *operand, Selection sel, bool *success_) {
 	if (operand->mode != Addressing_Constant) {
 		if (success_) *success_ = false;
@@ -7121,15 +7131,14 @@ gb_internal ExactValue get_constant_field(CheckerContext *c, Operand const *oper
 	ExactValue value = operand->value;
 	// NOTE: the field values are looked up in the literal's own type, so only when the selection is of that type,
 	// not e.g. of `A` for `B_AS_A : A : B{...}` where `B` has `using u: A`; and a field not named in the literal is
-	// left to the general path below, which knows omitted and nameless `using` fields
+	// left to the general path below, which knows omitted and nameless `using` fields; as does a literal that also
+	// has positional values, which is invalid and must not give a constant
 	if (sel.index.count > 1 && value.kind == ExactValue_Compound &&
 	    value.value_compound->kind == Ast_CompoundLit &&
-	    are_types_identical(value.value_compound->tav.type, operand->type)) {
+	    are_types_identical(value.value_compound->tav.type, operand->type) &&
+	    compound_lit_has_only_field_values(value.value_compound)) {
 		ast_node(cl, CompoundLit, value.value_compound);
 		for (Ast *elem : cl->elems) {
-			if (elem->kind != Ast_FieldValue) {
-				continue;
-			}
 			ast_node(fv, FieldValue, elem);
 			Selection field_sel = lookup_field(value.value_compound->tav.type, fv->field->Ident.interned, false);
 			if (field_sel.index.count == sel.index.count) {
