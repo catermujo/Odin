@@ -9,6 +9,7 @@ FILE_SCOPE_ONLY :: 99
 @(test)
 defined_imported_selectors :: proc(t: ^testing.T) {
 	local_only := 1
+	_ = local_only // `#defined` does not count as a use, which -vet requires
 	testing.expect(t, #defined(local_only))
 	testing.expect(t, !#defined(absent_local))
 	testing.expect(t, #defined(fixture.imported_proc))
