@@ -5174,9 +5174,15 @@ gb_internal lbValue lb_build_builtin_proc(lbProcedure *p, Ast *expr, TypeAndValu
 			LLVMValueRef env = LLVMBuildExtractValue(p->builder, x.value, 1, "");
 
 			Type *env_type = ct->Proc.env_type;
-			if (env_type == nullptr || type_size_of(env_type) == 0) {
+			if (env_type == nullptr) {
 				// No captured environment: nothing to clone, the value is already self-contained.
 				return x;
+			}
+			if (type_size_of(env_type) == 0) {
+				// NOTE: nothing is read through an empty environment, so leave none rather than the creating frame's,
+				// which `closure_free` could not tell from one of its allocator
+				LLVMValueRef out = LLVMBuildInsertValue(p->builder, x.value, LLVMConstNull(i8ptr), 1, "");
+				return lbValue{out, x.type};
 			}
 
 			i64 sz = type_size_of(env_type);
@@ -5210,8 +5216,11 @@ gb_internal lbValue lb_build_builtin_proc(lbProcedure *p, Ast *expr, TypeAndValu
 			Type *ct = base_type(x.type);
 			LLVMValueRef env = LLVMBuildExtractValue(p->builder, x.value, 1, "");
 
+			// NOTE: only the type of a lambda literal has an `env_type`; that of a variable or parameter holding a closure
+			// does not, e.g. `c := make_counter(0)`, so the environment is freed unless the type knows it to be empty.
+			// `closure_clone` leaves one from the allocator or none, and `mem_free` ignores none.
 			Type *env_type = ct->Proc.env_type;
-			if (env_type != nullptr && type_size_of(env_type) != 0) {
+			if (env_type == nullptr || type_size_of(env_type) != 0) {
 				lbValue allocator = lb_emit_conv(p, lb_build_expr(p, ce->args[1]), t_allocator);
 				auto args = array_make<lbValue>(permanent_allocator(), 0, 3);
 				array_add(&args, lbValue{LLVMBuildPointerCast(p->builder, env, LLVMPointerType(LLVMInt8TypeInContext(p->module->ctx), 0), ""), t_rawptr});
