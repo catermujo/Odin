@@ -465,11 +465,14 @@ test_respond_file_content_type_with_curl :: proc(t: ^testing.T) {
 		prefix:     string,
 		location:   string,
 	}
+	// the server reads README.md from the repository root at run time; compare with its start as built, not a copy
+	readme_head := #load("../../../../README.md", string)
+	readme_head = readme_head[:min(len(readme_head), 24)]
 	specs := [?]Case_Spec{
-		{"readme",            "/readme",                                   200, true,  "text/markdown; charset=utf-8", `<p align="center">`,         ""},
-		{"override",          "/override",                                 200, true,  "application/custom",           `<p align="center">`,         ""},
+		{"readme",            "/readme",                                   200, true,  "text/markdown; charset=utf-8", readme_head,                 ""},
+		{"override",          "/override",                                 200, true,  "application/custom",           readme_head,                 ""},
 		{"license",           "/license",                                  200, false, "",                             "",                          ""},
-		{"via_file",          "/file",                                     200, true,  "text/markdown; charset=utf-8", `<p align="center">`,         ""},
+		{"via_file",          "/file",                                     200, true,  "text/markdown; charset=utf-8", readme_head,                 ""},
 		{"content",           "/content",                                  200, true,  "application/json",             `{"ok":true}`,               ""},
 		{"dir_file",          "/static/server.odin",                       200, false, "",                             "#+vet explicit-allocators", ""},
 		{"dir_escape",        "/static/%2e%2e/%2e%2e/%2e%2e/LICENSE",      404, false, "",                             "",                          ""},
