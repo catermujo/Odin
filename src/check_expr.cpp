@@ -2456,7 +2456,11 @@ gb_internal Entity *resolve_alias_entity(CheckerContext *c, Entity *e, Type *nam
 	EntityState state = e->state.load();
 	if (e->kind == Entity_Constant && state == EntityState_Unresolved) {
 		check_entity_decl(c, e, nullptr, named_type);
-	} else if (state == EntityState_InProgress) {
+	} else if (state != EntityState_Resolved) {
+		// NOTE: the kind is read after the state, and a constant stops being one once another thread resolving it
+		// finds what it aliases, so one seen unresolved and no longer a constant is in progress on that thread:
+		// wait for it as for one seen in progress, or the alias below may not be followed yet. With nobody
+		// checking it, this returns at once.
 		wait_for_entity(e);
 	}
 	while ((e->flags & EntityFlag_Overridden) && e->aliased_of != nullptr) {
