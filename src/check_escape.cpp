@@ -3571,15 +3571,58 @@ gb_internal bool escape_is_runtime_container_mutator(Entity *e, bool *takes_valu
 	return false;
 }
 
-gb_internal void escape_invalidate_container(EscapeAnalysis *ea, EscapeValue const &container_ptr, Ast *site) {
+gb_internal void escape_outer_location(Ast *lhs, EscapeLocation *loc);
+
+// the container a mutator is given, `x` of `&x` or of `x` when it takes the container itself, else null
+gb_internal Ast *escape_container_of_arg(Ast *arg0, bool takes_value) {
+	arg0 = unparen_expr(arg0);
+	if (takes_value) {
+		return arg0;
+	}
+	if (arg0->kind == Ast_UnaryExpr && arg0->UnaryExpr.op.kind == Token_And) {
+		return unparen_expr(arg0->UnaryExpr.expr);
+	}
+	return nullptr;
+}
+
+// The local pointer whose pointee owns `container`, as in `&p.items` or `p.a.b.items`: its own value is not in the
+// buffer the call can move, since what it points to holds that buffer, so it stays valid. A path with more than the one
+// load through `p`, e.g. `&p.next.items` or `&p.list[0].items`, may reach a buffer that holds what `p` points to.
+gb_internal Entity *escape_container_owner(Ast *container) {
+	if (container == nullptr) {
+		return nullptr;
+	}
+	EscapeLocation loc = {};
+	escape_outer_location(container, &loc);
+	if (loc.root == nullptr || loc.root->kind != Entity_Variable || (loc.root->flags & EntityFlag_Field) != 0 ||
+	    loc.path.count < 2 || loc.path[0].kind != EscapeStep_Deref) {
+		return nullptr;
+	}
+	for (isize i = 1; i < loc.path.count; i++) {
+		if (loc.path[i].kind == EscapeStep_Deref) {
+			return nullptr;
+		}
+	}
+	return loc.root;
+}
+
+// `container` is the container itself when it is known, e.g. `p.items` of `append(&p.items, x)`, else null
+gb_internal void escape_invalidate_container(EscapeAnalysis *ea, EscapeValue const &container_ptr, Ast *site, Ast *container) {
 	if (!ea->has_owned_ref || ea->state.facts.count == 0) {
 		return;
 	}
+	// NOTE: when a variable is first the owner and then an element, e.g. `curr = &curr.children[i]` in a loop that
+	// walks down a tree, its value is either, and a mutation through it as the owner would otherwise mark its own
+	// value as the element it may have been, which it cannot be at that moment
+	Entity *owner = escape_container_owner(container);
 	for (EscapeValueFact const &cf : container_ptr) {
 		EscapeOrigin const &co = cf.origin;
 		if (co.kind == EscapeOrigin_Local || co.kind == EscapeOrigin_Temp || co.kind == EscapeOrigin_Owned) {
 			EscapePath prefix = escape_path_concat(co.path, escape_path_of(EscapeStep_AnyElement));
 			for (EscapeFact &f : ea->state.facts) {
+				if (owner != nullptr && f.obj.entity == owner && f.obj.temp == nullptr && f.path.count == 0) {
+					continue;
+				}
 				if (f.origin.kind == EscapeOrigin_Owned &&
 				    escape_eq(f.origin.obj, co.obj) &&
 				    escape_path_has_prefix(f.origin.path, prefix)) {
@@ -3590,6 +3633,9 @@ gb_internal void escape_invalidate_container(EscapeAnalysis *ea, EscapeValue con
 			}
 		} else if (co.kind == EscapeOrigin_Param) {
 			for (EscapeFact &f : ea->state.facts) {
+				if (owner != nullptr && f.obj.entity == owner && f.obj.temp == nullptr && f.path.count == 0) {
+					continue;
+				}
 				if (f.origin.kind == EscapeOrigin_ParamLoad &&
 				    escape_eq(f.origin.obj, co.obj) &&
 				    (co.path.count > 0 ? escape_path_has_prefix(f.origin.path, co.path) : f.origin.path.count == 0)) {
@@ -3755,7 +3801,7 @@ gb_internal Array<EscapeValue> escape_call(EscapeAnalysis *ea, Ast *call) {
 		if (is_container_mutator && ce->args.count > 0) {
 			Ast *arg0 = ce->args[0]->kind == Ast_FieldValue ? ce->args[0]->FieldValue.value : ce->args[0];
 			EscapeValue cptr = container_takes_value ? escape_addr(ea, arg0) : escape_as_pointer(escape_expr(ea, arg0));
-			escape_invalidate_container(ea, cptr, call);
+			escape_invalidate_container(ea, cptr, call, escape_container_of_arg(arg0, container_takes_value));
 		}
 		if (is_temp_free_all) {
 			escape_invalidate_temp_alloc(ea, call);
@@ -3858,7 +3904,7 @@ gb_internal Array<EscapeValue> escape_call(EscapeAnalysis *ea, Ast *call) {
 	if (is_container_mutator && ce->args.count > 0) {
 		Ast *arg0 = ce->args[0]->kind == Ast_FieldValue ? ce->args[0]->FieldValue.value : ce->args[0];
 		EscapeValue cptr = container_takes_value ? escape_addr(ea, arg0) : escape_as_pointer(escape_expr(ea, arg0));
-		escape_invalidate_container(ea, cptr, call);
+		escape_invalidate_container(ea, cptr, call, escape_container_of_arg(arg0, container_takes_value));
 	}
 	if (is_temp_free_all) {
 		escape_invalidate_temp_alloc(ea, call);
@@ -4825,7 +4871,7 @@ gb_internal void escape_store(EscapeAnalysis *ea, Ast *lhs, EscapeValue const &v
 	if (ea->has_owned_ref && lhs->kind == Ast_IndexExpr) {
 		Type *bt = base_type(lhs->IndexExpr.expr->tav.type);
 		if (bt != nullptr && bt->kind == Type_Map) {
-			escape_invalidate_container(ea, escape_addr(ea, lhs->IndexExpr.expr), lhs);
+			escape_invalidate_container(ea, escape_addr(ea, lhs->IndexExpr.expr), lhs, lhs->IndexExpr.expr);
 		}
 	}
 	EscapeValue dst = escape_addr(ea, lhs);
@@ -5506,7 +5552,7 @@ gb_internal void escape_stmt(EscapeAnalysis *ea, Ast *node) {
 				if (lhs0 != nullptr && lhs0->kind == Ast_IndexExpr) {
 					Type *bt = base_type(lhs0->IndexExpr.expr->tav.type);
 					if (bt != nullptr && bt->kind == Type_Map) {
-						escape_invalidate_container(ea, escape_addr(ea, lhs0->IndexExpr.expr), lhs0);
+						escape_invalidate_container(ea, escape_addr(ea, lhs0->IndexExpr.expr), lhs0, lhs0->IndexExpr.expr);
 					}
 				}
 			}
@@ -5541,7 +5587,7 @@ gb_internal void escape_stmt(EscapeAnalysis *ea, Ast *node) {
 						if (lhs_i != nullptr && lhs_i->kind == Ast_IndexExpr) {
 							Type *bt = base_type(lhs_i->IndexExpr.expr->tav.type);
 							if (bt != nullptr && bt->kind == Type_Map) {
-								escape_invalidate_container(ea, escape_addr(ea, lhs_i->IndexExpr.expr), lhs_i);
+								escape_invalidate_container(ea, escape_addr(ea, lhs_i->IndexExpr.expr), lhs_i, lhs_i->IndexExpr.expr);
 							}
 						}
 					}
