@@ -7278,12 +7278,17 @@ gb_internal Type *determine_swizzle_array_type(Type *original_type, Type *type_h
 gb_internal bool is_entity_declared_for_selector(Entity *entity, Scope *import_scope, bool *allow_builtin) {
 	bool is_declared = entity != nullptr;
 	if (is_declared) {
-		if (entity->kind == Entity_Builtin) {
-			// NOTE(bill): Builtin's are in the universal scope which is part of every scopes hierarchy
-			// This means that we should just ignore the found result through it
-			*allow_builtin = entity->scope == import_scope ||
-			                 (entity->scope != builtin_pkg->scope && entity->scope != intrinsics_pkg->scope);
-		} else if ((entity->scope->flags&ScopeFlag_Global) == ScopeFlag_Global && (import_scope->flags&ScopeFlag_Global) == 0) {
+		// NOTE: decide `allow_builtin` from the scope alone, whatever the kind is now. The entity may not be resolved
+		// yet, and a constant that aliases a built-in (`floor :: intrinsics.simd_floor`) changes its kind from
+		// Entity_Constant to Entity_Builtin in `check_const_decl`, which another checker thread can run at the same
+		// moment. If this read sees the constant and the read in `is_entity_exported` sees the built-in, the entity
+		// is falsely reported as not exported. `allow_builtin` is only used for Entity_Builtin, so nothing else changes.
+		// NOTE(bill): Builtin's are in the universal scope which is part of every scopes hierarchy
+		// This means that we should just ignore the found result through it
+		*allow_builtin = entity->scope == import_scope ||
+		                 (entity->scope != builtin_pkg->scope && entity->scope != intrinsics_pkg->scope);
+		if (entity->kind != Entity_Builtin &&
+		    (entity->scope->flags&ScopeFlag_Global) == ScopeFlag_Global && (import_scope->flags&ScopeFlag_Global) == 0) {
 			is_declared = false;
 		}
 	}
