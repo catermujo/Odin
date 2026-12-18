@@ -6111,6 +6111,11 @@ gb_internal Ast *parse_with_stmt(AstFile *f) {
 		syntax_error(f->curr_token, "A 'with' statement requires a block body");
 		advance_token(f);
 		body = parse_stmt(f);
+	} else if (f->curr_token.kind == Token_Semicolon && f->curr_token.string == ";" &&
+	           peek_token(f).kind == Token_OpenBrace) {
+		// NOTE: an explicit `;` before a `{` is what keeps that block from being the body, so it is needed:
+		// neither -strict-style nor -vet-semicolon may report it, and stripping semicolons must keep it
+		advance_token(f);
 	} else {
 		expect_semicolon(f);
 	}
