@@ -6206,6 +6206,9 @@ gb_internal bool escape_range_snapshot_call(EscapeRangeSnapshot *s, Ast *proc) {
 	if (e->kind != Entity_Procedure) {
 		return false;
 	}
+	if ((e->flags & EntityFlag_Disabled) != 0) {
+		return true;
+	}
 	if (entity_has_deferred_procedure(e)) {
 		return false;
 	}

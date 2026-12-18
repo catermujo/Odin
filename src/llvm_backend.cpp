@@ -4909,14 +4909,20 @@ gb_internal void lb_generate_procedure(lbModule *m, lbProcedure *p) {
 
 		LLVMValueRef last = use_overlay_cache() ? LLVMGetLastGlobal(m->mod) : nullptr;
 		lbProcedure *helper = nullptr;
-		unsigned data_count = lb_no_alias_split_count(p);
-		if (data_count != 0) {
-			helper = lb_generate_no_alias_split(m, p, data_count);
-		} else {
+		if (p->entity != nullptr && (p->entity->flags & EntityFlag_Disabled) != 0) {
+			// Disabled procedures skip body checking; emit a no-op stub when their value is taken.
 			lb_begin_procedure_body(p);
-			lb_emit_wasm_export_startup(m, p);
-			lb_build_stmt(p, p->body);
 			lb_end_procedure_body(p);
+		} else {
+			unsigned data_count = lb_no_alias_split_count(p);
+			if (data_count != 0) {
+				helper = lb_generate_no_alias_split(m, p, data_count);
+			} else {
+				lb_begin_procedure_body(p);
+				lb_emit_wasm_export_startup(m, p);
+				lb_build_stmt(p, p->body);
+				lb_end_procedure_body(p);
+			}
 		}
 
 		if (profile != nullptr) {
