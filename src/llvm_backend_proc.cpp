@@ -342,7 +342,7 @@ gb_internal lbProcedure *lb_create_procedure(lbModule *m, Entity *entity, bool i
 			return nullptr;
 		}
 	}
-	if (!entity->Procedure.is_foreign) {
+	if (!entity->Procedure.is_foreign && (entity->flags & EntityFlag_Disabled) == 0) {
 		if ((entity->flags & EntityFlag_ProcBodyChecked) == 0) {
 			GB_PANIC("%.*s :: %s (was parapoly: %d %d)", LIT(entity->token.string), type_to_string(entity->type), is_type_polymorphic(entity->type, true), is_type_polymorphic(entity->type, false));
 		}
