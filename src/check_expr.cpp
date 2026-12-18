@@ -7475,10 +7475,17 @@ gb_internal Entity *check_selector(CheckerContext *c, Operand *operand, Ast *nod
 		add_entity_use(c, op_expr, e);
 		expr_entity = e;
 
-		if (e != nullptr && (e->kind == Entity_Procedure || e->kind == Entity_ProcGroup || e->kind == Entity_AsmTemplate) &&
+		// NOTE: a constant that aliases a procedure becomes one, and is replaced by it in its scope, as it is
+		// resolved, which another thread may be doing now; so whether it is a procedure is decided once it is
+		// resolved, else the same `alias.name` gets either this error or a later one depending on timing
+		Entity *resolved = e;
+		if (resolved != nullptr && resolved->kind != Entity_ImportName && resolved->state.load() != EntityState_Resolved) {
+			resolved = resolve_alias_entity(c, resolved, nullptr);
+		}
+		if (resolved != nullptr && (resolved->kind == Entity_Procedure || resolved->kind == Entity_ProcGroup || resolved->kind == Entity_AsmTemplate) &&
 		    selector->kind == Ast_Ident) {
 			gbString sel_str = expr_to_string(selector);
-			error(node, "'%s' is not declared by '%.*s'", sel_str, LIT(e->token.string));
+			error(node, "'%s' is not declared by '%.*s'", sel_str, LIT(resolved->token.string));
 			gb_string_free(sel_str);
 			operand->mode = Addressing_Invalid;
 			operand->expr = node;
