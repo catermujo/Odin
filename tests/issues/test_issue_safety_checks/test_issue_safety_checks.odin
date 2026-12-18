@@ -104,6 +104,51 @@ ok_len_after_invalidation :: proc() -> int {
 	return len(s)
 }
 
+Tree_Node :: struct {
+	name:     string,
+	children: [dynamic]Tree_Node,
+}
+
+// `curr` is the node that owns the array it grows, never an element of it, also once it walked down to one
+ok_tree_walk_append :: proc(root: ^Tree_Node, path: []string) {
+	curr := root
+	for name in path {
+		append(&curr.children, Tree_Node{name = name})
+		curr = &curr.children[len(curr.children)-1]
+	}
+}
+
+ok_tree_walk_search_inject :: proc(root: ^Tree_Node, path: []string) {
+	curr := root
+	outer: for name in path {
+		for &child in curr.children {
+			if child.name == name {
+				curr = &child
+				continue outer
+			}
+		}
+		inject_at(&curr.children, 0, Tree_Node{name = name})
+		curr = &curr.children[0]
+	}
+}
+
+ok_tree_walk_local_root :: proc() -> int {
+	root: Tree_Node
+	curr := &root
+	for _ in 0..<3 {
+		append(&curr.children, Tree_Node{})
+		curr = &curr.children[0]
+	}
+	return len(curr.children)
+}
+
+bad_tree_walk_sibling :: proc(root: ^Tree_Node) -> string {
+	append(&root.children, Tree_Node{})
+	first := &root.children[0]
+	append(&root.children, Tree_Node{})
+	return first.name // warning
+}
+
 // --- temp_allocator escape ---
 
 g_slice: []int
