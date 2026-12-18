@@ -3987,6 +3987,7 @@ gb_internal void lb_pre_ir_enqueue_debug_homed_types(lbGenerator *gen, PtrMap<Ty
 		if (type == nullptr || !is_type_typed(type) || is_type_polymorphic(type)) {
 			continue;
 		}
+		type = lb_debug_codeview_enum_type(type);
 		Type *record_bt = base_type(type);
 		bool is_record = false;
 		switch (record_bt->kind) {
