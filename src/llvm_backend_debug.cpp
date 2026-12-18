@@ -1748,6 +1748,9 @@ gb_internal void lb_add_debug_param_variable(lbProcedure *p, LLVMValueRef ptr, T
 
 
 gb_internal void lb_add_debug_context_variable(lbProcedure *p, lbAddr const &ctx) {
+	if (build_context.debug_line_tables_only) {
+		return;
+	}
 	if (!p->debug_info || !p->body) {
 		return;
 	}
@@ -1950,6 +1953,9 @@ gb_internal void lb_add_debug_info_for_global_constant_from_entity(lbGenerator *
 gb_internal void lb_add_debug_label(lbProcedure *p, Ast *label, lbBlock *target) {
 // NOTE(tf2spi): LLVM-C DILabel API used only existed for major versions 20+
 #if LLVM_VERSION_MAJOR >= 20
+	if (build_context.debug_line_tables_only) {
+		return;
+	}
 	if (p == nullptr || p->debug_info == nullptr) {
 		return;
 	}
