@@ -4209,6 +4209,16 @@ gb_internal Type *make_bool_array_like_type(Type *type) {
 gb_internal Operand make_operand_from_node(Ast *node);
 
 gb_internal bool is_comparison_constant(Operand *x, Operand *y) {
+	// NOTE: arrays, enumerated arrays, matrices and #simd vectors of constant types are compared by
+	// `are_constant_values_equal`, which takes an omitted element as zero and a broadcast as one value for all,
+	// so their two literals need not have the same shape, e.g. `[4]int{1 = 7} == [4]int{0, 7, 0, 0}`
+	i64 count = 0;
+	i64 index_offset = 0;
+	if (constant_aggregate_elem_type(x->type, &count, &index_offset) != nullptr &&
+	    constant_aggregate_elem_type(y->type, &count, &index_offset) != nullptr) {
+		return true;
+	}
+
 	bool x_compound = x->value.kind == ExactValue_Compound;
 	bool y_compound = y->value.kind == ExactValue_Compound;
 	if (x_compound || y_compound) {
