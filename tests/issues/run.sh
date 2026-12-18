@@ -140,7 +140,7 @@ else
 fi
 
 $ODIN check ../test_trigger_location_accept.odin -file $COMMON_CHECK -internal-ignore-panic
-if [[ $($ODIN check ../test_trigger_location_import_direct.odin -file $COMMON_CHECK -target:js_wasm32 2>&1 >/dev/null | grep -F -c "Triggered by import 'core:os'") -eq 1 ]]; then
+if [[ $($ODIN check ../test_trigger_location_import_direct.odin -file $COMMON_CHECK 2>&1 >/dev/null | grep -F -c "Triggered by import 'core:path'") -eq 1 ]]; then
 	echo "SUCCESSFUL 1/1"
 else
 	echo "SUCCESSFUL 0/1"
