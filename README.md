@@ -40,4 +40,6 @@ On macOS, run:
 ```
 
 Set `ODIN_OBJECT_CACHE=1` to reuse object files in separate-module builds on supported hosts.
-The Windows cache is disabled. See the files in `handoff/` for native platform tests.
+On Windows, CodeView uses compact names for exceptionally long generated type descriptions and splits large
+synthetic debug type records. These limits apply to debug metadata. The compiler retains the original enum members,
+types, and object cache.

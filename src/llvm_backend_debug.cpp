@@ -18,6 +18,24 @@ gb_internal void lb_set_llvm_metadata(lbModule *m, void *key, LLVMMetadataRef va
 	}
 }
 
+gb_internal String lb_debug_bounded_type_name(gbAllocator allocator, String name) {
+	// Canonical names of anonymous types can contain whole enum declarations. CodeView
+	// stores a name more than once in some records, so keep room for the rest of the record.
+	if (build_context.metrics.os != TargetOs_windows || name.len <= 4096) {
+		return name;
+	}
+	u64 low = gb_murmur64(name.text, name.len);
+	u64 high = gb_murmur64_seed(name.text, name.len, 0x9e3779b97f4a7c15ull);
+	char buffer[48];
+	gb_snprintf(buffer, gb_size_of(buffer), "__$type$%016llx%016llx",
+		cast(unsigned long long)low, cast(unsigned long long)high);
+	return copy_string(allocator, make_string_c(buffer));
+}
+
+gb_internal String lb_debug_type_name(gbAllocator allocator, Type *type) {
+	return lb_debug_bounded_type_name(allocator, type_to_canonical_string(allocator, type));
+}
+
 #if LLVM_VERSION_MAJOR >= 22
 // NOTE(bill): with the source's checksum, a debugger can tell when the file it shows is not the one that was compiled.
 // MD5 is the only kind a DWARF 5 line table holds, and it holds none unless every file has one.
@@ -940,7 +958,7 @@ gb_internal LLVMMetadataRef lb_debug_typeid_enum(lbModule *m) {
 	defer (array_free(&types));
 	for (TypeInfoPair const &tt : m->info->type_info_types_hash_map) {
 		if (tt.type != nullptr && tt.type != t_invalid) {
-			array_add(&types, lbDebugNamedType{type_to_canonical_string(temporary_allocator(), tt.type), tt.type});
+			array_add(&types, lbDebugNamedType{lb_debug_type_name(temporary_allocator(), tt.type), tt.type});
 		}
 	}
 	array_sort(types, lb_debug_named_type_cmp);
@@ -1204,17 +1222,17 @@ gb_internal LLVMMetadataRef lb_debug_type_internal(lbModule *m, Type *type) {
 		Type *bt = base_type(type->Map.debug_metadata_type);
 		GB_ASSERT(bt->kind == Type_Struct);
 
-		return lb_debug_struct(m, type, bt, type_to_canonical_string(temporary_allocator(), type), nullptr, nullptr, 0);
+		return lb_debug_struct(m, type, bt, lb_debug_type_name(temporary_allocator(), type), nullptr, nullptr, 0);
 	}
 
-	case Type_Struct:       return lb_debug_struct(       m, type, type, type_to_canonical_string(temporary_allocator(), type), nullptr, nullptr, 0);
-	case Type_Slice:        return lb_debug_slice(        m, type,       type_to_canonical_string(temporary_allocator(), type), nullptr, nullptr, 0);
-	case Type_DynamicArray: return lb_debug_dynamic_array(m, type,       type_to_canonical_string(temporary_allocator(), type), nullptr, nullptr, 0);
-	case Type_Union:        return lb_debug_union(        m, type,       type_to_canonical_string(temporary_allocator(), type), nullptr, nullptr, 0);
-	case Type_BitSet:       return lb_debug_bitset(       m, type,       type_to_canonical_string(temporary_allocator(), type), nullptr, nullptr, 0);
-	case Type_Enum:         return lb_debug_enum(         m, type,       type_to_canonical_string(temporary_allocator(), type), nullptr, nullptr, 0);
-	case Type_BitField:     return lb_debug_bitfield(     m, type,       type_to_canonical_string(temporary_allocator(), type), nullptr, nullptr, 0);
-	case Type_FixedCapacityDynamicArray: return lb_debug_fixed_capacity_dynamic_array(m, type, type_to_canonical_string(temporary_allocator(), type), nullptr, nullptr, 0);
+	case Type_Struct:       return lb_debug_struct(       m, type, type, lb_debug_type_name(temporary_allocator(), type), nullptr, nullptr, 0);
+	case Type_Slice:        return lb_debug_slice(        m, type,       lb_debug_type_name(temporary_allocator(), type), nullptr, nullptr, 0);
+	case Type_DynamicArray: return lb_debug_dynamic_array(m, type,       lb_debug_type_name(temporary_allocator(), type), nullptr, nullptr, 0);
+	case Type_Union:        return lb_debug_union(        m, type,       lb_debug_type_name(temporary_allocator(), type), nullptr, nullptr, 0);
+	case Type_BitSet:       return lb_debug_bitset(       m, type,       lb_debug_type_name(temporary_allocator(), type), nullptr, nullptr, 0);
+	case Type_Enum:         return lb_debug_enum(         m, type,       lb_debug_type_name(temporary_allocator(), type), nullptr, nullptr, 0);
+	case Type_BitField:     return lb_debug_bitfield(     m, type,       lb_debug_type_name(temporary_allocator(), type), nullptr, nullptr, 0);
+	case Type_FixedCapacityDynamicArray: return lb_debug_fixed_capacity_dynamic_array(m, type, lb_debug_type_name(temporary_allocator(), type), nullptr, nullptr, 0);
 
 	case Type_Tuple:
 		if (type->Tuple.variables.count == 1) {
@@ -1485,7 +1503,7 @@ gb_internal LLVMMetadataRef lb_debug_type(lbModule *m, Type *type) {
 			break;
 		}
 
-		String name = record_name;
+		String name = lb_debug_bounded_type_name(temporary_allocator(), record_name);
 		String identifier = name;
 		if (tag == DW_TAG_enumeration_type) {
 			identifier = {};
@@ -1533,7 +1551,7 @@ gb_internal LLVMMetadataRef lb_debug_type(lbModule *m, Type *type) {
 			line = cast(unsigned)e->token.pos.line;
 		}
 
-		String name = type_to_canonical_string(temporary_allocator(), type);
+		String name = lb_debug_type_name(temporary_allocator(), type);
 
 		Type *bt = base_type(type->Named.base);
 
@@ -2029,7 +2047,7 @@ gb_internal WORKER_TASK_PROC(lb_debug_define_homed_types_worker_proc) {
 		GB_ASSERT(ok);
 		String name = type_to_canonical_string(permanent_allocator(), type);
 		if (!string_set_update(&part->seen, name)) {
-			array_add(&part->homed, lbDebugNamedType{name, type});
+			array_add(&part->homed, lbDebugNamedType{lb_debug_bounded_type_name(permanent_allocator(), name), type});
 		}
 	}
 	gb_sort_array(part->homed.data+first, part->homed.count-first, lb_debug_named_type_cmp);
@@ -2039,22 +2057,23 @@ gb_internal WORKER_TASK_PROC(lb_debug_define_homed_types_worker_proc) {
 	return 0;
 }
 
-gb_internal WORKER_TASK_PROC(lb_debug_types_anchor_worker_proc) {
-	lbDebugTypesPart *part = cast(lbDebugTypesPart *)data;
-	lbModule *m = part->m;
-	if (part->homed.count == 0) {
-		return 0;
-	}
-	array_sort(part->homed, lb_debug_named_type_cmp);
+// Leave room below the CodeView record limit. LLVM can emit an anchor symbol that
+// references a continuation field list instead of its union when the fields spill.
+isize const LB_CODEVIEW_ANCHOR_FIELDS_LIMIT = 0xe000;
 
-	char anchor_name[32] = {};
-	isize anchor_name_len = gb_snprintf(anchor_name, gb_size_of(anchor_name), "__$debug_types$%d", m->split_part) - 1;
+gb_internal void lb_debug_emit_types_anchor(lbDebugTypesPart *part, isize first, isize end) {
+	lbModule *m = part->m;
+	char anchor_name[64] = {};
+	isize anchor_name_len = first == 0
+		? gb_snprintf(anchor_name, gb_size_of(anchor_name), "__$debug_types$%d", m->split_part) - 1
+		: gb_snprintf(anchor_name, gb_size_of(anchor_name), "__$debug_types$%d$%td", m->split_part, first) - 1;
 	LLVMMetadataRef file = lb_get_file_metadata(m, m->info->runtime_package->files[0]);
 	u32 ptr_bits = 8*cast(u32)build_context.ptr_size;
 
-	auto members = array_make<LLVMMetadataRef>(heap_allocator(), 0, part->homed.count);
+	auto members = array_make<LLVMMetadataRef>(heap_allocator(), 0, end-first);
 	defer (array_free(&members));
-	for (lbDebugNamedType const &h : part->homed) {
+	for (isize i = first; i < end; i++) {
+		lbDebugNamedType const &h = part->homed[i];
 		LLVMMetadataRef pointer = LLVMDIBuilderCreatePointerType(m->debug_builder, lb_debug_type(m, h.type), ptr_bits, ptr_bits, 0, nullptr, 0);
 		array_add(&members, LLVMDIBuilderCreateMemberType(m->debug_builder, file,
 			cast(char const *)h.name.text, h.name.len, file, 0,
@@ -2078,6 +2097,32 @@ gb_internal WORKER_TASK_PROC(lb_debug_types_anchor_worker_proc) {
 		LLVMDIBuilderCreateExpression(m->debug_builder, nullptr, 0), nullptr, ptr_bits
 	);
 	LLVMGlobalSetMetadata(global, 0, global_expr);
+}
+
+gb_internal WORKER_TASK_PROC(lb_debug_types_anchor_worker_proc) {
+	lbDebugTypesPart *part = cast(lbDebugTypesPart *)data;
+	if (part->homed.count == 0) {
+		return 0;
+	}
+	array_sort(part->homed, lb_debug_named_type_cmp);
+
+	if (build_context.metrics.os == TargetOs_windows) {
+		isize first = 0;
+		isize fields_size = 0;
+		for (isize i = 0; i < part->homed.count; i++) {
+			// An LF_MEMBER uses its name, leaf kind, attributes, type index, zero offset, and alignment.
+			isize member_size = part->homed[i].name.len + 16;
+			if (fields_size+member_size > LB_CODEVIEW_ANCHOR_FIELDS_LIMIT) {
+				lb_debug_emit_types_anchor(part, first, i);
+				first = i;
+				fields_size = 0;
+			}
+			fields_size += member_size;
+		}
+		lb_debug_emit_types_anchor(part, first, part->homed.count);
+	} else {
+		lb_debug_emit_types_anchor(part, 0, part->homed.count);
+	}
 	return 0;
 }
 
