@@ -13,7 +13,7 @@ This fork carries language extensions, correctness fixes, and platform support f
 - A lambda captures values or references. For example, `lambda[&x]() { x += 1 }` captures `x` by reference.
 - `#trigger_location` adds use and import locations to compile-time `#assert` and `#panic` diagnostics.
 - File-level `#+when` conditions can use package constants and imported constants.
-- A `#scope_exit` registers cleanup. Use `.explicit` with an enclosing `if`, `for`, or `with` scope. Use `.implicit` for the current scope.
+- A `with` statement calls a procedure that has a `@(deferred_*)` attribute (`deferred_none`, `deferred_in`, `deferred_out`, `deferred_in_out`, or the `_by_ptr` form of the last three), directly or as the right-hand side of a declaration or assignment such as `with f := open(path) { ... }`. Its deferred procedure runs when the statement's block ends. Without a block, it runs at the end of the enclosing scope, as a plain call would. `-vet-require-with` (or `#+vet require-with`) requires every call to such a procedure to use `with`.
 - Escape analysis warns on pointers or slices invalidated by reallocating or freeing their `[dynamic]T` or `map` container, and on `context.temp_allocator` allocations stored in globals or used after `free_all(context.temp_allocator)`.
 - `@(guarded_by=mutex)` on globals and `#guarded_by(mutex)` on struct fields check that the named mutex is held on reads and writes using `@(synchronizes=...)` tracking.
 
