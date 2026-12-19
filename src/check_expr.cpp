@@ -7482,6 +7482,11 @@ gb_internal Entity *check_selector(CheckerContext *c, Operand *operand, Ast *nod
 		if (resolved != nullptr && resolved->kind != Entity_ImportName && resolved->state.load() != EntityState_Resolved) {
 			resolved = resolve_alias_entity(c, resolved, nullptr);
 		}
+		// NOTE: the lookup may have found the alias just before it was replaced in its scope, and it may be resolved
+		// by now; follow it as `resolve_alias_entity` does, so the error names what it aliases either way
+		while (resolved != nullptr && (resolved->flags & EntityFlag_Overridden) && resolved->aliased_of != nullptr) {
+			resolved = resolved->aliased_of;
+		}
 		if (resolved != nullptr && (resolved->kind == Entity_Procedure || resolved->kind == Entity_ProcGroup || resolved->kind == Entity_AsmTemplate) &&
 		    selector->kind == Ast_Ident) {
 			gbString sel_str = expr_to_string(selector);
