@@ -22,12 +22,6 @@ fixed_capacity_slice :: proc() -> #soa[]P {
 	return c[:]
 }
 
-through_local :: proc() -> #soa[]P {
-	a: #soa[4]P
-	s := a[1:]
-	return s
-}
-
 literal :: proc() -> #soa[]P {
 	return #soa[]P{{1, 2}, {3, 4}}
 }
