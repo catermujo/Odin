@@ -5472,6 +5472,11 @@ int main(int arg_count, char const **arg_ptr) {
 		if (global_error_collector.count != 0) {
 			return 1;
 		}
+		// NOTE: print the warnings as a build does once it has checked, so `odin check` shows the same warnings as
+		// `odin build` of the same code (with errors, both print only the errors and stop earlier)
+		if (any_warnings()) {
+			print_all_errors();
+		}
 
 		return 0;
 	}
