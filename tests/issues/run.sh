@@ -667,7 +667,7 @@ else
 	exit 1
 fi
 
-if [[ $($ODIN check ../test_issue_atomic_access -no-entry-point -vet-atomic-access $COMMON_CHECK 2>&1 >/dev/null | grep -c "Error:") -eq 11 ]]; then
+if [[ $($ODIN check ../test_issue_atomic_access -no-entry-point -vet-atomic-access -vet-packages:test_issues $COMMON_CHECK 2>&1 >/dev/null | grep -c "Error:") -eq 11 ]]; then
 	echo "SUCCESSFUL 1/1"
 else
 	echo "SUCCESSFUL 0/1"
