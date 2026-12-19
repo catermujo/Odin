@@ -123,7 +123,8 @@ shared_runtime_host.exe "%CD%\shared_runtime.dll" || exit /b
 %ODIN% check "..\test_issue_soa_column_escape" %COMMON% 2>&1 | find /c "It is unsafe to return" | findstr /x "1" || exit /b
 %ODIN% check "..\test_signature_scope" %COMMON% 2>&1 | find /c "Error:" | findstr /x "14" || exit /b
 %ODIN% check "..\test_signature_scope" %COMMON% 2>&1 | find /c "It shadows the type" | findstr /x "2" || exit /b
-%ODIN% check "..\test_issue_soa_slice_escape" %COMMON% 2>&1 | find /c "It is unsafe to return" | findstr /x "9" || exit /b
+%ODIN% check "..\test_issue_soa_slice_escape" %COMMON% 2>&1 | find /c "It is unsafe to return" | findstr /x "8" || exit /b
+%ODIN% check "..\test_issue_soa_slice_escape_local" -no-entry-point %COMMON% 2>&1 | find /c "Warning: It is unsafe to return 's' from a procedure, as it may refer to the stack memory of the local variable 'a'" | findstr /x "1" || exit /b
 %ODIN% check "..\test_issue_soa_dynamic_literal" %COMMON% 2>&1 | find /c "cannot be a compound literal" | findstr /x "4" || exit /b
 %ODIN% check "..\test_issue_soa_dynamic_literal" %COMMON% 2>&1 | find /c "Suggestion: Write a fixed set of elements" | findstr /x "4" || exit /b
 %ODIN% check "..\test_issue_soa_conversion_errors" %COMMON% 2>&1 | find /c "Error:" | findstr /x "5" || exit /b
