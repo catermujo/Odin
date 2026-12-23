@@ -247,7 +247,37 @@ write_encoding_entitities_table :: proc(entities: []Entity, shortest_name, longe
 	fmt.wprintfln(w, "XML_NAME_TO_RUNE_MIN_LENGTH :: %v", min_name_length)
 	fmt.wprintfln(w, "// `&%v;`", longest_name)
 	fmt.wprintfln(w, "XML_NAME_TO_RUNE_MAX_LENGTH :: %v", max_name_length)
-	fmt.wprintln(w, "")
+
+	slice.sort_by(entities, proc(a, b: Entity) -> bool {
+		return a.name < b.name
+	})
+
+	// Keep the names in data so the compiler does not lower a string switch for every entry.
+	fmt.wprintln(w, `
+@(private="file")
+XML_Entity_Entry :: struct {
+	name:       string,
+	decoded:    [2]rune,
+	rune_count: int,
+}
+
+@(private="file", rodata)
+xml_entity_entries := [?]XML_Entity_Entry{`)
+	for e in entities {
+		fmt.wprint(w, "\t{")
+		fmt.wprintf(w, "%q", e.name)
+		fmt.wprint(w, ", {")
+		write_rune_literal(w, e.codepoints[0])
+		if e.codepoints[1] != 0 {
+			fmt.wprint(w, ", ")
+			write_rune_literal(w, e.codepoints[1])
+			fmt.wprint(w, "}, 2},")
+		} else {
+			fmt.wprint(w, ", 0}, 1},")
+		}
+		fmt.wprintfln(w, " // %v", e.description)
+	}
+	fmt.wprintln(w, "}\n")
 
 	fmt.wprintln(w,
 `
@@ -271,46 +301,22 @@ named_xml_entity_to_rune :: proc(name: string) -> (decoded: [2]rune, rune_count:
 		return
 	}
 
-	switch rune(name[0]) {`)
-
-	prefix := '?'
-	should_close := false
-
-	slice.sort_by(entities, proc(a, b: Entity) -> bool {
-		return a.name < b.name
-	})
-
-	for e in entities {
-		if rune(e.name[0]) != prefix {
-			if should_close {
-				fmt.wprintln(w, "\t\t}\n")
-			}
-
-			prefix = rune(e.name[0])
-			fmt.wprintfln(w, "\tcase '%v':", prefix)
-			fmt.wprintln(w, "\t\tswitch name {")
-		}
-
-		fmt.wprintf(w, "\t\tcase \"%v\":", e.name)
-		for i := len(e.name); i < max_name_length; i += 1 {
-			fmt.wprintf(w, " ")
-		}
-		fmt.wprintf(w, " // %v\n", e.description)
-		fmt.wprint(w, "\t\t\treturn {")
-		write_rune_literal(w, e.codepoints[0])
-		if e.codepoints[1] != 0 {
-			fmt.wprint(w, ", ")
-			write_rune_literal(w, e.codepoints[1])
-			fmt.wprintln(w, "}, 2, true")
+	low, high := 0, len(xml_entity_entries)
+	for low < high {
+		middle := low + (high - low) / 2
+		if xml_entity_entries[middle].name < name {
+			low = middle + 1
 		} else {
-			fmt.wprintln(w, ", 0}, 1, true")
+			high = middle
 		}
-		should_close = true
 	}
-	fmt.wprintln(w, "\t\t}")
-	fmt.wprintln(w, "\t}")
-	fmt.wprintln(w, "\treturn")
-	fmt.wprintln(w, "}\n")
+	if low < len(xml_entity_entries) && xml_entity_entries[low].name == name {
+		entry := xml_entity_entries[low]
+		return entry.decoded, entry.rune_count, true
+	}
+	return
+}
+`)
 
 	legacy_names:   [dynamic]string
 	non_html5_names: [dynamic]string
