@@ -225,6 +225,7 @@ gb_internal cbLoopTarget *cb_find_loop_target(cbProcedure *p, Ast *label, bool i
 	isize min_idx = p->inline_frames.count > 0 ? p->inline_frames[p->inline_frames.count - 1].loop_depth : 0;
 	if (label == nullptr) {
 		for (isize i = p->loops.count - 1; i >= min_idx; i--) {
+			if (p->loops[i].label_only) continue;
 			if (is_continue && p->loops[i].continue_block == 0) continue;
 			return &p->loops[i];
 		}
@@ -251,7 +252,16 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 
 	case Ast_WhenStmt:
 		if (stmt->WhenStmt.is_cond_determined) {
-			cb_emit_stmt(p, stmt->WhenStmt.determined_cond ? stmt->WhenStmt.body : stmt->WhenStmt.else_stmt);
+			Ast *branch = stmt->WhenStmt.determined_cond ? stmt->WhenStmt.body : stmt->WhenStmt.else_stmt;
+			// `when` does not introduce a lexical scope; defers inside it belong to the enclosing scope.
+			if (branch != nullptr && branch->kind == Ast_BlockStmt && branch->BlockStmt.label == nullptr) {
+				for (Ast *s : branch->BlockStmt.stmts) {
+					cb_emit_stmt(p, s);
+					if (p->block_terminated) break;
+				}
+			} else if (branch != nullptr) {
+				cb_emit_stmt(p, branch);
+			}
 		}
 		break;
 
@@ -278,9 +288,27 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 			p->has_context = true;
 			p->context_ptr = local_ctx;
 		}
+		bool has_label = (stmt->BlockStmt.label != nullptr);
+		ClBlock label_exit = 0;
+		if (has_label) {
+			label_exit = cl_block_new(p->b);
+			cbLoopTarget lt = {};
+			lt.label_node = stmt->BlockStmt.label;
+			lt.label_name = stmt->BlockStmt.label->Ident.token.string;
+			lt.break_block = label_exit;
+			lt.defer_depth = p->defers.count;
+			lt.inline_depth = p->inline_frames.count;
+			lt.label_only = true;
+			array_add(&p->loops, lt);
+		}
 		for (Ast *s : stmt->BlockStmt.stmts) {
 			cb_emit_stmt(p, s);
 			if (p->block_terminated) break;
+		}
+		if (has_label) {
+			if (!p->block_terminated) cb_emit_jump(p, label_exit);
+			cb_start_block(p, label_exit);
+			array_pop(&p->loops);
 		}
 		cb_pop_defers_to_scope(p, my_depth);
 		p->scope_depth--;
@@ -460,6 +488,17 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 		ClBlock then_blk = cl_block_new(p->b);
 		ClBlock else_blk = stmt->IfStmt.else_stmt != nullptr ? cl_block_new(p->b) : 0;
 		ClBlock end_blk = cl_block_new(p->b);
+		bool has_label = (stmt->IfStmt.label != nullptr);
+		if (has_label) {
+			cbLoopTarget lt = {};
+			lt.label_node = stmt->IfStmt.label;
+			lt.label_name = stmt->IfStmt.label->Ident.token.string;
+			lt.break_block = end_blk;
+			lt.defer_depth = p->defers.count;
+			lt.inline_depth = p->inline_frames.count;
+			lt.label_only = true;
+			array_add(&p->loops, lt);
+		}
 		cb_emit_brif(p, cond, then_blk, stmt->IfStmt.else_stmt != nullptr ? else_blk : end_blk);
 		cb_start_block(p, then_blk);
 		cb_emit_stmt(p, stmt->IfStmt.body);
@@ -470,6 +509,7 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 			if (!p->block_terminated) cb_emit_jump(p, end_blk);
 		}
 		cb_start_block(p, end_blk);
+		if (has_label) array_pop(&p->loops);
 		cb_pop_defers_to_scope(p, my_depth);
 		p->scope_depth--;
 		break;

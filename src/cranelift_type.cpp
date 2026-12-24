@@ -594,10 +594,21 @@ gb_internal cbValue cb_load_addr(cbProcedure *p, cbAddr addr) {
 		return cb_load_from_ptr(p, tmp_ptr, addr.type);
 	}
 	case cbAddr_BitField: {
-		cbValue bv = cb_load_addr(p, *addr.base);
 		u32 back_cl = cb_scalar_cl_type(addr.bf_backing_type);
-		ClValue raw = cb_as_scalar(p, bv);
-		if (addr.bf_bit_offset > 0) raw = cl_ushr(p->b, raw, cl_iconst(p->b, back_cl, addr.bf_bit_offset));
+		ClValue raw = 0;
+		i64 bit_off = addr.bf_bit_offset;
+		if (back_cl == CL_VOID) {
+			ClValue base_ptr = cb_addr_to_ptr(p, *addr.base);
+			i64 byte_off = bit_off / 8;
+			bit_off = bit_off % 8;
+			i64 span = (bit_off + addr.bf_bit_size + 7) / 8;
+			back_cl = (span <= 1) ? CL_I8 : (span <= 2) ? CL_I16 : (span <= 4) ? CL_I32 : (span <= 8) ? CL_I64 : CL_I128;
+			raw = cl_load(p->b, back_cl, base_ptr, cast(i32)byte_off, CL_MEM_NORMAL);
+		} else {
+			cbValue bv = cb_load_addr(p, *addr.base);
+			raw = cb_as_scalar(p, bv);
+		}
+		if (bit_off > 0) raw = cl_ushr(p->b, raw, cl_iconst(p->b, back_cl, bit_off));
 		u64 mask = (addr.bf_bit_size >= 64) ? ~0ull : ((1ull << addr.bf_bit_size) - 1ull);
 		if (addr.bf_bit_size < 64) raw = cl_band(p->b, raw, cl_iconst(p->b, back_cl, cast(i64)mask));
 		if (cb_is_signed_type(addr.type) && addr.bf_bit_size > 0 && addr.bf_bit_size < 64) {
@@ -742,8 +753,28 @@ gb_internal void cb_store_addr(cbProcedure *p, cbAddr addr, cbValue v) {
 		return;
 	}
 	case cbAddr_BitField: {
-		cbValue bv = cb_load_addr(p, *addr.base);
 		u32 back_cl = cb_scalar_cl_type(addr.bf_backing_type);
+		if (back_cl == CL_VOID) {
+			ClValue base_ptr = cb_addr_to_ptr(p, *addr.base);
+			i64 byte_off = addr.bf_bit_offset / 8;
+			i64 bit_off = addr.bf_bit_offset % 8;
+			i64 span = (bit_off + addr.bf_bit_size + 7) / 8;
+			u32 wcl = (span <= 1) ? CL_I8 : (span <= 2) ? CL_I16 : (span <= 4) ? CL_I32 : (span <= 8) ? CL_I64 : CL_I128;
+			ClValue old_raw = cl_load(p->b, wcl, base_ptr, cast(i32)byte_off, CL_MEM_NORMAL);
+			ClValue new_val = cb_as_scalar(p, v);
+			u32 fcl = cl_value_type(p->b, new_val);
+			if (fcl != CL_VOID && fcl != wcl) {
+				new_val = cb_coerce_int(p, new_val, fcl, wcl, false);
+			}
+			u64 mask = (addr.bf_bit_size >= 64) ? ~0ull : ((1ull << addr.bf_bit_size) - 1ull);
+			u64 shifted_mask = mask << bit_off;
+			ClValue cleared = cl_band(p->b, old_raw, cl_iconst(p->b, wcl, cast(i64)(~shifted_mask)));
+			ClValue masked = (addr.bf_bit_size < 64) ? cl_band(p->b, new_val, cl_iconst(p->b, wcl, cast(i64)mask)) : new_val;
+			ClValue placed = bit_off > 0 ? cl_ishl(p->b, masked, cl_iconst(p->b, wcl, bit_off)) : masked;
+			cl_store(p->b, cl_bor(p->b, cleared, placed), base_ptr, cast(i32)byte_off, CL_MEM_NORMAL);
+			return;
+		}
+		cbValue bv = cb_load_addr(p, *addr.base);
 		ClValue old_raw = cb_as_scalar(p, bv);
 		ClValue new_val = cb_as_scalar(p, v);
 		u32 fcl = cl_value_type(p->b, new_val);

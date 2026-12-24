@@ -202,37 +202,129 @@ gb_internal bool cb_emit_startup_and_main(cbGenerator *gen, ClFuncId *out_startu
 		ClFuncRef startup_ref = cl_import_func(gen->mod, main_func, startup_id);
 		cl_call(b, startup_ref, nullptr, 0, nullptr, 0);
 
-		Entity *entry = gen->info->entry_point;
-		if (entry != nullptr) {
-			ClFuncId entry_fid = cb_declare_proc(gen, entry);
-			cbProcSig *esig = *map_get(&gen->proc_sigs, entry);
-			ClFuncRef entry_ref = cl_import_func(gen->mod, main_func, entry_fid);
-			if (esig->has_context) {
-				i64 ctx_sz = t_context != nullptr ? gb_max(1, type_size_of(t_context)) : 128;
-				ClStackSlot ctx_slot = cl_create_stack_slot(b, cast(u32)ctx_sz, 3);
-				ClValue ctx_ptr = cl_stack_addr(b, CL_I64, ctx_slot, 0);
-				if (ctx_sz <= 64) {
-					cl_emit_small_memset(b, ctx_ptr, 0, cast(u64)ctx_sz, 8);
-				} else {
-					cl_call_memset(b, gen->mod, ctx_ptr, cl_iconst(b, CL_I8, 0), cl_iconst(b, CL_I64, ctx_sz), 8);
-				}
-				Entity *init_ctx_proc = cb_find_runtime_proc(gen, "__init_context");
-				if (init_ctx_proc != nullptr) {
-					ClFuncId ic_fid = cb_declare_proc(gen, init_ctx_proc);
-					ClFuncRef ic_ref = cl_import_func(gen->mod, main_func, ic_fid);
-					cl_call(b, ic_ref, &ctx_ptr, 1, nullptr, 0);
-				}
-				cl_call(b, entry_ref, &ctx_ptr, 1, nullptr, 0);
+		ClValue exit_code = cl_iconst(b, CL_I32, 0);
+		if (build_context.command_kind == Command_test) {
+			AstPackage *testing_pkg = get_core_package(gen->info, str_lit("testing"));
+			Entity *runner_ent = testing_pkg != nullptr
+				? scope_lookup_current(testing_pkg->scope, string_interner_insert(str_lit("runner")))
+				: nullptr;
+			Type *t_Internal_Test = find_type_in_pkg(gen->info, str_lit("testing"), str_lit("Internal_Test"));
+			isize test_count = gen->info->testing_procedures.count;
+			if (runner_ent == nullptr || t_Internal_Test == nullptr) {
+				cb_errorf(gen, "cranelift: could not locate testing.runner or testing.Internal_Test for Command_test");
+				gen->had_error = true;
 			} else {
-				cl_call(b, entry_ref, nullptr, 0, nullptr, 0);
+				i64 elem_sz = gb_max(1, type_size_of(t_Internal_Test));
+				i64 elem_al = gb_max(1, type_align_of(t_Internal_Test));
+				i64 pkg_off  = type_offset_of(t_Internal_Test, 0);
+				i64 name_off = type_offset_of(t_Internal_Test, 1);
+				i64 proc_off = type_offset_of(t_Internal_Test, 2);
+
+				i64 total_sz = gb_max(1, elem_sz * test_count);
+				u8 *buf = gb_alloc_array(temporary_allocator(), u8, total_sz);
+				gb_zero_size(buf, total_sz);
+				Array<ClDataReloc> relocs = {};
+				array_init(&relocs, temporary_allocator());
+
+				for (isize i = 0; i < test_count; i++) {
+					Entity *tp = gen->info->testing_procedures[i];
+					String pkg_name = tp->pkg != nullptr ? tp->pkg->name : str_lit("");
+					String tname = tp->token.string;
+					i64 base_off = i * elem_sz;
+
+					ClDataId pkg_did = cb_intern_string_literal(gen, pkg_name);
+					ClDataReloc r_pkg = {cast(u32)(base_off + pkg_off), CL_RELOC_DATA, pkg_did, 0};
+					array_add(&relocs, r_pkg);
+					i64 pkg_len = pkg_name.len;
+					gb_memmove(buf + base_off + pkg_off + 8, &pkg_len, 8);
+
+					ClDataId name_did = cb_intern_string_literal(gen, tname);
+					ClDataReloc r_name = {cast(u32)(base_off + name_off), CL_RELOC_DATA, name_did, 0};
+					array_add(&relocs, r_name);
+					i64 name_len = tname.len;
+					gb_memmove(buf + base_off + name_off + 8, &name_len, 8);
+
+					ClFuncId tp_fid = cb_declare_proc(gen, tp);
+					ClDataReloc r_proc = {cast(u32)(base_off + proc_off), CL_RELOC_FUNC, tp_fid, 0};
+					array_add(&relocs, r_proc);
+				}
+
+				ClDataId arr_did = cl_declare_data(gen->mod, "__$all_tests_array", CL_LINKAGE_LOCAL, false, false, &err);
+				if (arr_did == CL_INVALID_ID) {
+					cb_report_error("cl_declare_data(__$all_tests_array) failed", err);
+					gen->had_error = true;
+				} else if (!cl_define_data(gen->mod, arr_did, buf, cast(size_t)total_sz, false, cast(u64)elem_al, nullptr, relocs.data, cast(size_t)relocs.count, &err)) {
+					cb_report_error("cl_define_data(__$all_tests_array) failed", err);
+					gen->had_error = true;
+				}
+
+				ClGlobalValue arr_gv = cl_import_data(gen->mod, main_func, arr_did);
+				ClValue slice_ptr = cl_symbol_value(b, CL_I64, arr_gv);
+				ClValue slice_len = cl_iconst(b, CL_I64, test_count);
+
+				ClFuncId runner_fid = cb_declare_proc(gen, runner_ent);
+				cbProcSig *rsig = *map_get(&gen->proc_sigs, runner_ent);
+				ClFuncRef runner_ref = cl_import_func(gen->mod, main_func, runner_fid);
+
+				Array<ClValue> rargs = {};
+				array_init(&rargs, temporary_allocator());
+				array_add(&rargs, slice_ptr);
+				array_add(&rargs, slice_len);
+				if (rsig->has_context) {
+					i64 ctx_sz = t_context != nullptr ? gb_max(1, type_size_of(t_context)) : 128;
+					ClStackSlot ctx_slot = cl_create_stack_slot(b, cast(u32)ctx_sz, 3);
+					ClValue ctx_ptr = cl_stack_addr(b, CL_I64, ctx_slot, 0);
+					if (ctx_sz <= 64) {
+						cl_emit_small_memset(b, ctx_ptr, 0, cast(u64)ctx_sz, 8);
+					} else {
+						cl_call_memset(b, gen->mod, ctx_ptr, cl_iconst(b, CL_I8, 0), cl_iconst(b, CL_I64, ctx_sz), 8);
+					}
+					Entity *init_ctx_proc = cb_find_runtime_proc(gen, "__init_context");
+					if (init_ctx_proc != nullptr) {
+						ClFuncId ic_fid = cb_declare_proc(gen, init_ctx_proc);
+						ClFuncRef ic_ref = cl_import_func(gen->mod, main_func, ic_fid);
+						cl_call(b, ic_ref, &ctx_ptr, 1, nullptr, 0);
+					}
+					array_add(&rargs, ctx_ptr);
+				}
+
+				ClValue ok = cl_iconst(b, CL_I8, 0);
+				cl_call(b, runner_ref, rargs.data, cast(size_t)rargs.count, &ok, 1);
+				ClValue is_ok = cl_icmp(b, CL_ICC_NE, ok, cl_iconst(b, CL_I8, 0));
+				exit_code = cl_select(b, is_ok, cl_iconst(b, CL_I32, 0), cl_iconst(b, CL_I32, 1));
+			}
+		} else {
+			Entity *entry = gen->info->entry_point;
+			if (entry != nullptr) {
+				ClFuncId entry_fid = cb_declare_proc(gen, entry);
+				cbProcSig *esig = *map_get(&gen->proc_sigs, entry);
+				ClFuncRef entry_ref = cl_import_func(gen->mod, main_func, entry_fid);
+				if (esig->has_context) {
+					i64 ctx_sz = t_context != nullptr ? gb_max(1, type_size_of(t_context)) : 128;
+					ClStackSlot ctx_slot = cl_create_stack_slot(b, cast(u32)ctx_sz, 3);
+					ClValue ctx_ptr = cl_stack_addr(b, CL_I64, ctx_slot, 0);
+					if (ctx_sz <= 64) {
+						cl_emit_small_memset(b, ctx_ptr, 0, cast(u64)ctx_sz, 8);
+					} else {
+						cl_call_memset(b, gen->mod, ctx_ptr, cl_iconst(b, CL_I8, 0), cl_iconst(b, CL_I64, ctx_sz), 8);
+					}
+					Entity *init_ctx_proc = cb_find_runtime_proc(gen, "__init_context");
+					if (init_ctx_proc != nullptr) {
+						ClFuncId ic_fid = cb_declare_proc(gen, init_ctx_proc);
+						ClFuncRef ic_ref = cl_import_func(gen->mod, main_func, ic_fid);
+						cl_call(b, ic_ref, &ctx_ptr, 1, nullptr, 0);
+					}
+					cl_call(b, entry_ref, &ctx_ptr, 1, nullptr, 0);
+				} else {
+					cl_call(b, entry_ref, nullptr, 0, nullptr, 0);
+				}
 			}
 		}
 
 		ClFuncRef cleanup_ref = cl_import_func(gen->mod, main_func, cleanup_id);
 		cl_call(b, cleanup_ref, nullptr, 0, nullptr, 0);
 
-		ClValue zero = cl_iconst(b, CL_I32, 0);
-		cl_return(b, &zero, 1);
+		cl_return(b, &exit_code, 1);
 		cl_seal_all_blocks(b);
 		cl_builder_finalize(b);
 		if (!cl_define_func(gen->mod, main_id, main_func, &err)) {
@@ -315,8 +407,17 @@ gb_internal bool cb_generate_code(cbGenerator *gen, CodeGenGlobalPlan const &pla
 		cb_define_zero_global(gen, e);
 	}
 
-	// Queue entry point and @(init)/@(fini) procs
-	if (gen->info->entry_point != nullptr) {
+	// Queue entry point, tests, and @(init)/@(fini) procs
+	if (build_context.command_kind == Command_test) {
+		for (Entity *tp : gen->info->testing_procedures) {
+			cb_declare_proc(gen, tp);
+		}
+		if (AstPackage *testing_pkg = get_core_package(gen->info, str_lit("testing"))) {
+			if (Entity *runner_ent = scope_lookup_current(testing_pkg->scope, string_interner_insert(str_lit("runner")))) {
+				cb_declare_proc(gen, runner_ent);
+			}
+		}
+	} else if (gen->info->entry_point != nullptr) {
 		cb_declare_proc(gen, gen->info->entry_point);
 	}
 	for (Entity *ie : gen->info->init_procedures) {
