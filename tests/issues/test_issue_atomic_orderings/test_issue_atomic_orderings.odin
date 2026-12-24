@@ -123,6 +123,13 @@ local_shared_by_loop :: proc(s: []u32) -> u32 {
 	for p := &x; _ in s { local_store(p) }
 	return intrinsics.atomic_load(&x)
 }
+local_shared_with_defer_unlock :: proc(mu: ^sync.Mutex) -> u32 {
+	sync.mutex_lock(mu)
+	defer sync.mutex_unlock(mu)
+	x: u32
+	local_store(&x)
+	return intrinsics.atomic_load(&x)
+}
 
 // Atomics on a @(thread_local) whose address is never taken
 @(thread_local) tls_count: u32
