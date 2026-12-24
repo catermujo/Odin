@@ -2291,44 +2291,46 @@ gb_internal void search_global_when_cycle(GlobalWhenCycle *cycle) {
 		return;
 	}
 
-	ERROR_BLOCK();
-	if (consistent.count == 0) {
-		error(token, "Contradictory global 'when' conditions: no choice of their branches is consistent");
-		error_line_global_when_sources(cycle);
-		for (isize i = 0; i < failed.count && i < 16; i++) {
-			GlobalWhenTrialResult const &r = failures[i];
+	u32 commit_mask = consistent.count == 0 ? 0 : consistent[0];
+	{
+		ERROR_BLOCK();
+		if (consistent.count == 0) {
+			error(token, "Contradictory global 'when' conditions: no choice of their branches is consistent");
+			error_line_global_when_sources(cycle);
+			for (isize i = 0; i < failed.count && i < 16; i++) {
+				GlobalWhenTrialResult const &r = failures[i];
 
-			u32 reachable = global_when_cycle_reachable(cycle, failed[i], unreachable);
+				u32 reachable = global_when_cycle_reachable(cycle, failed[i], unreachable);
 
-			gbString s = global_when_choice_string(gb_string_make(heap_allocator(), ""), cycle, failed[i], reachable);
-			defer (gb_string_free(s));
+				gbString s = global_when_choice_string(gb_string_make(heap_allocator(), ""), cycle, failed[i], reachable);
+				defer (gb_string_free(s));
 
-			TokenPos pos = cycle->sources[r.source]->node->WhenStmt.token.pos;
-			switch (r.failure) {
-			case GlobalWhenFailure_Invalid:
-				error_line("\t[%s]: the 'when' at %s cannot be evaluated\n", s, token_pos_to_string(pos));
-				break;
-			case GlobalWhenFailure_Disagrees:
-				error_line("\t[%s]: the 'when' at %s evaluates to %s\n", s, token_pos_to_string(pos), r.value ? "true" : "false");
-				break;
-			case GlobalWhenFailure_OwnBranch:
-				error_line("\t[%s]: a taken branch is needed to decide its own condition\n", s);
-				break;
+				TokenPos pos = cycle->sources[r.source]->node->WhenStmt.token.pos;
+				switch (r.failure) {
+				case GlobalWhenFailure_Invalid:
+					error_line("\t[%s]: the 'when' at %s cannot be evaluated\n", s, token_pos_to_string(pos));
+					break;
+				case GlobalWhenFailure_Disagrees:
+					error_line("\t[%s]: the 'when' at %s evaluates to %s\n", s, token_pos_to_string(pos), r.value ? "true" : "false");
+					break;
+				case GlobalWhenFailure_OwnBranch:
+					error_line("\t[%s]: a taken branch is needed to decide its own condition\n", s);
+					break;
+				}
+			}
+		} else {
+			error(token, "Ambiguous global 'when' conditions: %td choices of their branches are consistent", consistent.count);
+			error_line_global_when_sources(cycle);
+			for (isize i = 0; i < consistent.count; i++) {
+				u32 reachable = global_when_cycle_reachable(cycle, consistent[i], unreachable);
+				gbString s = global_when_choice_string(gb_string_make(heap_allocator(), ""), cycle, consistent[i], reachable);
+				defer (gb_string_free(s));
+
+				error_line("\tchoice %td: %s\n", i+1, s);
 			}
 		}
-		commit_global_when_cycle(cycle, 0, false);
-	} else {
-		error(token, "Ambiguous global 'when' conditions: %td choices of their branches are consistent", consistent.count);
-		error_line_global_when_sources(cycle);
-		for (isize i = 0; i < consistent.count; i++) {
-			u32 reachable = global_when_cycle_reachable(cycle, consistent[i], unreachable);
-			gbString s = global_when_choice_string(gb_string_make(heap_allocator(), ""), cycle, consistent[i], reachable);
-			defer (gb_string_free(s));
-
-			error_line("\tchoice %td: %s\n", i+1, s);
-		}
-		commit_global_when_cycle(cycle, consistent[0], false);
 	}
+	commit_global_when_cycle(cycle, commit_mask, false);
 }
 
 
