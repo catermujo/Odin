@@ -2442,6 +2442,15 @@ gb_internal bool lb_is_downcast_assert_enabled(lbProcedure *p) {
 	if ((p->state_flags & StateFlag_no_downcast_assert) != 0) {
 		return false;
 	}
+	AstPackage *pkg = nullptr;
+	if (p->body != nullptr && p->body->file() != nullptr) {
+		pkg = p->body->file()->pkg;
+	} else if (p->entity != nullptr) {
+		pkg = p->entity->pkg;
+	}
+	if (pkg != nullptr && pkg->kind == Package_Runtime) {
+		return false;
+	}
 	return build_context.emit_downcast_assert;
 }
 
