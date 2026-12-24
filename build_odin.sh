@@ -186,6 +186,14 @@ OpenBSD)
 	;;
 esac
 
+: ${ODIN_NO_CRANELIFT=}
+CRANELIFT_LIB="src/cranelift/target/release/libcranelift_odin.a"
+if [ -z "$ODIN_NO_CRANELIFT" ] && [ -f "src/cranelift/Cargo.toml" ] && [ -n "$(command -v cargo)" ]; then
+	cargo build --release --manifest-path src/cranelift/Cargo.toml
+	CPPFLAGS="$CPPFLAGS -DODIN_HAS_CRANELIFT=1 -Isrc/cranelift"
+	LDFLAGS="$LDFLAGS $CRANELIFT_LIB"
+fi
+
 build_odin() {
 	case $1 in
 	debug)

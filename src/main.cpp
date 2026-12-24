@@ -112,6 +112,9 @@ gb_global Timings global_timings = {0};
 #ifndef CLANGD_TU_llvm_backend
 #include "llvm_backend.cpp"
 #endif
+#if defined(ODIN_HAS_CRANELIFT)
+#include "cranelift_backend.cpp"
+#endif
 
 #ifndef CLANGD_TU_bug_report
 
@@ -531,6 +534,7 @@ enum BuildFlagKind {
 	BuildFlag_NoEscapeAnalysis,
 	BuildFlag_NoAtomicAnalysis,
 	BuildFlag_Linker,
+	BuildFlag_Backend,
 	BuildFlag_UseSeparateModules,
 	BuildFlag_UseSingleModule,
 	BuildFlag_NoThreadedChecker,
@@ -749,6 +753,7 @@ gb_internal bool parse_build_flags(Array<String> args) {
 	add_flag(&build_flags, BuildFlag_NoEscapeAnalysis,        str_lit("no-escape-analysis"),        BuildFlagParam_None,    Command__does_check);
 	add_flag(&build_flags, BuildFlag_NoAtomicAnalysis,        str_lit("no-atomic-analysis"),        BuildFlagParam_None,    Command__does_check);
 	add_flag(&build_flags, BuildFlag_Linker,                  str_lit("linker"),                    BuildFlagParam_String,  Command__does_build);
+	add_flag(&build_flags, BuildFlag_Backend,                 str_lit("backend"),                   BuildFlagParam_String,  Command__does_build);
 	add_flag(&build_flags, BuildFlag_UseSeparateModules,      str_lit("use-separate-modules"),      BuildFlagParam_None,    Command__does_build);
 	add_flag(&build_flags, BuildFlag_UseSingleModule,         str_lit("use-single-module"),         BuildFlagParam_None,    Command__does_build);
 	add_flag(&build_flags, BuildFlag_NoThreadedChecker,       str_lit("no-threaded-checker"),       BuildFlagParam_None,    Command__does_check);
@@ -1645,6 +1650,25 @@ gb_internal bool parse_build_flags(Array<String> args) {
 									bad_flags = true;
 								} else {
 									build_context.linker_choice = linker_choice;
+								}
+							}
+							break;
+
+						case BuildFlag_Backend:
+							{
+								GB_ASSERT(value.kind == ExactValue_String);
+								if (value.value_string == "llvm") {
+									build_context.backend = Backend_LLVM;
+								} else if (value.value_string == "cranelift") {
+								#if defined(ODIN_HAS_CRANELIFT)
+									build_context.backend = Backend_Cranelift;
+								#else
+									gb_printf_err("This compiler was built without Cranelift backend support (ODIN_HAS_CRANELIFT)\n");
+									bad_flags = true;
+								#endif
+								} else {
+									gb_printf_err("Invalid option for -backend:<string>. Expected 'llvm' or 'cranelift'.\n");
+									bad_flags = true;
 								}
 							}
 							break;
@@ -3869,6 +3893,15 @@ gb_internal int print_show_help(String const arg0, String command, String option
 			}
 		}
 
+		if (print_flag("-backend:<string>")) {
+			print_usage_line(2, "Specify the code generation backend to use.");
+			print_usage_line(2, "Choices:");
+			print_usage_line(3, "llvm");
+			#if defined(ODIN_HAS_CRANELIFT)
+			print_usage_line(3, "cranelift (experimental)");
+			#endif
+		}
+
 		if (print_flag("-lto:<string>")) {
 			print_usage_line(2, "States that the project is to be build with link-time optimizations.");
 			print_usage_line(2, "This also enables '-use-separate-modules' (if not already set) and `-linker:lld");
@@ -5492,6 +5525,37 @@ int main(int arg_count, char const **arg_ptr) {
 
 	codegen_build_global_plan(&codegen_plan, &checker->info, permanent_allocator());
 
+#if defined(ODIN_HAS_CRANELIFT)
+	if (build_context.backend == Backend_Cranelift) {
+		cbGenerator *gen = permanent_alloc_item<cbGenerator>();
+		if (!cb_init_generator(gen, checker)) {
+			return 1;
+		}
+		MAIN_TIME_SECTION("Cranelift Code Gen");
+		if (!cb_generate_code(gen, codegen_plan)) {
+			return 1;
+		}
+		switch (build_context.build_mode) {
+		case BuildMode_Executable:
+		case BuildMode_StaticLibrary:
+		case BuildMode_DynamicLibrary:
+			i32 result = linker_stage(gen);
+			if (result) {
+				if (build_context.show_timings) {
+					show_timings(checker, &global_timings);
+				}
+				if (build_context.show_import_graph) {
+					show_import_graph(checker);
+				}
+				if (build_context.export_dependencies_format != DependenciesExportUnspecified) {
+					export_dependencies(checker);
+				}
+				return result;
+			}
+			break;
+		}
+	} else
+#endif
 	{
 		lbGenerator *gen = permanent_alloc_item<lbGenerator>();
 		if (!lb_init_generator(gen, checker)) {
