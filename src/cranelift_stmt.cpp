@@ -887,6 +887,67 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 				cb_start_block(p, step_blk);
 				cl_def_var(p->b, offv, cl_use_var(p->b, next_off));
 				cb_emit_jump(p, cond_blk);
+			} else if (bt != nullptr && bt->kind == Type_Tuple) {
+				// Iterator-call range loop: `for v0[, v1] in iter()` where last tuple element is bool `ok`.
+				isize n_fields = bt->Tuple.variables.count;
+				if (n_fields < 1) {
+					cb_errorf(p->gen, "cranelift: empty tuple in range iterator");
+				} else {
+					Type *t0 = n_fields >= 2 ? bt->Tuple.variables[0]->type : nullptr;
+					Type *t1 = n_fields >= 3 ? bt->Tuple.variables[1]->type : nullptr;
+					Type *ok_t = bt->Tuple.variables[n_fields - 1]->type;
+					Entity *v0_ent = val0 != nullptr ? entity_of_node(val0) : nullptr;
+					Entity *v1_ent = val1 != nullptr ? entity_of_node(val1) : nullptr;
+					cbLocal *v0_loc = (v0_ent != nullptr && t0 != nullptr) ? cb_create_local(p, v0_ent, v0_ent->type) : nullptr;
+					cbLocal *v1_loc = (v1_ent != nullptr && t1 != nullptr) ? cb_create_local(p, v1_ent, v1_ent->type) : nullptr;
+
+					cb_emit_jump(p, cond_blk);
+					cb_start_block(p, cond_blk);
+					cbValue tv = cb_emit_expr(p, rexpr);
+					cbValue field_vals[CB_MAX_SROA_LEAVES] = {};
+					if (tv.kind == cbVal_Scalars) {
+						isize li = 0;
+						for (isize i = 0; i < n_fields && i < CB_MAX_SROA_LEAVES; i++) {
+							Type *ft = bt->Tuple.variables[i]->type;
+							cbFlatType fft = cb_flatten_type(ft);
+							if (fft.count == 0) {
+								field_vals[i] = cb_empty_value(ft);
+							} else if (fft.count == 1) {
+								field_vals[i] = cb_scalar_value(tv.scalars.vals[li++], ft);
+							} else {
+								field_vals[i].kind = cbVal_Scalars;
+								field_vals[i].type = ft;
+								field_vals[i].scalars.count = fft.count;
+								for (isize j = 0; j < fft.count; j++) {
+									field_vals[i].scalars.vals[j] = tv.scalars.vals[li++];
+								}
+							}
+						}
+					} else {
+						ClValue tptr = cb_value_to_ptr(p, tv);
+						for (isize i = 0; i < n_fields && i < CB_MAX_SROA_LEAVES; i++) {
+							Type *ft = bt->Tuple.variables[i]->type;
+							i64 foff = type_offset_of(bt, i);
+							ClValue fp = foff == 0 ? tptr : cl_iadd(p->b, tptr, cl_iconst(p->b, CL_I64, foff));
+							field_vals[i] = cb_load_from_ptr(p, fp, ft);
+						}
+					}
+					ClValue ok_b = cb_ensure_i1_bool(p, cb_as_scalar(p, field_vals[n_fields - 1]), ok_t);
+					cb_emit_brif(p, ok_b, body_blk, exit_blk);
+
+					cb_start_block(p, body_blk);
+					if (v0_loc != nullptr && n_fields >= 2) {
+						cb_store_addr(p, cb_local_to_addr(p, v0_loc), cb_emit_convert(p, field_vals[0], v0_ent->type));
+					}
+					if (v1_loc != nullptr && n_fields >= 3) {
+						cb_store_addr(p, cb_local_to_addr(p, v1_loc), cb_emit_convert(p, field_vals[1], v1_ent->type));
+					}
+					cb_emit_stmt(p, stmt->RangeStmt.body);
+					if (!p->block_terminated) cb_emit_jump(p, step_blk);
+
+					cb_start_block(p, step_blk);
+					cb_emit_jump(p, cond_blk);
+				}
 			} else {
 			ClValue data_ptr = cl_iconst(p->b, CL_I64, 0);
 			ClValue count_val = cl_iconst(p->b, CL_I64, 0);
