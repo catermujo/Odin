@@ -226,6 +226,7 @@ struct ProcDeclInfo {
 	BlockingMutex                 proc_checked_mutex;
 	std::atomic<ProcCheckedState> proc_checked_state;
 	std::atomic<bool>             defer_use_checked;
+	std::atomic<bool>             where_clauses_in_use;
 	isize                         defer_used;
 
 	i32               escape_index; // of its body, see `EscapeGraph`

@@ -2848,7 +2848,7 @@ gb_internal bool check_proc_body(CheckerContext *ctx_, Token token, DeclInfo *de
 	}
 
 	u64 where_clause_start = procedure_timing_enabled ? time_stamp_time_now() : 0;
-	bool where_clause_ok = evaluate_where_clauses(ctx, nullptr, decl->scope, &decl->proc_lit->ProcLit.where_clauses, !decl->where_clauses_evaluated.load(std::memory_order_relaxed));
+	bool where_clause_ok = evaluate_proc_where_clauses(ctx, nullptr, decl, !decl->where_clauses_evaluated.load(std::memory_order_relaxed));
 	if (procedure_timing_enabled) {
 		checker_procedure_body_timing_add(CheckerProcedureBodyTiming_WhereClauses, time_stamp_time_now() - where_clause_start);
 	}

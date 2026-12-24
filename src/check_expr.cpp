@@ -9239,6 +9239,35 @@ gb_internal bool evaluate_where_clauses(CheckerContext *ctx, Ast *call_expr, Sco
 	return true;
 }
 
+gb_internal bool evaluate_proc_where_clauses(CheckerContext *ctx, Ast *call, DeclInfo *decl, bool print_err) {
+	auto &clauses = decl->proc_lit->ProcLit.where_clauses;
+	if (clauses.count == 0) {
+		return true;
+	}
+
+	// check_expr annotates the syntax shared by callers and the specialization's body.
+	// Never wait here: a constraint can itself cause another specialization to be checked.
+	auto &in_use = decl->proc->where_clauses_in_use;
+	if (!in_use.load(std::memory_order_relaxed) && !in_use.exchange(true, std::memory_order_acquire)) {
+		defer (in_use.store(false, std::memory_order_release));
+		return evaluate_where_clauses(ctx, call, decl->scope, &clauses, print_err);
+	}
+
+	// Copy from the untouched generic declaration. Reuse syntax per worker and
+	// specialization, but evaluate it in each caller's context, including overload trials.
+	static gb_thread_local PtrMap<DeclInfo *, Slice<Ast *>> private_clauses;
+	Slice<Ast *> copy;
+	if (auto *cached = map_get(&private_clauses, decl)) {
+		copy = *cached;
+	} else {
+		DeclInfo *original = decl_info_of_entity(decl->proc->para_poly_original);
+		GB_ASSERT(original != nullptr && original != decl);
+		copy = clone_ast_array(original->proc_lit->ProcLit.where_clauses, nullptr);
+		map_set(&private_clauses, decl, copy);
+	}
+	return evaluate_where_clauses(ctx, call, decl->scope, &copy, print_err);
+}
+
 gb_internal bool check_named_arguments(CheckerContext *c, Type *type, Slice<Ast *> const &named_args, Array<Operand> *named_operands, bool show_error) {
 	bool success = true;
 
@@ -9344,6 +9373,31 @@ gb_internal bool check_call_arguments_single(CheckerContext *c, Ast *call, Opera
 		return false;
 	}
 
+	// add_entity_use can queue the body immediately. Let the caller report a failed
+	// constraint first, before the body decides whether to emit the same diagnostic.
+	if (data->gen_entity != nullptr) {
+		Entity *e = data->gen_entity;
+		DeclInfo *decl = data->gen_entity->decl_info;
+		GB_ASSERT(decl->proc_lit->kind == Ast_ProcLit);
+		if (decl->proc_lit->ProcLit.where_clauses.count != 0) {
+			CheckerContext ctx = *c;
+			TriggerTraceFrame trace_frames[MAX_TRIGGER_TRACE_FRAMES];
+			checker_context_prepend_trigger_trace_transient(&ctx, trace_frames, TriggerTrace_Use, ast_token(call).pos, e->token.string);
+			ctx.scope = decl->scope;
+			ctx.decl = decl;
+			ctx.proc_name = e->token.string;
+			ctx.curr_proc_decl = decl;
+			ctx.curr_proc_sig  = e->type;
+			bool ok = evaluate_proc_where_clauses(&ctx, call, decl, !return_on_failure);
+			if (return_on_failure && !ok) {
+				return false;
+			}
+			if (!return_on_failure) {
+				decl->where_clauses_evaluated = true;
+			}
+		}
+	}
+
 	Entity *entity_to_use = data->gen_entity != nullptr ? data->gen_entity : e;
 	if (!return_on_failure && entity_to_use != nullptr) {
 		// a specializing call's arguments include its constant parameters
@@ -9362,32 +9416,9 @@ gb_internal bool check_call_arguments_single(CheckerContext *c, Ast *call, Opera
 		}
 	}
 
-	if (data->gen_entity != nullptr) {
-		Entity *e = data->gen_entity;
-		DeclInfo *decl = data->gen_entity->decl_info;
-		CheckerContext ctx = *c;
-		TriggerTraceFrame trace_frames[MAX_TRIGGER_TRACE_FRAMES];
-		checker_context_prepend_trigger_trace_transient(&ctx, trace_frames, TriggerTrace_Use, ast_token(call).pos, e->token.string);
-		ctx.scope = decl->scope;
-		ctx.decl = decl;
-		ctx.proc_name = e->token.string;
-		ctx.curr_proc_decl = decl;
-		ctx.curr_proc_sig  = e->type;
-
-		GB_ASSERT(decl->proc_lit->kind == Ast_ProcLit);
-		bool ok = evaluate_where_clauses(&ctx, call, decl->scope, &decl->proc_lit->ProcLit.where_clauses, !return_on_failure);
-		if (return_on_failure) {
-			if (!ok) {
-				return false;
-			}
-
-		} else {
-			decl->where_clauses_evaluated = true;
-			if (is_type_proc(data->gen_entity->type)) {
-				Type *t = base_type(entity_to_use->type);
-				data->result_type = t->Proc.results;
-			}
-		}
+	if (!return_on_failure && data->gen_entity != nullptr && is_type_proc(entity_to_use->type)) {
+		Type *t = base_type(entity_to_use->type);
+		data->result_type = t->Proc.results;
 	}
 
 	return true;
