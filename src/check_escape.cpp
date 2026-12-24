@@ -3177,7 +3177,17 @@ gb_internal EscapeValue escape_arg_pointers(EscapeValue const &arg, Type *type, 
 		// e.g. the offset was made through a cast in the callee
 		offset = {};
 	}
-	return escape_pointer_offset(escape_as_pointer(escape_value_project(arg, value_path)), offset);
+	// Only the origins survive projection to pointers, so deduplicate in the final list.
+	EscapeValue pointers = escape_value();
+	for (EscapeValueFact const &f : arg) {
+		if (escape_path_has_prefix(f.path, value_path)) {
+			escape_value_add(&pointers, {}, escape_origin_offset(f.origin, offset), f.definite);
+		} else if (escape_path_has_prefix(value_path, f.path)) {
+			EscapeOrigin origin = escape_origin_within(f.origin, value_path, f.path.count);
+			escape_value_add(&pointers, {}, escape_origin_offset(origin, offset), f.definite);
+		}
+	}
+	return pointers;
 }
 
 // NOTE(bill): What a callee stores through the pointers it loads, with the argument's pointers at a path within what it stores,
