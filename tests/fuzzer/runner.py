@@ -271,6 +271,65 @@ def evaluate_source(
             )
         return RunResult(outcome=Outcome.PASS, commands=commands, stderr=res.stderr)
 
+    if expected == Expected.RUNTIME_TRAP:
+        exe_suffix = ".exe" if sys.platform == "win32" else ""
+        bin_trap = work_dir / f"out_trap{exe_suffix}"
+        build_cmd = [
+            str(compiler),
+            "build",
+            str(src_path),
+            "-file",
+            "-o:none",
+            f"-out:{bin_trap}",
+            *flags,
+        ]
+        commands.append(build_cmd)
+        build_res = _run_proc(build_cmd, cwd=work_dir, timeout=timeout, capture_hang=True)
+        bad = _crash_or_timeout(build_res, commands)
+        if bad is not None:
+            return bad
+        if build_res.returncode != 0:
+            return RunResult(
+                outcome=Outcome.FALSE_REJECT,
+                detail=f"runtime trap case failed to compile (rc={build_res.returncode})",
+                commands=commands,
+                stdout=build_res.stdout,
+                stderr=build_res.stderr,
+            )
+        run_res = _run_proc([str(bin_trap)], cwd=work_dir, timeout=RUNTIME_TIMEOUT)
+        commands.append([str(bin_trap)])
+        if run_res.timed_out:
+            return RunResult(
+                outcome=Outcome.MISCOMPILE,
+                detail="runtime trap case hung instead of trapping",
+                commands=commands,
+                stdout=run_res.stdout,
+                stderr=run_res.stderr,
+            )
+        if run_res.returncode == 0:
+            return RunResult(
+                outcome=Outcome.MISSED_DIAGNOSTIC,
+                detail=f"expected runtime trap containing {expected_substr!r}, got exit 0",
+                commands=commands,
+                stdout=run_res.stdout,
+                stderr=run_res.stderr,
+            )
+        combined = f"{run_res.stderr}\n{run_res.stdout}"
+        if expected_substr and expected_substr not in combined:
+            return RunResult(
+                outcome=Outcome.MISSED_DIAGNOSTIC,
+                detail=f"expected runtime trap containing {expected_substr!r}",
+                commands=commands,
+                stdout=run_res.stdout,
+                stderr=run_res.stderr,
+            )
+        return RunResult(
+            outcome=Outcome.PASS,
+            commands=commands,
+            stdout=run_res.stdout,
+            stderr=run_res.stderr,
+        )
+
     # Expected.VALID
     exe_suffix = ".exe" if sys.platform == "win32" else ""
     bin_none = work_dir / f"out_none{exe_suffix}"

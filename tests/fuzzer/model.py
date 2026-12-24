@@ -12,8 +12,23 @@ class Feature(Flag):
     NO_COPY = auto()
     ESCAPE = auto()
     GUARDED_BY = auto()
+    DOWNCAST = auto()
+    OPTIONAL_OK = auto()
+    SOA = auto()
+    PARAPOLY = auto()
 
-    ALL = CORE | LAMBDA | WITH | NO_COPY | ESCAPE | GUARDED_BY
+    ALL = (
+        CORE
+        | LAMBDA
+        | WITH
+        | NO_COPY
+        | ESCAPE
+        | GUARDED_BY
+        | DOWNCAST
+        | OPTIONAL_OK
+        | SOA
+        | PARAPOLY
+    )
 
 
 NON_CORE_FEATURES: tuple[Feature, ...] = (
@@ -22,6 +37,10 @@ NON_CORE_FEATURES: tuple[Feature, ...] = (
     Feature.NO_COPY,
     Feature.ESCAPE,
     Feature.GUARDED_BY,
+    Feature.DOWNCAST,
+    Feature.OPTIONAL_OK,
+    Feature.SOA,
+    Feature.PARAPOLY,
 )
 
 _FEATURE_NAMES: dict[str, Feature] = {
@@ -31,6 +50,10 @@ _FEATURE_NAMES: dict[str, Feature] = {
     "no_copy": Feature.NO_COPY,
     "escape": Feature.ESCAPE,
     "guarded_by": Feature.GUARDED_BY,
+    "downcast": Feature.DOWNCAST,
+    "optional_ok": Feature.OPTIONAL_OK,
+    "soa": Feature.SOA,
+    "parapoly": Feature.PARAPOLY,
     "all": Feature.ALL,
 }
 
@@ -73,6 +96,7 @@ class Expected(Enum):
     VALID = "valid"
     ERROR = "error"
     WARNING = "warning"
+    RUNTIME_TRAP = "runtime_trap"
     ANY = "any"
 
 
@@ -199,7 +223,7 @@ class Program:
             [
                 "_fuzz_hash: u64 = 0xcbf29ce484222325",
                 "",
-                "_mix :: proc(v: int) {",
+                "_mix :: proc(v: int) #no_downcast_assert {",
                 "\t_fuzz_hash = (_fuzz_hash ~ u64(v)) * 0x100000001b3",
                 "}",
                 "",

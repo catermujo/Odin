@@ -136,6 +136,74 @@ def _setup_features(ctx: GenCtx, root_scope: Scope) -> list[str]:
         root_scope.add(Sym("_st.count", "int", Prop.MUTABLE | Prop.GUARDED, guard="_st.mu", is_global=True))
         root_scope.add(Sym("_rw.count", "int", Prop.MUTABLE | Prop.GUARDED, guard="_rw.mu", is_global=True))
 
+    if Feature.DOWNCAST in ctx.enabled:
+        ctx.program.extra_flags.append("-emit-downcast-assert")
+        ctx.program.decls.append(
+            "\n".join(
+                [
+                    "_DC_BF :: bit_field u8 { a: u8 | 7, b: bool | 1 }",
+                    "",
+                    "_dc_trunc :: proc(v: u64) -> u8 #no_downcast_assert {",
+                    "\treturn u8(v)",
+                    "}",
+                    "",
+                    "_dc_checked :: proc(v: u64) -> u8 #downcast_assert {",
+                    "\treturn u8(v)",
+                    "}",
+                ]
+            )
+        )
+
+    if Feature.OPTIONAL_OK in ctx.enabled:
+        ctx.program.imports.add("base:runtime")
+        ctx.program.decls.append(
+            "\n".join(
+                [
+                    "_opt_int :: proc(v: int, ok: bool) -> (int, bool) #optional_ok {",
+                    "\tif !ok { return 0, false }",
+                    "\treturn v + 1, true",
+                    "}",
+                    "",
+                    "_opt_pair :: proc(v: int, ok: bool) -> (int, int, bool) #optional_ok {",
+                    "\tif !ok { return 0, 0, false }",
+                    "\treturn v, v * 2, true",
+                    "}",
+                    "",
+                    "_opt_alloc :: proc(v: int, ok: bool) -> (int, runtime.Allocator_Error) #optional_allocator_error {",
+                    "\tif !ok { return 0, .Out_Of_Memory }",
+                    "\treturn v + 3, .None",
+                    "}",
+                ]
+            )
+        )
+
+    if Feature.SOA in ctx.enabled:
+        ctx.program.decls.append(
+            "\n".join(
+                [
+                    "_Soa_Elem :: struct { x: int, y: int }",
+                    "_Soa_Dir :: enum { N, E, S, W }",
+                ]
+            )
+        )
+
+    if Feature.PARAPOLY in ctx.enabled:
+        ctx.program.decls.append(
+            "\n".join(
+                [
+                    "_PP_Dir :: enum { N, E, S, W }",
+                    "_PP_Box :: struct($T: typeid) { item: T, tag: int }",
+                    "",
+                    "_pp_id :: proc(x: $T) -> T { return x }",
+                    "_pp_box_get :: proc(b: $B/_PP_Box($T)) -> T { return b.item }",
+                    "_pp_arr_sum :: proc(a: [$N]$T) -> T { total: T; for v in a { total += v }; return total }",
+                    "_pp_union_get :: proc(u: union{$T, bool}) -> T { v, _ := u.(T); return v }",
+                    "_pp_map_put :: proc(m: ^map[$K]$V, k: K, v: V) -> V { m[k] = v; return m[k] }",
+                    "_pp_ptr :: proc(p: ^$T) -> ^T { return p }",
+                ]
+            )
+        )
+
     # Seed one simple global and one Pair struct for core.
     ctx.program.decls.append("Pair :: struct { a: int, b: int }")
     ctx.program.decls.append("_g_acc: int = 3")
@@ -461,6 +529,167 @@ def _gen_guarded_by_stmt(ctx: GenCtx, scope: Scope, indent: int) -> list[str]:
     return [opener, *body, f"{pad}}}"]
 
 
+def _gen_downcast_stmt(ctx: GenCtx, scope: Scope, indent: int) -> list[str]:
+    pad = "\t" * indent
+    variant = ctx.rng.choice(("safe_cast", "safe_bitfield", "no_assert_stmt", "no_assert_proc"))
+    expr = gen_int_expr(ctx, scope)
+
+    if variant == "safe_cast":
+        v = ctx.fresh("dcv")
+        return [
+            f"{pad}{v} := u64(({expr}) & 0xff)",
+            f"{pad}_mix(int(u8({v})))",
+        ]
+    if variant == "safe_bitfield":
+        bf = ctx.fresh("dcbf")
+        return [
+            f"{pad}{bf} := _DC_BF{{a = u8(({expr}) & 0x7f), b = true}}",
+            f"{pad}_mix(int({bf}.a))",
+        ]
+    if variant == "no_assert_stmt":
+        big = ctx.fresh("dcbig")
+        tr = ctx.fresh("dctr")
+        return [
+            f"{pad}{big} := u64(300) + u64(({expr}) & 0xff)",
+            f"{pad}#no_downcast_assert {tr} := u8({big})",
+            f"{pad}_mix(int({tr}))",
+        ]
+    return [f"{pad}_mix(int(_dc_trunc(u64(300) + u64(({expr}) & 0xff))))"]
+
+
+def _gen_optional_ok_stmt(ctx: GenCtx, scope: Scope, indent: int) -> list[str]:
+    pad = "\t" * indent
+    variant = ctx.rng.choice(("single_ok", "multi_ok", "alloc_ok", "explicit_false", "explicit_alloc_false"))
+    expr = gen_int_expr(ctx, scope)
+
+    if variant == "single_ok":
+        ov = ctx.fresh("ov")
+        scope.add(Sym(ov, "int", Prop.MUTABLE))
+        return [f"{pad}{ov} := _opt_int({expr}, true)", f"{pad}_mix({ov})"]
+    if variant == "multi_ok":
+        oa = ctx.fresh("oa")
+        ob = ctx.fresh("ob")
+        return [f"{pad}{oa}, {ob} := _opt_pair({expr}, true)", f"{pad}_mix({oa} + {ob})"]
+    if variant == "alloc_ok":
+        av = ctx.fresh("av")
+        return [f"{pad}{av} := _opt_alloc({expr}, true)", f"{pad}_mix({av})"]
+    if variant == "explicit_false":
+        ov = ctx.fresh("ov")
+        ok = ctx.fresh("ok")
+        return [
+            f"{pad}{ov}, {ok} := _opt_int({expr}, false)",
+            f"{pad}if !{ok} {{ _mix({ov} + 7) }}",
+        ]
+    av = ctx.fresh("av")
+    err = ctx.fresh("err")
+    return [
+        f"{pad}{av}, {err} := _opt_alloc({expr}, false)",
+        f"{pad}if {err} != .None {{ _mix({av} + 9) }}",
+    ]
+
+
+def _gen_soa_stmt(ctx: GenCtx, scope: Scope, indent: int) -> list[str]:
+    pad = "\t" * indent
+    variant = ctx.rng.choice(("fixed", "dynamic", "capped", "enum_dense"))
+    v1 = gen_int_expr(ctx, scope)
+    v2 = gen_int_expr(ctx, scope)
+
+    if variant == "fixed":
+        sa = ctx.fresh("sa")
+        idx = ctx.fresh("sx")
+        return [
+            f"{pad}{sa}: #soa[4]_Soa_Elem",
+            f"{pad}{sa}[0] = _Soa_Elem{{x = {v1}, y = {v2}}}",
+            f"{pad}{sa}[3] = _Soa_Elem{{x = {v2}, y = {v1}}}",
+            f"{pad}for &{idx} in {sa}.x {{ {idx} += 1 }}",
+            f"{pad}_mix({sa}.x[0] + {sa}.y[3])",
+        ]
+    if variant == "dynamic":
+        sd = ctx.fresh("sd")
+        sub = ctx.fresh("ssub")
+        xs = ctx.fresh("sxs")
+        ys = ctx.fresh("sys")
+        return [
+            f"{pad}{sd}: #soa[dynamic]_Soa_Elem",
+            f"{pad}defer delete({sd})",
+            f"{pad}append(&{sd}, _Soa_Elem{{x = {v1}, y = {v2}}})",
+            f"{pad}append(&{sd}, _Soa_Elem{{x = {v2}, y = {v1}}})",
+            f"{pad}{sub} := {sd}.x[0:len({sd})]",
+            f"{pad}{xs}, {ys} := soa_unzip({sd}[:])",
+            f"{pad}_mix({sub}[0] + {xs}[0] + {ys}[0])",
+        ]
+    if variant == "capped":
+        sc = ctx.fresh("sc")
+        el = ctx.fresh("sel")
+        return [
+            f"{pad}{sc}: #soa[dynamic; 4]_Soa_Elem",
+            f"{pad}append(&{sc}, _Soa_Elem{{x = {v1}, y = {v2}}})",
+            f"{pad}append(&{sc}, _Soa_Elem{{x = {v2}, y = {v1}}})",
+            f"{pad}for {el} in {sc} {{ _mix({el}.x + {el}.y) }}",
+        ]
+    se = ctx.fresh("se")
+    de = ctx.fresh("de")
+    return [
+        f"{pad}{se}: #soa[_Soa_Dir]_Soa_Elem",
+        f"{pad}{se}[.N] = _Soa_Elem{{x = {v1}, y = {v2}}}",
+        f"{pad}{se}[.E] = _Soa_Elem{{x = {v2}, y = {v1}}}",
+        f"{pad}{de}: [_Soa_Dir]int = {{ .N = 1, .E = 2, .S = 3, .W = 4 }}",
+        f"{pad}_mix({se}.x[.N] + {de}[.E])",
+    ]
+
+
+def _gen_parapoly_stmt(ctx: GenCtx, scope: Scope, indent: int) -> list[str]:
+    pad = "\t" * indent
+    variants = ["box", "arr_fixed_enum", "anon_union", "poly_map"]
+    local_nc = scope.visible_syms(lambda s: s.odin_type == "NC_Res")
+    if local_nc:
+        variants.append("nc_ptr")
+    if Feature.LAMBDA in ctx.enabled:
+        variants.append("box_lambda")
+
+    variant = ctx.rng.choice(variants)
+    expr = gen_int_expr(ctx, scope)
+
+    if variant == "box":
+        b1 = ctx.fresh("ppb")
+        b2 = ctx.fresh("ppi")
+        return [
+            f"{pad}{b1} := _PP_Box(int){{item = {expr}, tag = 1}}",
+            f"{pad}{b2} := _PP_Box(i32){{item = i32(({expr}) & 0x7fff), tag = 2}}",
+            f"{pad}_mix(_pp_box_get({b1}) + int(_pp_id(_pp_box_get({b2}))))",
+        ]
+    if variant == "arr_fixed_enum":
+        fa = ctx.fresh("ppfa")
+        ea = ctx.fresh("ppea")
+        return [
+            f"{pad}{fa} := [3]int{{{expr}, 2, 3}}",
+            f"{pad}{ea}: [_PP_Dir]int = {{ .N = 1, .E = 2, .S = 3, .W = 4 }}",
+            f"{pad}_mix(_pp_arr_sum({fa}) + _pp_arr_sum({ea}))",
+        ]
+    if variant == "anon_union":
+        u = ctx.fresh("ppu")
+        return [
+            f"{pad}{u}: union{{int, bool}} = {expr}",
+            f"{pad}_mix(_pp_union_get({u}))",
+        ]
+    if variant == "poly_map":
+        pm = ctx.fresh("ppm")
+        return [
+            f"{pad}{pm} := make(map[int]int)",
+            f"{pad}defer delete({pm})",
+            f"{pad}_mix(_pp_map_put(&{pm}, 1, {expr}))",
+        ]
+    if variant == "nc_ptr":
+        nc = ctx.rng.choice(local_nc)
+        return [f"{pad}_mix(_pp_ptr(&{nc.name}).tag)"]
+    pb = ctx.fresh("pplb")
+    lp = ctx.fresh("ppx")
+    return [
+        f"{pad}{pb} := _PP_Box(lambda(int) -> int){{item = lambda []({lp}: int) -> int {{ return {lp} + 2 }}, tag = 1}}",
+        f"{pad}_mix(_pp_box_get({pb})({expr}))",
+    ]
+
+
 def _maybe_inject_sabotage(ctx: GenCtx, scope: Scope, indent: int) -> list[str] | None:
     if ctx.sabotage_done or ctx.sabotage_target is None:
         return None
@@ -480,7 +709,10 @@ def _maybe_inject_sabotage(ctx: GenCtx, scope: Scope, indent: int) -> list[str] 
         ctx.program.expected = Expected.ERROR
         ctx.program.expected_substr = "Invalid use of #no_copy"
         nc = ctx.fresh("nc_s")
-        choice = ctx.rng.choice(("copy_init", "copy_assign", "pass_by_value"))
+        choices = ["copy_init", "copy_assign", "pass_by_value"]
+        if Feature.LAMBDA in ctx.enabled:
+            choices.append("lambda_by_val")
+        choice = ctx.rng.choice(choices)
         ctx.program.sabotage_kind = f"no_copy:{choice}"
         if choice == "copy_init":
             bad = ctx.fresh("nc_bad")
@@ -492,6 +724,13 @@ def _maybe_inject_sabotage(ctx: GenCtx, scope: Scope, indent: int) -> list[str] 
                 f"{pad}{dst}: NC_Res",
                 f"{pad}{dst} = {nc}",
                 f"{pad}_mix({dst}.tag)",
+            ]
+        if choice == "lambda_by_val":
+            lam = ctx.fresh("nc_lam")
+            return [
+                f"{pad}{nc} := _nc_make(5)",
+                f"{pad}{lam} := lambda [{nc}]() -> int {{ return {nc}.tag }}",
+                f"{pad}_mix({lam}())",
             ]
         return [f"{pad}{nc} := _nc_make(5)", f"{pad}_mix(_nc_consume({nc}))"]
 
@@ -578,6 +817,65 @@ def _maybe_inject_sabotage(ctx: GenCtx, scope: Scope, indent: int) -> list[str] 
             ]
         return None
 
+    if target == Feature.DOWNCAST:
+        ctx.sabotage_done = True
+        ctx.program.expected = Expected.RUNTIME_TRAP
+        ctx.program.expected_substr = "Invalid downcast from"
+        choice = ctx.rng.choice(("narrow_u8", "signedness", "bitfield", "proc_tag"))
+        ctx.program.sabotage_kind = f"downcast:{choice}"
+        if choice == "narrow_u8":
+            x = ctx.fresh("dcx")
+            return [f"{pad}{x} := u64(256)", f"{pad}_mix(int(u8({x})))"]
+        if choice == "signedness":
+            x = ctx.fresh("dcx")
+            return [f"{pad}{x} := max(u64)", f"{pad}_mix(int(i64({x})))"]
+        if choice == "bitfield":
+            x = ctx.fresh("dcx")
+            bf = ctx.fresh("dcbf")
+            return [
+                f"{pad}{x} := u8(128)",
+                f"{pad}{bf} := _DC_BF{{a = {x}, b = true}}",
+                f"{pad}_mix(int({bf}.a))",
+            ]
+        return [f"{pad}_mix(int(_dc_checked(256)))"]
+
+    if target == Feature.OPTIONAL_OK:
+        ctx.sabotage_done = True
+        ctx.program.expected = Expected.RUNTIME_TRAP
+        ctx.program.expected_substr = "Invalid optional value"
+        choice = ctx.rng.choice(("single", "alloc", "multi"))
+        ctx.program.sabotage_kind = f"optional_ok:{choice}"
+        if choice == "single":
+            return [f"{pad}_ = _opt_int(1, false)"]
+        if choice == "alloc":
+            return [f"{pad}_ = _opt_alloc(1, false)"]
+        return [f"{pad}_, _ = _opt_pair(1, false)"]
+
+    if target == Feature.SOA:
+        ctx.sabotage_done = True
+        ctx.program.expected = Expected.WARNING
+        ctx.program.expected_substr = "It is unsafe to return"
+        ctx.program.sabotage_kind = "soa:slice_escape"
+        ctx.program.decls.append(
+            "\n".join(
+                [
+                    "_soa_bad_escape :: proc() -> []int {",
+                    "\ta: #soa[4]_Soa_Elem",
+                    "\ts := a.x[:]",
+                    "\treturn s",
+                    "}",
+                ]
+            )
+        )
+        return [f"{pad}_mix(len(_soa_bad_escape()))"]
+
+    if target == Feature.PARAPOLY:
+        ctx.sabotage_done = True
+        ctx.program.expected = Expected.ERROR
+        ctx.program.expected_substr = "does not satisfy the polymorphic constraint"
+        ctx.program.sabotage_kind = "parapoly:bad_constraint"
+        return [f"{pad}_mix(_pp_box_get(42))"]
+
     return None
 
 
@@ -603,13 +901,28 @@ def gen_block(ctx: GenCtx, scope: Scope, stmts_budget: int, indent: int = 1) -> 
             lines.extend(_gen_escape_stmt(ctx, scope, indent))
         elif chosen == Feature.GUARDED_BY:
             lines.extend(_gen_guarded_by_stmt(ctx, scope, indent))
+        elif chosen == Feature.DOWNCAST:
+            lines.extend(_gen_downcast_stmt(ctx, scope, indent))
+        elif chosen == Feature.OPTIONAL_OK:
+            lines.extend(_gen_optional_ok_stmt(ctx, scope, indent))
+        elif chosen == Feature.SOA:
+            lines.extend(_gen_soa_stmt(ctx, scope, indent))
+        elif chosen == Feature.PARAPOLY:
+            lines.extend(_gen_parapoly_stmt(ctx, scope, indent))
     return lines
 
 
 def _sabotage_candidates(features: Feature) -> list[Feature]:
-    # By-value #no_copy capture in lambda is not rejected on current master,
-    # so only with/no_copy/escape/guarded_by are registered as sabotage targets.
-    supported = (Feature.WITH, Feature.NO_COPY, Feature.ESCAPE, Feature.GUARDED_BY)
+    supported = (
+        Feature.WITH,
+        Feature.NO_COPY,
+        Feature.ESCAPE,
+        Feature.GUARDED_BY,
+        Feature.DOWNCAST,
+        Feature.OPTIONAL_OK,
+        Feature.SOA,
+        Feature.PARAPOLY,
+    )
     return [f for f in supported if f in features]
 
 

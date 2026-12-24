@@ -26,6 +26,10 @@ class FuzzerEndToEndTest(unittest.TestCase):
             Feature.CORE | Feature.NO_COPY,
             Feature.CORE | Feature.ESCAPE,
             Feature.CORE | Feature.GUARDED_BY,
+            Feature.CORE | Feature.DOWNCAST,
+            Feature.CORE | Feature.OPTIONAL_OK,
+            Feature.CORE | Feature.SOA,
+            Feature.CORE | Feature.PARAPOLY,
         )
         for feat in cases:
             for seed in (1, 2, 3):
@@ -50,17 +54,48 @@ class FuzzerEndToEndTest(unittest.TestCase):
                 )
 
     def test_sabotage_diagnostics(self) -> None:
-        for feat in (Feature.WITH, Feature.NO_COPY, Feature.ESCAPE, Feature.GUARDED_BY):
+        for feat in (
+            Feature.WITH,
+            Feature.NO_COPY,
+            Feature.ESCAPE,
+            Feature.GUARDED_BY,
+            Feature.DOWNCAST,
+            Feature.OPTIONAL_OK,
+            Feature.SOA,
+            Feature.PARAPOLY,
+        ):
             for seed in range(1, 5):
                 with self.subTest(feature=feat, seed=seed):
                     prog = generate_program(seed=seed, features=Feature.CORE | feat, sabotage=True)
-                    self.assertIn(prog.expected, (Expected.ERROR, Expected.WARNING))
+                    self.assertIn(
+                        prog.expected,
+                        (Expected.ERROR, Expected.WARNING, Expected.RUNTIME_TRAP),
+                    )
                     res = self._eval(prog, diff_opt=False)
                     self.assertEqual(
                         res.outcome,
                         Outcome.PASS,
                         msg=f"sabotage={prog.sabotage_kind} {res.detail}\n---stderr---\n{res.stderr}\n---src---\n{prog.render()}",
                     )
+
+    def test_no_copy_lambda_capture_sabotage(self) -> None:
+        saw_lambda_by_val = False
+        for seed in range(1, 40):
+            prog = generate_program(
+                seed=seed,
+                features=Feature.CORE | Feature.LAMBDA | Feature.NO_COPY,
+                sabotage=True,
+            )
+            if prog.sabotage_kind == "no_copy:lambda_by_val":
+                saw_lambda_by_val = True
+                res = self._eval(prog, diff_opt=False)
+                self.assertEqual(
+                    res.outcome,
+                    Outcome.PASS,
+                    msg=f"{res.detail}\n---stderr---\n{res.stderr}\n---src---\n{prog.render()}",
+                )
+                break
+        self.assertTrue(saw_lambda_by_val)
 
     def test_corpus_mutator_smoke(self) -> None:
         corpus = collect_corpus(ODIN_ROOT)
