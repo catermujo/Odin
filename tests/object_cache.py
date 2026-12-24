@@ -76,6 +76,10 @@ change :: proc(x: ^[64]int) {
     report = build_and_run("x[0] = 99", "7 99")
     assert re.search(r"object cache: [1-9]\d* reused", report), report
 
+    # Exercise the full-hit build path after invalidating a caller.
+    report = build_and_run("x[0] = 99", "7 99")
+    assert re.search(r"object cache: [1-9]\d* reused, 0 generated", report), report
+
     # A parallel build can split library packages into more objects. The four
     # single-file packages here must still reach the linker in module order.
     uncached = os.environ.copy()

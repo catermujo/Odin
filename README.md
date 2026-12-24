@@ -45,6 +45,8 @@ The linker receives objects in stable module order regardless of worker completi
 Set `ODIN_OBJECT_CACHE=1` to reuse object files in separate-module builds on supported hosts.
 Odin checks the cache after cross-module analysis so an edit to a callee can invalidate its callers.
 A hit skips LLVM optimization and object emission for that module.
+For `odin build`, process exit reclaims LLVM memory for cache hits. `odin run` and `odin test` release it
+before linking so the compiler does not hold it while the program runs.
 On Windows, CodeView uses compact names for exceptionally long generated type descriptions and splits large
 synthetic debug type records. These limits apply to debug metadata. The compiler retains the original enum members,
 types, and object cache.

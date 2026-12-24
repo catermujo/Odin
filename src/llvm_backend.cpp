@@ -3559,7 +3559,11 @@ gb_internal WORKER_TASK_PROC(lb_llvm_module_pass_worker_proc) {
 			wd->m->cache_hit = true;
 			wd->m->is_non_empty = true;
 			wd->m->object_path = cached;
-			lb_dispose_module_llvm_resources(wd->m);
+			// A standalone build exits after linking. Let the OS reclaim cached IR
+			// in bulk, but release it before waiting on a program or test suite.
+			if (build_context.command_kind != Command_build) {
+				lb_dispose_module_llvm_resources(wd->m);
+			}
 			if (wd->profile_enabled) {
 				wd->profile_ticks = time_stamp_time_now()-start;
 			}
