@@ -117,10 +117,10 @@ gb_internal void unpark_all(Parker *p);
 
 gb_internal u32  thread_current_id(void);
 
-gb_internal void thread_init                     (ThreadPool *pool, Thread *t, isize idx);
-gb_internal void thread_init_and_start           (ThreadPool *pool, Thread *t, isize idx);
-gb_internal void thread_join_and_destroy(Thread *t);
-gb_internal void thread_set_name        (Thread *t, char const *name);
+gb_internal void thread_init    (ThreadPool *pool, Thread *t, isize idx);
+gb_internal void thread_start   (Thread *t);
+gb_internal void thread_join    (Thread *t);
+gb_internal void thread_set_name(Thread *t, char const *name);
 
 gb_internal void yield_thread(void);
 gb_internal void yield_process(void);
@@ -647,8 +647,7 @@ gb_internal void thread_init(ThreadPool *pool, Thread *t, isize idx) {
 	thread_init_arenas(t);
 }
 
-gb_internal void thread_init_and_start(ThreadPool *pool, Thread *t, isize idx) {
-	thread_init(pool, t, idx);
+gb_internal void thread_start(Thread *t) {
 	isize stack_size = 1 * 1024 * 1024; // 1 MiB (LLVM takes a lot of stack space)
 
 #if defined(GB_SYSTEM_WINDOWS)
@@ -668,7 +667,7 @@ gb_internal void thread_init_and_start(ThreadPool *pool, Thread *t, isize idx) {
 #endif
 }
 
-gb_internal void thread_join_and_destroy(Thread *t) {
+gb_internal void thread_join(Thread *t) {
 #if defined(GB_SYSTEM_WINDOWS)
 	WaitForSingleObject(t->win32_handle, INFINITE);
 	CloseHandle(t->win32_handle);
@@ -677,8 +676,6 @@ gb_internal void thread_join_and_destroy(Thread *t) {
 	pthread_join(t->posix_handle, NULL);
 	t->posix_handle = 0;
 #endif
-
-	thread_queue_destroy(&t->queue);
 }
 
 gb_internal void thread_set_name(Thread *t, char const *name) {

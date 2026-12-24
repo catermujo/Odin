@@ -67,13 +67,14 @@ gb_internal void thread_pool_init(ThreadPool *pool, isize worker_count, char con
 	// NOTE: this needs to be initialized before any thread starts
 	pool->running.store(true, std::memory_order_seq_cst);
 
-	// setup the main thread
-	thread_init(pool, &pool->threads[0], 0);
+	// A worker can try to steal from any queue as soon as it starts.
+	for_array(i, pool->threads) {
+		thread_init(pool, &pool->threads[i], i);
+	}
 	current_thread = &pool->threads[0];
 
 	for_array_off(i, 1, pool->threads) {
-		Thread *t = &pool->threads[i];
-		thread_init_and_start(pool, t, i);
+		thread_start(&pool->threads[i]);
 	}
 }
 
@@ -84,7 +85,12 @@ gb_internal void thread_pool_destroy(ThreadPool *pool) {
 		Thread *t = &pool->threads[i];
 		pool->tasks_available.fetch_add(1);
 		futex_broadcast(&pool->tasks_available);
-		thread_join_and_destroy(t);
+		thread_join(t);
+	}
+
+	// A worker that is still shutting down can inspect a joined worker's queue.
+	for (Thread &t : pool->threads) {
+		thread_queue_destroy(&t.queue);
 	}
 
 	gb_free(pool->threads_allocator, pool->threads.data);
