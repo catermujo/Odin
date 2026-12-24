@@ -25,17 +25,48 @@ gb_internal ClDataId cb_intern_string_literal(cbGenerator *gen, String s) {
 	return did;
 }
 
+gb_internal ClDataId cb_intern_string16_literal(cbGenerator *gen, String16 s) {
+	gbString name_buf = gb_string_make(temporary_allocator(), ".str16.");
+	name_buf = gb_string_append_fmt(name_buf, "%llu", cast(unsigned long long)(++gen->str_counter));
+	char *err = nullptr;
+	ClDataId did = cl_declare_data(gen->mod, name_buf, CL_LINKAGE_LOCAL, false, false, &err);
+	if (did == CL_INVALID_ID) {
+		cb_report_error("cl_declare_data(string16) failed", err);
+		gen->had_error = true;
+		return CL_INVALID_ID;
+	}
+	isize byte_len = (s.len + 1) * 2;
+	u8 *buf = gb_alloc_array(temporary_allocator(), u8, byte_len);
+	gb_zero_size(buf, byte_len);
+	if (s.len > 0) {
+		gb_memmove(buf, s.text, s.len * 2);
+	}
+	if (!cl_define_data(gen->mod, did, buf, cast(size_t)byte_len, false, 2, nullptr, nullptr, 0, &err)) {
+		cb_report_error("cl_define_data(string16) failed", err);
+		gen->had_error = true;
+	}
+	return did;
+}
+
 gb_internal void cb_exact_to_u128(ExactValue const &ev, u64 *out_lo, u64 *out_hi) {
 	ExactValue iv = exact_value_to_integer(ev);
-	u64 lo = exact_value_to_u64(iv);
+	bool neg = (iv.value_integer.sign != 0);
+	BigInt mag = {};
+	big_int_init(&mag, &iv.value_integer);
+	if (neg) mag.sign = MP_ZPOS;
+	u64 lo = big_int_to_u64(&mag);
 	BigInt shifted = {};
 	BigInt s64 = {};
-	big_int_init(&shifted, &iv.value_integer);
 	big_int_from_u64(&s64, 64);
-	big_int_shr(&shifted, &shifted, &s64);
+	big_int_shr(&shifted, &mag, &s64);
 	u64 hi = big_int_to_u64(&shifted);
 	big_int_dealloc(&shifted);
 	big_int_dealloc(&s64);
+	big_int_dealloc(&mag);
+	if (neg) {
+		lo = ~lo + 1;
+		hi = ~hi + (lo == 0 ? 1 : 0);
+	}
 	*out_lo = lo;
 	*out_hi = hi;
 }
@@ -123,6 +154,12 @@ gb_internal cbValue cb_emit_const_value(cbProcedure *p, ExactValue const &ev, Ty
 		}
 		u32 cl = cb_scalar_cl_type(t);
 		f64 fv = exact_value_to_f64(ev);
+		if (bt != nullptr && bt->kind == Type_Basic &&
+		    (bt->Basic.kind == Basic_f16 || bt->Basic.kind == Basic_f16le || bt->Basic.kind == Basic_f16be)) {
+			u16 bits = f32_to_f16(cast(f32)fv);
+			if (bt->Basic.kind == Basic_f16be) bits = cast(u16)((bits >> 8) | (bits << 8));
+			return cb_scalar_value(cl_iconst(p->b, CL_I16, cast(i64)bits), t);
+		}
 		if (cl == CL_F32) {
 			return cb_scalar_value(cl_f32const(p->b, cast(f32)fv), t);
 		}
@@ -135,6 +172,23 @@ gb_internal cbValue cb_emit_const_value(cbProcedure *p, ExactValue const &ev, Ty
 		ClValue ptr = cl_symbol_value(p->b, CL_I64, gv);
 		Type *bt = base_type(t);
 		if (bt->kind == Type_Basic && bt->Basic.kind == Basic_cstring) {
+			return cb_scalar_value(ptr, t);
+		}
+		cbValue v = {};
+		v.kind = cbVal_Scalars;
+		v.type = t;
+		v.scalars.count = 2;
+		v.scalars.vals[0] = ptr;
+		v.scalars.vals[1] = cl_iconst(p->b, CL_I64, s.len);
+		return v;
+	}
+	case ExactValue_String16: {
+		String16 s = ev.value_string16;
+		ClDataId did = cb_intern_string16_literal(p->gen, s);
+		ClGlobalValue gv = cl_import_data(p->gen->mod, p->func, did);
+		ClValue ptr = cl_symbol_value(p->b, CL_I64, gv);
+		Type *bt = base_type(t);
+		if (bt->kind == Type_Basic && bt->Basic.kind == Basic_cstring16) {
 			return cb_scalar_value(ptr, t);
 		}
 		cbValue v = {};
@@ -256,7 +310,13 @@ gb_internal bool cb_encode_const_bytes(
 		case ExactValue_Float:
 		case ExactValue_Rational: {
 			f64 d = exact_value_to_f64(ev);
-			if (sz == 4) {
+			if (sz == 2) {
+				u16 h = f32_to_f16(cast(f32)d);
+				if (bt != nullptr && bt->kind == Type_Basic && bt->Basic.kind == Basic_f16be) {
+					h = cast(u16)((h >> 8) | (h << 8));
+				}
+				gb_memmove(buf + base_off, &h, 2);
+			} else if (sz == 4) {
 				f32 f = cast(f32)d;
 				gb_memmove(buf + base_off, &f, 4);
 			} else if (sz == 8) {
@@ -277,6 +337,17 @@ gb_internal bool cb_encode_const_bytes(
 			ClDataReloc r = {cast(u32)base_off, CL_RELOC_DATA, did, 0};
 			array_add(relocs, r);
 			if (bt->kind == Type_Basic && bt->Basic.kind == Basic_string) {
+				i64 len = s.len;
+				gb_memmove(buf + base_off + 8, &len, 8);
+			}
+			return true;
+		}
+		case ExactValue_String16: {
+			String16 s = ev.value_string16;
+			ClDataId did = cb_intern_string16_literal(gen, s);
+			ClDataReloc r = {cast(u32)base_off, CL_RELOC_DATA, did, 0};
+			array_add(relocs, r);
+			if (bt->kind == Type_Basic && bt->Basic.kind == Basic_string16) {
 				i64 len = s.len;
 				gb_memmove(buf + base_off + 8, &len, 8);
 			}
@@ -369,7 +440,14 @@ gb_internal bool cb_encode_const_bytes(
 				}
 			}
 			if (fi < 0 || fi >= bt->BitField.fields.count || vexpr->tav.mode != Addressing_Constant) return false;
-			u64 v = exact_value_to_u64(vexpr->tav.value());
+			u64 v = 0;
+			ExactValue ev = vexpr->tav.value();
+			if (ev.kind == ExactValue_Integer && ev.value_integer.sign != 0) {
+				u64 hi = 0;
+				cb_exact_to_u128(ev, &v, &hi);
+			} else {
+				v = exact_value_to_u64(ev);
+			}
 			i64 bsz = bt->BitField.bit_sizes[fi];
 			i64 boff = bt->BitField.bit_offsets[fi];
 			u64 mask = bsz >= 64 ? ~0ull : ((1ull << bsz) - 1ull);

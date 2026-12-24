@@ -35,7 +35,8 @@ gb_internal u8 cb_align_shift(i64 align) {
 	if (align <= 1) return 0;
 	u8 shift = 0;
 	i64 a = 1;
-	while (a < align && shift < 12) {
+	// Cranelift arm64 caps stack slot alignment at 16 bytes (shift 4); over-aligned slots align manually.
+	while (a < align && shift < 4) {
 		a <<= 1;
 		shift++;
 	}
@@ -512,6 +513,13 @@ gb_internal ClValue cb_alloc_temp_ptr(cbProcedure *p, i64 sz, i64 al) {
 		}
 		ClGlobalValue gv = cl_import_data(p->gen->mod, p->func, did);
 		return cl_symbol_value(p->b, CL_I64, gv);
+	}
+	if (al > 16) {
+		// Over-aligned stack allocation: pad to align and mask pointer down.
+		ClStackSlot slot = cl_create_stack_slot(p->b, cast(u32)(sz + al - 1), 4);
+		ClValue raw = cl_stack_addr(p->b, CL_I64, slot, 0);
+		ClValue bumped = cl_iadd(p->b, raw, cl_iconst(p->b, CL_I64, al - 1));
+		return cl_band(p->b, bumped, cl_iconst(p->b, CL_I64, ~(al - 1)));
 	}
 	ClStackSlot slot = cl_create_stack_slot(p->b, cast(u32)sz, cb_align_shift(al));
 	return cl_stack_addr(p->b, CL_I64, slot, 0);
