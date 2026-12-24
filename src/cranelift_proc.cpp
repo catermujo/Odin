@@ -19,11 +19,16 @@ gb_internal void cb_init_proc(cbProcedure *p, cbGenerator *gen, Entity *e, Type 
 	map_init(&p->func_refs);
 	map_init(&p->data_refs);
 	map_init(&p->sig_refs);
+	map_init(&p->selector_val_cache);
+	map_init(&p->selector_addr_cache);
 
 	p->entry_block = cl_block_new(p->b);
 	cl_append_block_params_for_function_params(p->b, p->entry_block);
 	cb_start_block(p, p->entry_block);
 	cl_seal_block(p->b, p->entry_block);
+	if (e != nullptr && gen->emit_debug_lines) {
+		cb_set_srcloc(p, e->token.pos);
+	}
 }
 
 gb_internal bool cb_finish_proc(cbProcedure *p) {
@@ -48,6 +53,8 @@ gb_internal bool cb_finish_proc(cbProcedure *p) {
 	map_destroy(&p->func_refs);
 	map_destroy(&p->data_refs);
 	map_destroy(&p->sig_refs);
+	map_destroy(&p->selector_val_cache);
+	map_destroy(&p->selector_addr_cache);
 	return ok;
 }
 

@@ -192,6 +192,10 @@ struct cbProcedure {
 	PtrMap<Entity *, ClFuncRef>     func_refs;
 	PtrMap<Entity *, ClGlobalValue> data_refs;
 	PtrMap<Type *, ClSigRef>        sig_refs;
+
+	// SelectorCallExpr single-evaluation caches
+	PtrMap<Ast *, cbValue> selector_val_cache;
+	PtrMap<Ast *, cbAddr>  selector_addr_cache;
 };
 
 struct cbAnonProc {
@@ -240,11 +244,30 @@ struct cbGenerator : LinkerData {
 	PtrMap<Type *, ClDataId>  map_info_ids;
 	PtrMap<Type *, ClFuncId>  equal_proc_ids;
 	PtrMap<Type *, ClFuncId>  hasher_proc_ids;
+
+	// Startup/cleanup & Darwin Objective-C state
+	ClFuncId                  startup_id;
+	ClFuncId                  cleanup_id;
+	ClFuncId                  objc_init_id;
+	bool                      has_objc_usage;
+	StringMap<ClFuncId>       objc_runtime_funcs;
+	StringMap<ClDataId>       objc_selector_globals;
+	Array<String>             objc_selector_names;
+	StringMap<ClDataId>       objc_class_globals;
+	Array<String>             objc_class_names;
+	StringMap<Type *>         objc_class_impl_types;
+	PtrMap<Type *, ClDataId>  objc_ivar_globals;
+	Array<Type *>             objc_ivar_types;
+
+	// Debug line file table cache (Odin file_id -> Cranelift debug file_id)
+	bool                      emit_debug_lines;
+	PtrMap<void *, u32>       debug_file_ids;
 };
 
-// Error reporting
+// Error reporting & debug lines
 gb_internal void cb_report_error(char const *what, char *err);
 gb_internal void cb_errorf(cbGenerator *gen, char const *fmt, ...);
+gb_internal void cb_set_srcloc(cbProcedure *p, TokenPos const &pos);
 
 // Types (cranelift_type.cpp)
 gb_internal u32  cb_scalar_cl_type(Type *t);
@@ -338,5 +361,18 @@ gb_internal bool cb_finish_proc(cbProcedure *p);
 gb_internal bool cb_emit_proc_body_node(cbGenerator *gen, Entity *e, Type *type, String name, cbProcSig *sig, ClFuncId fid, Ast *proc_lit);
 gb_internal bool cb_emit_proc_body(cbGenerator *gen, Entity *e);
 gb_internal bool cb_emit_anon_proc_body(cbGenerator *gen, cbAnonProc const &ap);
+
+// Darwin Objective-C (cranelift_objc.cpp)
+gb_internal cbValue cb_handle_objc_ivar_for_ptr(cbProcedure *p, cbValue self_val);
+gb_internal cbValue cb_handle_objc_ivar_get(cbProcedure *p, Ast *expr);
+gb_internal cbValue cb_handle_objc_find_selector(cbProcedure *p, Ast *expr);
+gb_internal cbValue cb_handle_objc_register_selector(cbProcedure *p, Ast *expr);
+gb_internal cbValue cb_handle_objc_find_class(cbProcedure *p, Ast *expr);
+gb_internal cbValue cb_handle_objc_register_class(cbProcedure *p, Ast *expr);
+gb_internal cbValue cb_handle_objc_super(cbProcedure *p, Ast *expr);
+gb_internal cbValue cb_handle_objc_send(cbProcedure *p, Ast *expr);
+gb_internal cbValue cb_handle_objc_auto_send(cbProcedure *p, Ast *call_node, Entity *objc_method_ent, ObjcMsgData const &data);
+gb_internal cbValue cb_handle_objc_block(cbProcedure *p, Ast *expr);
+gb_internal void    cb_finalize_objc_names(cbGenerator *gen);
 
 #endif /* ODIN_CRANELIFT_BACKEND_HPP */

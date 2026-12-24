@@ -242,6 +242,9 @@ gb_internal cbLoopTarget *cb_find_loop_target(cbProcedure *p, Ast *label, bool i
 
 gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 	if (stmt == nullptr || p->block_terminated) return;
+	if (p->gen->emit_debug_lines) {
+		cb_set_srcloc(p, ast_token(stmt).pos);
+	}
 
 	switch (stmt->kind) {
 	case Ast_EmptyStmt:

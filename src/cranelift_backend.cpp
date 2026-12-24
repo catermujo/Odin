@@ -7,6 +7,7 @@
 #include "cranelift_expr.cpp"
 #include "cranelift_stmt.cpp"
 #include "cranelift_proc.cpp"
+#include "cranelift_objc.cpp"
 
 gb_internal void cb_report_error(char const *what, char *err) {
 	if (err != nullptr) {
@@ -50,7 +51,70 @@ gb_internal bool cb_init_generator(cbGenerator *gen, Checker *c) {
 	array_init(&gen->anon_procs, heap_allocator());
 	array_init(&gen->emitted_globals, heap_allocator());
 	array_init(&gen->nonconst_globals, heap_allocator());
+	gen->startup_id = CL_INVALID_ID;
+	gen->cleanup_id = CL_INVALID_ID;
+	gen->objc_init_id = CL_INVALID_ID;
+	string_map_init(&gen->objc_runtime_funcs);
+	string_map_init(&gen->objc_selector_globals);
+	array_init(&gen->objc_selector_names, heap_allocator());
+	string_map_init(&gen->objc_class_globals);
+	array_init(&gen->objc_class_names, heap_allocator());
+	string_map_init(&gen->objc_class_impl_types);
+	map_init(&gen->objc_ivar_globals);
+	array_init(&gen->objc_ivar_types, heap_allocator());
+	gen->emit_debug_lines = build_context.ODIN_DEBUG || build_context.debug_line_tables_only;
+	map_init(&gen->debug_file_ids);
 	return true;
+}
+
+gb_internal void cb_set_srcloc(cbProcedure *p, TokenPos const &pos) {
+	if (!p->gen->emit_debug_lines || pos.line <= 0) return;
+	void *key = cast(void *)cast(uintptr)(pos.file_id + 1);
+	u32 dbg_fid = 0;
+	if (u32 *found = map_get(&p->gen->debug_file_ids, key)) {
+		dbg_fid = *found;
+	} else {
+		String path = get_file_path_string(pos.file_id);
+		if (path.len > 0) {
+			char *cpath = alloc_cstring(temporary_allocator(), path);
+			dbg_fid = cl_module_register_debug_file(p->gen->mod, cpath);
+		}
+		map_set(&p->gen->debug_file_ids, key, dbg_fid);
+	}
+	if (dbg_fid != 0) {
+		cl_builder_set_srcloc(p->b, dbg_fid, cast(u32)pos.line);
+	}
+}
+
+gb_internal void cb_configure_object_cache(cbGenerator *gen, char const *triple, u32 opt_level) {
+	char const *flag = gb_get_env("ODIN_OBJECT_CACHE", temporary_allocator());
+	if (flag == nullptr || flag[0] == '\0' || (flag[0] == '0' && flag[1] == '\0')) {
+		return;
+	}
+	String dir = {};
+	if (char const *env_dir = gb_get_env("ODIN_OBJECT_CACHE_DIR", temporary_allocator())) {
+		if (env_dir[0] != '\0') {
+			dir = make_string_c(env_dir);
+		}
+	}
+	if (dir.len == 0) {
+		String out_base = build_context.build_paths[BuildPath_Output].basename;
+		dir = concatenate_strings(temporary_allocator(), out_base, str_lit(".odin-cache"));
+	}
+	gbString cfg = gb_string_make(temporary_allocator(), "cranelift-v1|");
+	cfg = gb_string_append_fmt(
+		cfg, "%s|opt=%u|dbg=%d|lt=%d|bm=%d|cmd=%d|bc=%d|assert=%d",
+		triple, opt_level,
+		cast(int)build_context.ODIN_DEBUG,
+		cast(int)build_context.debug_line_tables_only,
+		cast(int)build_context.build_mode,
+		cast(int)build_context.command_kind,
+		cast(int)build_context.no_bounds_check,
+		cast(int)build_context.ODIN_DISABLE_ASSERT
+	);
+	u64 cfg_hash = gb_murmur64(cfg, gb_string_length(cfg));
+	char *cdir = alloc_cstring(temporary_allocator(), dir);
+	cl_module_set_object_cache(gen->mod, cdir, cfg_hash);
 }
 
 gb_internal u32 cb_opt_level(void) {
@@ -76,30 +140,51 @@ gb_internal bool cb_emit_startup_and_main(cbGenerator *gen, ClFuncId *out_startu
 	char *err = nullptr;
 	bool is_exe = (build_context.build_mode == BuildMode_Executable);
 
-	// 1. __$startup_runtime (runs non-const global inits + @(init) procs)
+	// 1. __$startup_runtime (runs ObjC registration + non-const global inits + @(init) procs)
 	ClSig *void_sig = cl_sig_new(CL_CC_APPLE_AARCH64);
-	ClFuncId startup_id = cl_declare_func(gen->mod, "__$startup_runtime", CL_LINKAGE_LOCAL, void_sig, &err);
-	ClFuncId cleanup_id = cl_declare_func(gen->mod, "__$cleanup_runtime", CL_LINKAGE_LOCAL, void_sig, &err);
+	gen->objc_init_id = cl_declare_func(gen->mod, "__$init_objc_names", CL_LINKAGE_LOCAL, void_sig, &err);
+
+	ClSig *rt_sig = cl_sig_new(CL_CC_APPLE_AARCH64);
+	cl_sig_add_param(rt_sig, CL_I64, CL_PURPOSE_NORMAL);
+	ClFuncId startup_id = cl_declare_func(gen->mod, "__$startup_runtime", CL_LINKAGE_LOCAL, rt_sig, &err);
+	ClFuncId cleanup_id = cl_declare_func(gen->mod, "__$cleanup_runtime", CL_LINKAGE_LOCAL, rt_sig, &err);
+	gen->startup_id = startup_id;
+	gen->cleanup_id = cleanup_id;
 	*out_startup = startup_id;
 	*out_cleanup = cleanup_id;
 
+	ClDataId startup_guard_did = cl_declare_data(gen->mod, "__$startup_runtime_has_run", CL_LINKAGE_LOCAL, true, false, &err);
+	cl_define_data(gen->mod, startup_guard_did, nullptr, 1, true, 1, nullptr, nullptr, 0, &err);
+	ClDataId cleanup_guard_did = cl_declare_data(gen->mod, "__$cleanup_runtime_done", CL_LINKAGE_LOCAL, true, false, &err);
+	cl_define_data(gen->mod, cleanup_guard_did, nullptr, 1, true, 1, nullptr, nullptr, 0, &err);
+
 	cbProcSig ps = {};
 	ps.cl_cc = CL_CC_APPLE_AARCH64;
-	ps.cl_sig = void_sig;
+	ps.cl_sig = rt_sig;
+	ps.has_context = true;
 	ps.ret.kind = cbAbi_Ignore;
 	array_init(&ps.params, temporary_allocator());
 
 	{
 		cbProcedure p = {};
 		cb_init_proc(&p, gen, nullptr, nullptr, str_lit("__$startup_runtime"), &ps, startup_id);
-		// Allocate a zeroed stack runtime.Context for @(init) & global init expressions.
-		i64 ctx_sz = t_context != nullptr ? gb_max(1, type_size_of(t_context)) : 128;
-		ClStackSlot ctx_slot = cl_create_stack_slot(p.b, cast(u32)ctx_sz, 3);
-		ClValue ctx_ptr = cl_stack_addr(p.b, CL_I64, ctx_slot, 0);
-		cb_emit_memset_zero(&p, ctx_ptr, ctx_sz, 8);
+		ClValue ctx_ptr = cl_block_param(p.b, p.entry_block, 0);
 		p.has_context = true;
 		p.context_ptr = ctx_ptr;
 		p.in_global_init = true;
+
+		// Run startup at most once (safe across multiple exported dylib entry points).
+		ClGlobalValue sgv = cl_import_data(gen->mod, p.func, startup_guard_did);
+		ClValue sptr = cl_symbol_value(p.b, CL_I64, sgv);
+		ClValue already = cl_load(p.b, CL_I8, sptr, 0, CL_MEM_NORMAL);
+		ClBlock run_blk = cl_block_new(p.b);
+		ClBlock done_blk = cl_block_new(p.b);
+		cb_emit_brif(&p, already, done_blk, run_blk);
+		cb_start_block(&p, run_blk);
+		cl_store(p.b, cl_iconst(p.b, CL_I8, 1), sptr, 0, CL_MEM_NORMAL);
+
+		ClFuncRef objc_ref = cl_import_func(gen->mod, p.func, gen->objc_init_id);
+		cl_call(p.b, objc_ref, nullptr, 0, nullptr, 0);
 
 		for (Entity *ge : gen->nonconst_globals) {
 			DeclInfo *decl = decl_info_of_entity(ge);
@@ -111,11 +196,6 @@ gb_internal bool cb_emit_startup_and_main(cbGenerator *gen, ClFuncId *out_startu
 			ClGlobalValue gv = cb_import_global(&p, ge);
 			cb_store_to_ptr(&p, cl_symbol_value(p.b, CL_I64, gv), v, ge->type);
 		}
-		Entity *init_ctx_proc = cb_find_runtime_proc(gen, "__init_context");
-		if (init_ctx_proc != nullptr) {
-			ClFuncRef iref = cb_import_proc(&p, init_ctx_proc);
-			cl_call(p.b, iref, &ctx_ptr, 1, nullptr, 0);
-		}
 		for (Entity *ie : gen->info->init_procedures) {
 			if (ie == nullptr || ie->kind != Entity_Procedure) continue;
 			ClFuncRef fref = cb_import_proc(&p, ie);
@@ -126,27 +206,29 @@ gb_internal bool cb_emit_startup_and_main(cbGenerator *gen, ClFuncId *out_startu
 				cl_call(p.b, fref, nullptr, 0, nullptr, 0);
 			}
 		}
+		cb_emit_jump(&p, done_blk);
+		cb_start_block(&p, done_blk);
 		cl_return(p.b, nullptr, 0);
 		p.block_terminated = true;
 		cb_finish_proc(&p);
 	}
 
-	// 2. __$cleanup_runtime (runs @(fini) procs)
+	// 2. __$cleanup_runtime (runs @(fini) procs at most once via atomic xchg)
 	{
 		cbProcedure p = {};
 		cb_init_proc(&p, gen, nullptr, nullptr, str_lit("__$cleanup_runtime"), &ps, cleanup_id);
-		i64 ctx_sz = t_context != nullptr ? gb_max(1, type_size_of(t_context)) : 128;
-		ClStackSlot ctx_slot = cl_create_stack_slot(p.b, cast(u32)ctx_sz, 3);
-		ClValue ctx_ptr = cl_stack_addr(p.b, CL_I64, ctx_slot, 0);
-		cb_emit_memset_zero(&p, ctx_ptr, ctx_sz, 8);
+		ClValue ctx_ptr = cl_block_param(p.b, p.entry_block, 0);
 		p.has_context = true;
 		p.context_ptr = ctx_ptr;
 
-		Entity *init_ctx_proc = cb_find_runtime_proc(gen, "__init_context");
-		if (init_ctx_proc != nullptr) {
-			ClFuncRef iref = cb_import_proc(&p, init_ctx_proc);
-			cl_call(p.b, iref, &ctx_ptr, 1, nullptr, 0);
-		}
+		ClGlobalValue cgv = cl_import_data(gen->mod, p.func, cleanup_guard_did);
+		ClValue cptr = cl_symbol_value(p.b, CL_I64, cgv);
+		ClValue was_done = cl_atomic_rmw(p.b, CL_I8, CL_ATOMIC_XCHG, cptr, cl_iconst(p.b, CL_I8, 1), CL_MEM_NORMAL);
+		ClBlock run_blk = cl_block_new(p.b);
+		ClBlock done_blk = cl_block_new(p.b);
+		cb_emit_brif(&p, was_done, done_blk, run_blk);
+		cb_start_block(&p, run_blk);
+
 		for (Entity *fe : gen->info->fini_procedures) {
 			if (fe == nullptr || fe->kind != Entity_Procedure) continue;
 			ClFuncRef fref = cb_import_proc(&p, fe);
@@ -157,10 +239,13 @@ gb_internal bool cb_emit_startup_and_main(cbGenerator *gen, ClFuncId *out_startu
 				cl_call(p.b, fref, nullptr, 0, nullptr, 0);
 			}
 		}
+		cb_emit_jump(&p, done_blk);
+		cb_start_block(&p, done_blk);
 		cl_return(p.b, nullptr, 0);
 		p.block_terminated = true;
 		cb_finish_proc(&p);
 	}
+	cl_sig_free(rt_sig);
 	cl_sig_free(void_sig);
 
 	// 3. Exported C main(argc, argv) -> i32
@@ -199,8 +284,23 @@ gb_internal bool cb_emit_startup_and_main(cbGenerator *gen, ClFuncId *out_startu
 			}
 		}
 
+		i64 main_ctx_sz = t_context != nullptr ? gb_max(1, type_size_of(t_context)) : 128;
+		ClStackSlot main_ctx_slot = cl_create_stack_slot(b, cast(u32)main_ctx_sz, 3);
+		ClValue main_ctx_ptr = cl_stack_addr(b, CL_I64, main_ctx_slot, 0);
+		if (main_ctx_sz <= 64) {
+			cl_emit_small_memset(b, main_ctx_ptr, 0, cast(u64)main_ctx_sz, 8);
+		} else {
+			cl_call_memset(b, gen->mod, main_ctx_ptr, cl_iconst(b, CL_I8, 0), cl_iconst(b, CL_I64, main_ctx_sz), 8);
+		}
+		Entity *main_init_ctx_proc = cb_find_runtime_proc(gen, "__init_context");
+		if (main_init_ctx_proc != nullptr) {
+			ClFuncId ic_fid = cb_declare_proc(gen, main_init_ctx_proc);
+			ClFuncRef ic_ref = cl_import_func(gen->mod, main_func, ic_fid);
+			cl_call(b, ic_ref, &main_ctx_ptr, 1, nullptr, 0);
+		}
+
 		ClFuncRef startup_ref = cl_import_func(gen->mod, main_func, startup_id);
-		cl_call(b, startup_ref, nullptr, 0, nullptr, 0);
+		cl_call(b, startup_ref, &main_ctx_ptr, 1, nullptr, 0);
 
 		ClValue exit_code = cl_iconst(b, CL_I32, 0);
 		if (build_context.command_kind == Command_test) {
@@ -322,7 +422,7 @@ gb_internal bool cb_emit_startup_and_main(cbGenerator *gen, ClFuncId *out_startu
 		}
 
 		ClFuncRef cleanup_ref = cl_import_func(gen->mod, main_func, cleanup_id);
-		cl_call(b, cleanup_ref, nullptr, 0, nullptr, 0);
+		cl_call(b, cleanup_ref, &main_ctx_ptr, 1, nullptr, 0);
 
 		cl_return(b, &exit_code, 1);
 		cl_seal_all_blocks(b);
@@ -357,11 +457,13 @@ gb_internal bool cb_generate_code(cbGenerator *gen, CodeGenGlobalPlan const &pla
 
 	char *err = nullptr;
 	char const *triple = alloc_cstring(temporary_allocator(), build_context.metrics.target_triplet);
-	gen->mod = cl_module_new("odin_main", triple, "", cb_opt_level(), true, true, &err);
+	u32 opt_level = cb_opt_level();
+	gen->mod = cl_module_new("odin_main", triple, "", opt_level, true, true, &err);
 	if (gen->mod == nullptr) {
 		cb_report_error("cl_module_new failed", err);
 		return false;
 	}
+	cb_configure_object_cache(gen, triple, opt_level);
 	gen->ptr_type = cl_module_pointer_type(gen->mod);
 	gen->default_cc = cl_module_default_cc(gen->mod);
 
@@ -426,6 +528,14 @@ gb_internal bool cb_generate_code(cbGenerator *gen, CodeGenGlobalPlan const &pla
 	for (Entity *fe : gen->info->fini_procedures) {
 		cb_declare_proc(gen, fe);
 	}
+	if (build_context.build_mode == BuildMode_DynamicLibrary || build_context.no_entry_point) {
+		for (Entity *e : gen->info->entities) {
+			if (e != nullptr && e->kind == Entity_Procedure && !e->Procedure.is_foreign &&
+			    (e->Procedure.is_export || (e->flags & EntityFlag_Require) != 0)) {
+				cb_declare_proc(gen, e);
+			}
+		}
+	}
 
 	// Emit startup, cleanup, and C main
 	ClFuncId startup_id = CL_INVALID_ID;
@@ -453,6 +563,10 @@ gb_internal bool cb_generate_code(cbGenerator *gen, CodeGenGlobalPlan const &pla
 	drain_queues();
 	if (!gen->had_error) {
 		cb_emit_type_info_data(gen);
+		drain_queues();
+	}
+	if (!gen->had_error) {
+		cb_finalize_objc_names(gen);
 		drain_queues();
 	}
 

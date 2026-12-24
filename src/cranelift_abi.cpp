@@ -16,12 +16,10 @@ gb_internal String cb_entity_name(cbGenerator *gen, Entity *e) {
 	String name = {};
 	if (e->kind == Entity_Procedure) {
 		EntityProcedureCold const *cold = entity_procedure_cold(e);
-		if ((e->flags & EntityFlag_CustomLinkName) || (e->Procedure.is_foreign && cold->link_name.len != 0)) {
+		if (((e->flags & EntityFlag_CustomLinkName) || e->Procedure.is_foreign || e->Procedure.is_export || (e->flags & EntityFlag_CustomLinkage_Strong) || (e->flags & EntityFlag_Require)) && cold->link_name.len != 0) {
 			name = cold->link_name;
 		} else if (e->Procedure.is_foreign) {
 			name = e->token.string;
-		} else if (e->Procedure.is_export && cold->link_name.len != 0) {
-			name = cold->link_name;
 		} else if (e->Procedure.is_export) {
 			name = e->token.string;
 		} else {
@@ -290,13 +288,27 @@ gb_internal ClFuncId cb_declare_proc(cbGenerator *gen, Entity *e) {
 		cb_add_foreign_library(gen, entity_procedure_cold(e)->foreign_library);
 	}
 	String name = cb_entity_name(gen, e);
+	if (name == "__$startup_runtime" && gen->startup_id != CL_INVALID_ID) {
+		cbProcSig *sig = cb_compute_proc_sig(gen, e->type, false, false, false);
+		map_set(&gen->proc_sigs, e, sig);
+		map_set(&gen->func_ids, e, gen->startup_id);
+		return gen->startup_id;
+	}
+	if (name == "__$cleanup_runtime" && gen->cleanup_id != CL_INVALID_ID) {
+		cbProcSig *sig = cb_compute_proc_sig(gen, e->type, false, false, false);
+		map_set(&gen->proc_sigs, e, sig);
+		map_set(&gen->func_ids, e, gen->cleanup_id);
+		return gen->cleanup_id;
+	}
 	cbProcSig *sig = cb_compute_proc_sig(gen, e->type, is_foreign, is_export, is_c_vararg);
 	map_set(&gen->proc_sigs, e, sig);
 
+	bool is_strong = (e->flags & EntityFlag_CustomLinkage_Strong) != 0;
+	bool is_req_exported = (e->flags & EntityFlag_Require) != 0 && !is_foreign && entity_procedure_cold(e)->link_name.len != 0;
 	u32 linkage = CL_LINKAGE_LOCAL;
 	if (is_foreign) {
 		linkage = CL_LINKAGE_IMPORT;
-	} else if (is_export) {
+	} else if (is_export || is_strong || is_req_exported) {
 		linkage = CL_LINKAGE_EXPORT;
 	}
 	char *cname = alloc_cstring(temporary_allocator(), name);

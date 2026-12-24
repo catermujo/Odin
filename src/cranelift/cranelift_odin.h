@@ -157,6 +157,8 @@ ClModule *cl_module_new(
 );
 uint32_t cl_module_pointer_type(const ClModule *mod);
 uint32_t cl_module_default_cc(const ClModule *mod);
+void cl_module_set_object_cache(ClModule *mod, const char *cache_dir, uint64_t config_hash);
+uint32_t cl_module_register_debug_file(ClModule *mod, const char *path);
 bool cl_module_finish_to_file(ClModule *mod, const char *obj_path, char **out_err);
 void cl_module_free(ClModule *mod);
 
@@ -213,6 +215,7 @@ ClSigRef cl_import_sig(ClFunc *func, const ClSig *sig);
 
 /* Source locations */
 void cl_set_srcloc(ClBuilder *b, uint32_t srcloc_id);
+void cl_builder_set_srcloc(ClBuilder *b, uint32_t file_id, uint32_t line);
 
 /* Blocks */
 ClBlock cl_block_new(ClBuilder *b);
