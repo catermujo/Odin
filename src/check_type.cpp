@@ -4163,7 +4163,10 @@ gb_internal bool ast_references_poly_params(Scope *scope, Ast *node) {
 	switch (node->kind) {
 	case Ast_Ident: {
 		Entity *e = scope_lookup(scope, node->Ident.interned, node->Ident.hash);
-		if (e != nullptr && e->kind == Entity_TypeName && e->type != nullptr && e->type->kind == Type_Generic) {
+		// Type parameters are resolved before insertion. Other type names may
+		// still be under construction on another checker thread.
+		if (e != nullptr && e->kind == Entity_TypeName && e->state == EntityState_Resolved &&
+		    e->type != nullptr && e->type->kind == Type_Generic) {
 			return true;
 		}
 		return false;

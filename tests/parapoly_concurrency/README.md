@@ -64,3 +64,10 @@ fails to build.
   validate a fix for that.
 - Increase `--pairs`, `--threads`, `--width`, and `--iters` to widen the race window and raise
   the chance of catching a rare interleaving.
+
+## Lazy alias resolution
+
+Run `python3 alias_stress.py /path/to/odin` with a ThreadSanitizer build to detect
+races during local and imported alias lookup. The test checks the generated
+package four times with eight workers, then runs it and verifies every caller's
+result. With a regular compiler it checks for crashes, hangs and wrong results.

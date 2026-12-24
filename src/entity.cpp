@@ -276,7 +276,9 @@ struct EntityAsmTemplate {
 
 // An Entity is a named "thing" in the language
 struct Entity {
-	EntityKind  kind;
+	// Lookups can inspect the kind while a constant is being resolved as an alias.
+	// Readers still need the resolved state before using the variant data.
+	std::atomic<EntityKind> kind;
 	i32         global_graph_node; // 1 + the index of its node in the global groups' graph, 0 if it is none
 	u64         id;
 	std::atomic<u64>         flags;
@@ -360,9 +362,10 @@ struct Entity {
 			BlockingMutex gen_procs_mutex;
 			ProcedureOptimizationMode optimization_mode;
 
+			// add_entity_use reads this while check_proc_decl writes the attribute bit-fields.
+			bool    generated_from_polymorphic;
 			bool    is_foreign                 : 1;
 			bool    is_export                  : 1;
-			bool    generated_from_polymorphic : 1;
 			bool    entry_point_only           : 1;
 			bool    has_instrumentation        : 1;
 			bool    is_memcpy_like             : 1;
@@ -560,8 +563,8 @@ gb_internal u64 next_entity_id(void) {
 
 // NOTE(bill): This exists to allow for bulk allocations of entities all at once to improve performance for type generation
 #define INTERNAL_ENTITY_INIT(e_, kind_, scope_, token_, type_) do {                  \
-	(e_)->kind   = (kind_);                                                      \
-	(e_)->state  = EntityState_Unresolved;                                       \
+	(e_)->kind.store((kind_), std::memory_order_relaxed);                        \
+	(e_)->state.store(EntityState_Unresolved, std::memory_order_relaxed);        \
 	(e_)->scope  = (scope_);                                                     \
 	(e_)->token  = (token_);                                                     \
 	(e_)->type   = (type_);                                                      \

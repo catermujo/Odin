@@ -709,7 +709,7 @@ gb_internal void write_canonical_parent_prefix(TypeWriter *w, Entity *e) {
 			type_writer_append_fmt(w, CANONICAL_NAME_SEPARATOR "%.*s" CANONICAL_NAME_SEPARATOR, LIT(file_name));
 		}
 	} else {
-		GB_PANIC("TODO(bill): handle entity kind: %d", e->kind);
+		GB_PANIC("TODO(bill): handle entity kind: %d", e->kind.load());
 	}
 	if (e->kind == Entity_Procedure && e->Procedure.is_anonymous) {
 		String file_name = filename_without_directory(e->file->fullpath);
@@ -865,7 +865,7 @@ write_base_name:
 		break;
 
 	default:
-		GB_PANIC("TODO(bill): entity kind %d", e->kind);
+		GB_PANIC("TODO(bill): entity kind %d", e->kind.load());
 		break;
 	}
 

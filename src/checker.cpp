@@ -1105,10 +1105,11 @@ gb_internal void scope_lookup_parent(Scope *scope, InternedString name, Scope **
 			if (found) {
 				Entity *e = found;
 				if (gone_thru_proc) {
-					if (e->kind == Entity_Label) {
+					EntityKind kind = e->kind;
+					if (kind == Entity_Label) {
 						continue;
 					}
-					if (e->kind == Entity_Variable) {
+					if (kind == Entity_Variable) {
 						if (e->scope->flags&ScopeFlag_File) {
 							// Global variables are file to access
 						} else if (e->flags&EntityFlag_Static) {
@@ -3179,7 +3180,8 @@ gb_internal void add_entity_use(CheckerContext *c, Ast *identifier, Entity *enti
 	if (identifier != nullptr && identifier->kind == Ast_Ident) {
 		add_semantic_ident(c->info, identifier, entity, false);
 	}
-	if ((entity->flags & EntityFlag_Disabled) && identifier != nullptr && c->decl != nullptr) {
+	u64 flags = entity->flags;
+	if ((flags & EntityFlag_Disabled) && identifier != nullptr && c->decl != nullptr) {
 		// calls to a disabled procedure are dropped, but its value may still be taken
 		Ast *node = unparen_expr(identifier);
 		Ast *callee = c->call_proc_hint;
@@ -3191,7 +3193,10 @@ gb_internal void add_entity_use(CheckerContext *c, Ast *identifier, Entity *enti
 		}
 	}
 	add_declaration_dependency(c, entity);
-	entity->flags |= EntityFlag_Used;
+	// Once set, the used flag stays set. Avoid writing a shared cache line on every reference.
+	if ((flags & EntityFlag_Used) == 0) {
+		entity->flags |= EntityFlag_Used;
+	}
 	if (entity->kind == Entity_Procedure && entity->Procedure.generated_from_polymorphic) {
 		// Check the specialization body later
 		DeclInfo *decl = entity->decl_info;

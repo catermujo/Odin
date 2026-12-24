@@ -2454,7 +2454,7 @@ gb_internal CIdentSuggestion const c_ident_suggestions[] = {
 
 gb_internal Entity *resolve_alias_entity(CheckerContext *c, Entity *e, Type *named_type) {
 	EntityState state = e->state.load();
-	if (e->kind == Entity_Constant && state == EntityState_Unresolved) {
+	if (state == EntityState_Unresolved && e->kind == Entity_Constant) {
 		check_entity_decl(c, e, nullptr, named_type);
 	} else if (state != EntityState_Resolved) {
 		// NOTE: the kind is read after the state, and a constant stops being one once another thread resolving it
@@ -2670,8 +2670,6 @@ gb_internal Entity *check_ident(CheckerContext *c, Operand *o, Ast *n, Type *nam
 		return nullptr;
 	}
 
-	e->flags |= EntityFlag_Used;
-
 	Type *type = e->type;
 
 	o->type = type;
@@ -2706,7 +2704,6 @@ gb_internal Entity *check_ident(CheckerContext *c, Operand *o, Ast *n, Type *nam
 			o->type = t_invalid;
 			return e;
 		}
-		e->flags |= EntityFlag_Used;
 		if (type == t_invalid) {
 			o->type = t_invalid;
 			return e;

@@ -182,7 +182,7 @@ gb_internal void override_entity_in_scope(Entity *original_entity, Entity *new_e
 	rw_mutex_unlock(&found_scope->mutex);
 
 	original_entity->type = new_entity->type;
-	original_entity->kind = new_entity->kind;
+	original_entity->kind = new_entity->kind.load();
 	original_entity->decl_info = new_entity->decl_info;
 	original_entity->aliased_of = new_entity;
 
