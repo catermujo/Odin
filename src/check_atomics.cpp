@@ -151,11 +151,13 @@ struct AtomicObject {
 
 struct AtomicSync {
 	Ast *                 call;
+	TokenPos              pos;
 	Slice<AtomicArm>      arms;
 	AtomicObject          object;
 	OdinAtomicMemoryOrder order;
-	bool                  shared; // only reads
+	bool                  shared;     // only reads
 	bool                  deferred;
+	bool                  scope_exit; // synthetic release emitted where a deferred unlock runs at scope close
 };
 
 struct AtomicExit {
@@ -177,6 +179,7 @@ struct AtomicScan {
 	Array<AtomicAt>   guarded_writes;
 	bool              check_guarded;
 	Array<AtomicSync> syncs;
+	Array<AtomicSync> scope_defers;
 
 	PtrMap<Ast *, AtomicPlace> *places; // NULL when not used
 	AtomicPlace                 place;
@@ -551,6 +554,7 @@ gb_internal AtomicProcedure *check_atomic_procedure(PtrMap<DeclInfo *, AtomicPro
 		s.reads  = array_make<AtomicAt>  (temporary_allocator(), 0, 0);
 		s.writes = array_make<AtomicAt>  (temporary_allocator(), 0, 0);
 		s.syncs  = array_make<AtomicSync>(temporary_allocator(), 0, 0);
+		s.scope_defers = array_make<AtomicSync>(temporary_allocator(), 0, 0);
 		s.arms   = array_make<AtomicArm> (temporary_allocator(), 0, 0);
 		s.places = &p.places;
 		check_atomic_scan(&s, decl->proc->proc_info->body, false);
@@ -762,9 +766,22 @@ gb_internal int check_atomic_report_cmp(void const *a, void const *b) {
 	return cast(int)x->kind - cast(int)y->kind;
 }
 
+gb_internal void check_atomic_flush_defers(AtomicScan *s, isize base, TokenPos end_pos) {
+	for (isize i = base; i < s->scope_defers.count; i++) {
+		AtomicSync rel = s->scope_defers[i];
+		rel.pos        = end_pos;
+		rel.arms       = slice_from_array(array_clone(temporary_allocator(), s->arms));
+		rel.deferred   = false;
+		rel.scope_exit = true;
+		array_add(&s->syncs, rel);
+	}
+	s->scope_defers.count = base;
+}
+
 gb_internal void check_atomic_add_syncs(AtomicScan *s, Ast *call, Entity *callee, Entity *proc, bool deferred) {
 	AtomicSync sync = {};
 	sync.call     = call;
+	sync.pos      = ast_token(call).pos;
 	sync.deferred = deferred;
 	if (entity_procedure_cold(proc)->synchronizes != OdinAtomicMemoryOrder_relaxed) {
 		sync.arms   = slice_from_array(array_clone(temporary_allocator(), s->arms));
@@ -774,6 +791,9 @@ gb_internal void check_atomic_add_syncs(AtomicScan *s, Ast *call, Entity *callee
 			sync.object = check_atomic_object(arg);
 		}
 		array_add(&s->syncs, sync);
+		if (deferred && check_atomic_order_releases(sync.order)) {
+			array_add(&s->scope_defers, sync);
+		}
 		return;
 	}
 	if (proc->decl_info == nullptr) {
@@ -801,6 +821,9 @@ gb_internal void check_atomic_add_syncs(AtomicScan *s, Ast *call, Entity *callee
 			}
 		}
 		array_add(&s->syncs, sync);
+		if (deferred && check_atomic_order_releases(sync.order)) {
+			array_add(&s->scope_defers, sync);
+		}
 	}
 }
 
@@ -1036,21 +1059,31 @@ gb_internal void check_atomic_scan(AtomicScan *s, Ast *node, bool addr) {
 	case_end;
 
 	case_ast_node(bs, BlockStmt, node);
+		isize defer_base = s->scope_defers.count;
 		for (Ast *stmt : bs->stmts) {
 			check_atomic_scan(s, stmt, false);
 		}
+		check_atomic_flush_defers(s, defer_base, ast_end_token(node).pos);
 	case_end;
 
 	case_ast_node(is, IfStmt, node);
+		isize defer_base = s->scope_defers.count;
 		check_atomic_scan(s, is->init, false);
 		check_atomic_scan(s, is->cond, false);
 		check_atomic_scan_arm(s, node, 0, is->body);
 		check_atomic_scan_arm(s, node, 1, is->else_stmt);
+		check_atomic_flush_defers(s, defer_base, ast_end_token(node).pos);
 	case_end;
 
 	case_ast_node(ws, WithStmt, node);
-		check_atomic_scan(s, ws->opener, false);
-		check_atomic_scan(s, ws->body, false);
+		if (ws->body != nullptr) {
+			isize defer_base = s->scope_defers.count;
+			check_atomic_scan(s, ws->opener, false);
+			check_atomic_scan(s, ws->body, false);
+			check_atomic_flush_defers(s, defer_base, ast_end_token(ws->body).pos);
+		} else {
+			check_atomic_scan(s, ws->opener, false);
+		}
 	case_end;
 
 	case_ast_node(ws, WhenStmt, node);
@@ -1073,13 +1106,16 @@ gb_internal void check_atomic_scan(AtomicScan *s, Ast *node, bool addr) {
 	case_end;
 
 	case_ast_node(fs, ForStmt, node);
+		isize defer_base = s->scope_defers.count;
 		check_atomic_scan(s, fs->init, false);
 		check_atomic_scan(s, fs->cond, false);
 		check_atomic_scan(s, fs->post, false);
 		check_atomic_scan(s, fs->body, false);
+		check_atomic_flush_defers(s, defer_base, ast_end_token(node).pos);
 	case_end;
 
 	case_ast_node(rs, RangeStmt, node);
+		isize defer_base = s->scope_defers.count;
 		bool by_ref = false;
 		for (Ast *val : rs->vals) {
 			by_ref |= val->kind == Ast_UnaryExpr && val->UnaryExpr.op.kind == Token_And;
@@ -1090,21 +1126,26 @@ gb_internal void check_atomic_scan(AtomicScan *s, Ast *node, bool addr) {
 		check_atomic_scan(s, rs->init, false);
 		check_atomic_scan(s, rs->expr, by_ref && is_type_array_like(rs->expr->tav.type));
 		check_atomic_scan(s, rs->body, false);
+		check_atomic_flush_defers(s, defer_base, ast_end_token(node).pos);
 	case_end;
 
 	case_ast_node(ss, SwitchStmt, node);
+		isize defer_base = s->scope_defers.count;
 		check_atomic_scan(s, ss->init, false);
 		check_atomic_scan(s, ss->tag, false);
 		check_atomic_scan_clauses(s, node, ss->body);
+		check_atomic_flush_defers(s, defer_base, ast_end_token(node).pos);
 	case_end;
 
 	case_ast_node(ss, TypeSwitchStmt, node);
+		isize defer_base = s->scope_defers.count;
 		if (ss->tag != nullptr && ss->tag->kind == Ast_AssignStmt) {
 			for (Ast *rhs : ss->tag->AssignStmt.rhs) {
 				check_atomic_scan(s, rhs, false);
 			}
 		}
 		check_atomic_scan_clauses(s, node, ss->body);
+		check_atomic_flush_defers(s, defer_base, ast_end_token(node).pos);
 	case_end;
 
 	case_ast_node(cc, CaseClause, node);
@@ -1167,15 +1208,15 @@ gb_internal bool check_atomic_encloses(Slice<AtomicArm> const &outer, Slice<Atom
 gb_internal bool check_atomic_synchronized(Array<AtomicSync> const &syncs, AtomicAt const &access, bool write) {
 	TokenPos pos = ast_token(access.node).pos;
 	for (AtomicSync const &a : syncs) {
-		if (a.deferred || (write && a.shared) || !check_atomic_encloses(a.arms, access.arms)) {
+		if (a.deferred || a.scope_exit || (write && a.shared) || !check_atomic_encloses(a.arms, access.arms)) {
 			continue;
 		}
-		TokenPos at = ast_token(a.call).pos;
+		TokenPos at = a.pos;
 		bool undone = false;
 		if (token_pos_cmp(at, pos) < 0 && check_atomic_order_acquires(a.order)) {
 			// unlocked since
 			for (AtomicSync const &r : syncs) {
-				TokenPos rt = ast_token(r.call).pos;
+				TokenPos rt = r.pos;
 				undone |= !r.deferred && check_atomic_encloses(r.arms, access.arms) &&
 				          token_pos_cmp(at, rt) < 0 && token_pos_cmp(rt, pos) < 0 &&
 				          check_atomic_order_releases(r.order) && check_atomic_may_be_same_object(a.object, r.object);
@@ -1183,8 +1224,8 @@ gb_internal bool check_atomic_synchronized(Array<AtomicSync> const &syncs, Atomi
 		} else if (write && token_pos_cmp(pos, at) < 0 && check_atomic_order_releases(a.order)) {
 			// the unlock of a lock taken since
 			for (AtomicSync const &l : syncs) {
-				TokenPos lt = ast_token(l.call).pos;
-				undone |= !l.deferred && token_pos_cmp(pos, lt) < 0 && token_pos_cmp(lt, at) < 0 &&
+				TokenPos lt = l.pos;
+				undone |= !l.deferred && !l.scope_exit && token_pos_cmp(pos, lt) < 0 && token_pos_cmp(lt, at) < 0 &&
 				          check_atomic_order_acquires(l.order) && check_atomic_may_be_same_object(a.object, l.object);
 			}
 		} else {
@@ -1212,6 +1253,7 @@ gb_internal void check_atomic_infer(PtrSet<DeclInfo *> *inferring, DeclInfo *dec
 	s.reads     = array_make<AtomicAt>  (temporary_allocator(), 0, 0);
 	s.writes    = array_make<AtomicAt>  (temporary_allocator(), 0, 0);
 	s.syncs     = array_make<AtomicSync>(temporary_allocator(), 0, 0);
+	s.scope_defers = array_make<AtomicSync>(temporary_allocator(), 0, 0);
 	s.arms      = array_make<AtomicArm> (temporary_allocator(), 0, 0);
 	s.exits     = &exits;
 	s.inferring = inferring;
@@ -1224,9 +1266,15 @@ gb_internal void check_atomic_infer(PtrSet<DeclInfo *> *inferring, DeclInfo *dec
 	Type *pt = base_type(pi->type);
 	auto effects = array_make<AtomicEffect>(temporary_allocator(), 0, 0);
 	for_array(i, s.syncs) {
+		if (s.syncs[i].scope_exit) {
+			continue;
+		}
 		AtomicObject const &object = s.syncs[i].object;
 		bool seen = false;
 		for (isize j = 0; j < i; j++) {
+			if (s.syncs[j].scope_exit) {
+				continue;
+			}
 			seen |= check_atomic_same_object(s.syncs[j].object, object);
 		}
 		if (seen) {
@@ -1238,7 +1286,7 @@ gb_internal void check_atomic_infer(PtrSet<DeclInfo *> *inferring, DeclInfo *dec
 		bool acquired = false;
 		for (isize j = i; j < s.syncs.count; j++) {
 			AtomicSync const &r = s.syncs[j];
-			if (!check_atomic_same_object(r.object, object)) {
+			if (r.scope_exit || !check_atomic_same_object(r.object, object)) {
 				continue;
 			}
 			if (!acquired && check_atomic_order_releases(r.order)) {
@@ -1251,12 +1299,15 @@ gb_internal void check_atomic_infer(PtrSet<DeclInfo *> *inferring, DeclInfo *dec
 		for (AtomicExit const &exit : exits) {
 			for (isize j = 0; j < exit.syncs; j++) {
 				AtomicSync const &a = s.syncs[j];
-				if (a.deferred || !check_atomic_order_acquires(a.order) || !check_atomic_same_object(a.object, object) || !check_atomic_encloses(a.arms, exit.arms)) {
+				if (a.deferred || a.scope_exit || !check_atomic_order_acquires(a.order) || !check_atomic_same_object(a.object, object) || !check_atomic_encloses(a.arms, exit.arms)) {
 					continue;
 				}
 				bool released = false;
 				for (isize k = 0; k < exit.syncs; k++) {
 					AtomicSync const &r = s.syncs[k];
+					if (r.scope_exit) {
+						continue;
+					}
 					released |= (r.deferred || (k > j && check_atomic_encloses(r.arms, exit.arms))) &&
 					            check_atomic_order_releases(r.order) && check_atomic_may_be_same_object(r.object, object);
 				}
@@ -1299,19 +1350,19 @@ gb_internal void check_atomic_infer(PtrSet<DeclInfo *> *inferring, DeclInfo *dec
 gb_internal bool check_atomic_guard_held(Array<AtomicSync> const &syncs, AtomicAt const &access, AtomicObject const &guard, bool write) {
 	TokenPos pos = ast_token(access.node).pos;
 	for (AtomicSync const &a : syncs) {
-		if (a.deferred || (write && a.shared) || !check_atomic_encloses(a.arms, access.arms)) {
+		if (a.deferred || a.scope_exit || (write && a.shared) || !check_atomic_encloses(a.arms, access.arms)) {
 			continue;
 		}
 		if (!check_atomic_order_acquires(a.order) || !check_atomic_may_be_same_object(a.object, guard)) {
 			continue;
 		}
-		TokenPos at = ast_token(a.call).pos;
+		TokenPos at = a.pos;
 		if (token_pos_cmp(at, pos) >= 0) {
 			continue;
 		}
 		bool undone = false;
 		for (AtomicSync const &r : syncs) {
-			TokenPos rt = ast_token(r.call).pos;
+			TokenPos rt = r.pos;
 			undone |= !r.deferred && check_atomic_encloses(r.arms, access.arms) &&
 			          token_pos_cmp(at, rt) < 0 && token_pos_cmp(rt, pos) < 0 &&
 			          check_atomic_order_releases(r.order) && check_atomic_may_be_same_object(a.object, r.object);
@@ -1363,6 +1414,7 @@ gb_internal void check_atomic_bodies(ProcInfo **procs, isize count) {
 		s.guarded_writes = array_make<AtomicAt>  (temporary_allocator(), 0, 0);
 		s.check_guarded  = atomic_has_guarded;
 		s.syncs          = array_make<AtomicSync>(temporary_allocator(), 0, 0);
+		s.scope_defers   = array_make<AtomicSync>(temporary_allocator(), 0, 0);
 		s.arms           = array_make<AtomicArm> (temporary_allocator(), 0, 0);
 		check_atomic_scan(&s, body, false);
 		if ((!vet_access || (s.reads.count == 0 && s.writes.count == 0)) &&

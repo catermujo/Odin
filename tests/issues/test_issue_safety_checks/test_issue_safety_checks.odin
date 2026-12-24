@@ -256,3 +256,37 @@ ok_local_constructor :: proc() -> Shared_State {
 	s.count = 0
 	return s
 }
+
+bad_global_after_if_guard :: proc() {
+	if sync.mutex_guard(&g_mu) {
+		g_val = 1
+	}
+	g_val = 2 // warning
+}
+
+bad_global_after_with_guard :: proc() {
+	with sync.mutex_guard(&g_mu) {
+		g_val = 1
+	}
+	g_val = 2 // warning
+}
+
+bad_global_after_block_defer_unlock :: proc() {
+	{
+		sync.mutex_lock(&g_mu)
+		defer sync.mutex_unlock(&g_mu)
+		g_val = 1
+	}
+	g_val = 2 // warning
+}
+
+bad_rw_shared_after_scoped_exclusive :: proc(rw: ^RW_State) {
+	{
+		sync.rw_mutex_lock(&rw.mu)
+		defer sync.rw_mutex_unlock(&rw.mu)
+		rw.count = 1
+	}
+	if sync.rw_mutex_shared_guard(&rw.mu) {
+		rw.count = 2 // warning
+	}
+}

@@ -736,10 +736,27 @@ else
 fi
 
 SAFETY_OUT=$($ODIN check ../test_issue_safety_checks -no-entry-point $COMMON_CHECK 2>&1 >/dev/null)
-if [[ $(grep -c "Warning:" <<< "$SAFETY_OUT") -eq 16 &&
+if [[ $(grep -c "Warning:" <<< "$SAFETY_OUT") -eq 20 &&
       $(grep -c "may have been invalidated by" <<< "$SAFETY_OUT") -eq 8 &&
       $(grep -c "Warning:.*context.temp_allocator" <<< "$SAFETY_OUT") -eq 3 &&
-      $(grep -c "without holding its guard" <<< "$SAFETY_OUT") -eq 5 ]]; then
+      $(grep -c "without holding its guard" <<< "$SAFETY_OUT") -eq 9 ]]; then
+	echo "SUCCESSFUL 1/1"
+else
+	echo "SUCCESSFUL 0/1"
+	exit 1
+fi
+
+ESC_MAIN_OUT=$($ODIN check ../test_issue_escape_main $COMMON_CHECK 2>&1 >/dev/null)
+if [[ $(grep -c "Warning:" <<< "$ESC_MAIN_OUT") -eq 3 &&
+      $(grep -c "may have been invalidated by" <<< "$ESC_MAIN_OUT") -eq 2 &&
+      $(grep -c "Warning:.*context.temp_allocator" <<< "$ESC_MAIN_OUT") -eq 1 ]]; then
+	echo "SUCCESSFUL 1/1"
+else
+	echo "SUCCESSFUL 0/1"
+	exit 1
+fi
+
+if [[ $($ODIN check ../test_issue_no_copy_lambda_capture.odin -file $COMMON_CHECK 2>&1 >/dev/null | grep -c "Invalid use of #no_copy value in lambda capture") -eq 1 ]]; then
 	echo "SUCCESSFUL 1/1"
 else
 	echo "SUCCESSFUL 0/1"
