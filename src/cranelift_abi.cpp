@@ -193,7 +193,10 @@ gb_internal cbProcSig *cb_compute_proc_sig(cbGenerator *gen, Type *proc_type, bo
 				// Variadic tail is handled dynamically at call sites.
 				break;
 			}
-			cbAbiArg arg = use_c_abi ? cb_classify_c_arg(pe->type, false) : cb_classify_odin_arg(pe->type);
+			bool is_by_ptr = (pe->flags & EntityFlag_ByPtr) != 0;
+			cbAbiArg arg = is_by_ptr
+				? cbAbiArg{cbAbi_Indirect, pe->type, {CL_I64}, 1, pe->type != nullptr ? type_size_of(pe->type) : 8}
+				: (use_c_abi ? cb_classify_c_arg(pe->type, false) : cb_classify_odin_arg(pe->type));
 			array_add(&ps->params, arg);
 			if (arg.kind != cbAbi_Ignore) {
 				for (isize j = 0; j < arg.cl_count; j++) {
@@ -288,6 +291,40 @@ gb_internal ClFuncId cb_declare_proc(cbGenerator *gen, Entity *e) {
 		cb_add_foreign_library(gen, entity_procedure_cold(e)->foreign_library);
 	}
 	String name = cb_entity_name(gen, e);
+	if (is_foreign && string_starts_with(name, str_lit("llvm."))) {
+		static struct { char const *llvm; char const *libm; } const math_map[] = {
+			{"llvm.sin.f32", "sinf"}, {"llvm.sin.f64", "sin"},
+			{"llvm.cos.f32", "cosf"}, {"llvm.cos.f64", "cos"},
+			{"llvm.tan.f32", "tanf"}, {"llvm.tan.f64", "tan"},
+			{"llvm.asin.f32", "asinf"}, {"llvm.asin.f64", "asin"},
+			{"llvm.acos.f32", "acosf"}, {"llvm.acos.f64", "acos"},
+			{"llvm.atan.f32", "atanf"}, {"llvm.atan.f64", "atan"},
+			{"llvm.atan2.f32", "atan2f"}, {"llvm.atan2.f64", "atan2"},
+			{"llvm.exp.f32", "expf"}, {"llvm.exp.f64", "exp"},
+			{"llvm.exp2.f32", "exp2f"}, {"llvm.exp2.f64", "exp2"},
+			{"llvm.log.f32", "logf"}, {"llvm.log.f64", "log"},
+			{"llvm.log2.f32", "log2f"}, {"llvm.log2.f64", "log2"},
+			{"llvm.log10.f32", "log10f"}, {"llvm.log10.f64", "log10"},
+			{"llvm.pow.f32", "powf"}, {"llvm.pow.f64", "pow"},
+			{"llvm.sqrt.f32", "sqrtf"}, {"llvm.sqrt.f64", "sqrt"},
+			{"llvm.fabs.f32", "fabsf"}, {"llvm.fabs.f64", "fabs"},
+			{"llvm.floor.f32", "floorf"}, {"llvm.floor.f64", "floor"},
+			{"llvm.ceil.f32", "ceilf"}, {"llvm.ceil.f64", "ceil"},
+			{"llvm.trunc.f32", "truncf"}, {"llvm.trunc.f64", "trunc"},
+			{"llvm.round.f32", "roundf"}, {"llvm.round.f64", "round"},
+			{"llvm.rint.f32", "rintf"}, {"llvm.rint.f64", "rint"},
+			{"llvm.nearbyint.f32", "nearbyintf"}, {"llvm.nearbyint.f64", "nearbyint"},
+			{"llvm.fma.f32", "fmaf"}, {"llvm.fma.f64", "fma"},
+			{"llvm.minnum.f32", "fminf"}, {"llvm.minnum.f64", "fmin"},
+			{"llvm.maxnum.f32", "fmaxf"}, {"llvm.maxnum.f64", "fmax"},
+		};
+		for (isize i = 0; i < cast(isize)gb_count_of(math_map); i++) {
+			if (name == make_string_c(math_map[i].llvm)) {
+				name = make_string_c(math_map[i].libm);
+				break;
+			}
+		}
+	}
 	if (name == "__$startup_runtime" && gen->startup_id != CL_INVALID_ID) {
 		cbProcSig *sig = cb_compute_proc_sig(gen, e->type, false, false, false);
 		map_set(&gen->proc_sigs, e, sig);

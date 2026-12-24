@@ -562,10 +562,12 @@ gb_internal bool cb_generate_code(cbGenerator *gen, CodeGenGlobalPlan const &pla
 	};
 	drain_queues();
 	if (!gen->had_error) {
+		if (gb_get_env("ODIN_CB_TRACE", temporary_allocator()) != nullptr) gb_printf_err("[cb] emit type_info_data\n");
 		cb_emit_type_info_data(gen);
 		drain_queues();
 	}
 	if (!gen->had_error) {
+		if (gb_get_env("ODIN_CB_TRACE", temporary_allocator()) != nullptr) gb_printf_err("[cb] finalize objc_names\n");
 		cb_finalize_objc_names(gen);
 		drain_queues();
 	}
@@ -594,5 +596,11 @@ gb_internal bool cb_generate_code(cbGenerator *gen, CodeGenGlobalPlan const &pla
 	}
 
 	array_add(&gen->output_object_paths, obj_path);
+#if defined(GB_SYSTEM_OSX) && defined(__aarch64__)
+	String shim_obj = concatenate3_strings(permanent_allocator(), build_context.ODIN_ROOT, str_lit("/src/cranelift/arm64_llvm_shims.o"), str_lit(""));
+	if (gb_file_exists(alloc_cstring(temporary_allocator(), shim_obj))) {
+		array_add(&gen->output_object_paths, shim_obj);
+	}
+#endif
 	return true;
 }

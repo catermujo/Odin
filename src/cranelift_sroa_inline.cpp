@@ -34,6 +34,9 @@ gb_internal bool cb_is_context_root(Ast *expr) {
 
 gb_internal void cb_mark_addr_taken(cbProcedure *p, Ast *expr) {
 	Entity *e = cb_unwrap_addr_entity(expr);
+	while (e != nullptr && e->kind == Entity_Variable && (e->flags & EntityFlag_Using) != 0 && e->using_parent != nullptr) {
+		e = e->using_parent;
+	}
 	if (e != nullptr && e->kind == Entity_Variable && !e->Variable.is_global && (e->flags & EntityFlag_Static) == 0) {
 		ptr_set_update(&p->addr_taken, e);
 	}
@@ -96,7 +99,7 @@ gb_internal void cb_collect_addr_taken(cbProcedure *p, Ast *node) {
 		Ast *rexpr = unparen_expr(node->RangeStmt.expr);
 		if (rexpr != nullptr && rexpr->tav.type != nullptr) {
 			Type *bt = base_type(rexpr->tav.type);
-			if (is_type_array(bt) || bt->kind == Type_DynamicArray || bt->kind == Type_FixedCapacityDynamicArray ||
+			if (is_type_array(bt) || bt->kind == Type_EnumeratedArray || bt->kind == Type_DynamicArray || bt->kind == Type_FixedCapacityDynamicArray ||
 			    bt->kind == Type_Map || (bt->kind == Type_Struct && bt->Struct.soa_kind != StructSoa_None)) {
 				cb_mark_addr_taken(p, rexpr);
 			}
@@ -175,6 +178,10 @@ gb_internal void cb_collect_addr_taken(cbProcedure *p, Ast *node) {
 		cb_collect_addr_taken(p, node->SelectorExpr.expr);
 		break;
 	}
+	case Ast_SelectorCallExpr:
+		cb_collect_addr_taken(p, node->SelectorCallExpr.expr);
+		cb_collect_addr_taken(p, node->SelectorCallExpr.call);
+		break;
 	case Ast_DerefExpr:
 		cb_collect_addr_taken(p, node->DerefExpr.expr);
 		break;

@@ -725,6 +725,34 @@ gb_internal void cb_store_addr(cbProcedure *p, cbAddr addr, cbValue v) {
 				return;
 			}
 		}
+		if (v.kind == cbVal_Scalar && addr.leaf_count > 1) {
+			u32 actual_cl = cl_value_type(p->b, v.scalar);
+			bool all_match = true;
+			for (isize i = 0; i < addr.leaf_count; i++) {
+				u32 dst_cl = addr.local->flat.leaves[addr.leaf_start + i].cl_type;
+				if (actual_cl != dst_cl) {
+					bool s_int = (actual_cl >= CL_I8 && actual_cl <= CL_I128);
+					bool d_int = (dst_cl >= CL_I8 && dst_cl <= CL_I128);
+					if (!(s_int && d_int) && cb_cl_type_size(actual_cl) != cb_cl_type_size(dst_cl)) {
+						all_match = false;
+						break;
+					}
+				}
+			}
+			if (all_match) {
+				for (isize i = 0; i < addr.leaf_count; i++) {
+					u32 dst_cl = addr.local->flat.leaves[addr.leaf_start + i].cl_type;
+					ClValue sv = v.scalar;
+					if (actual_cl != dst_cl) {
+						bool s_int = (actual_cl >= CL_I8 && actual_cl <= CL_I128);
+						bool d_int = (dst_cl >= CL_I8 && dst_cl <= CL_I128);
+						sv = (s_int && d_int) ? cb_coerce_int(p, sv, actual_cl, dst_cl, cb_is_signed_type(v.type)) : cl_raw_bitcast(p->b, dst_cl, sv);
+					}
+					cl_def_var(p->b, addr.local->vars[addr.leaf_start + i], sv);
+				}
+				return;
+			}
+		}
 		if (v.kind == cbVal_Empty) {
 			for (isize i = 0; i < addr.leaf_count; i++) {
 				cl_def_var(p->b, addr.local->vars[addr.leaf_start + i], cb_zero_cl_value(p, addr.local->flat.leaves[addr.leaf_start + i].cl_type));
@@ -799,6 +827,9 @@ gb_internal void cb_store_addr(cbProcedure *p, cbAddr addr, cbValue v) {
 		return;
 	}
 	case cbAddr_Swizzle: {
+		if (v.kind == cbVal_Addr) {
+			v = cb_load_from_ptr(p, v.addr, v.type != nullptr ? v.type : addr.type);
+		}
 		if (v.kind == cbVal_Scalars && v.scalars.count == addr.swizzle_count) {
 			if (addr.base->kind == cbAddr_LocalVars) {
 				for (isize i = 0; i < addr.swizzle_count; i++) {
@@ -808,7 +839,7 @@ gb_internal void cb_store_addr(cbProcedure *p, cbAddr addr, cbValue v) {
 				return;
 			} else if (addr.base->kind == cbAddr_Mem) {
 				Type *bt = base_type(addr.base->type);
-				Type *et = bt->Array.elem;
+				Type *et = bt->kind == Type_Array ? bt->Array.elem : bt;
 				i64 esz = type_size_of(et);
 				for (isize i = 0; i < addr.swizzle_count; i++) {
 					u8 idx = addr.swizzle_indices[i];
@@ -817,7 +848,18 @@ gb_internal void cb_store_addr(cbProcedure *p, cbAddr addr, cbValue v) {
 				return;
 			}
 		}
-		cb_errorf(p->gen, "cranelift: unsupported swizzle store");
+		// Fallback for scalar-broadcast swizzle (e.g. v.xy = 0) or invalid base
+		if (v.kind == cbVal_Scalar && addr.base->kind == cbAddr_Mem) {
+			Type *bt = base_type(addr.base->type);
+			Type *et = bt->kind == Type_Array ? bt->Array.elem : bt;
+			i64 esz = type_size_of(et);
+			for (isize i = 0; i < addr.swizzle_count; i++) {
+				u8 idx = addr.swizzle_indices[i];
+				cl_store(p->b, v.scalar, addr.base->ptr, cast(i32)(idx * esz), CL_MEM_NORMAL);
+			}
+			return;
+		}
+		cb_errorf(p->gen, "cranelift: unsupported swizzle store (base_kind=%d val_kind=%d)", cast(int)addr.base->kind, cast(int)v.kind);
 		return;
 	}
 	default:

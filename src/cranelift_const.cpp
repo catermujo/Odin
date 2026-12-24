@@ -105,10 +105,17 @@ gb_internal cbValue cb_emit_const_value(cbProcedure *p, ExactValue const &ev, Ty
 		}
 		if (bt != nullptr && bt->kind == Type_SimdVector) {
 			u32 vcl = cb_scalar_cl_type(t);
+			cbValue ev_elem = cb_emit_const_value(p, ev, bt->SimdVector.elem);
 			if (vcl != CL_VOID) {
-				cbValue ev_elem = cb_emit_const_value(p, ev, bt->SimdVector.elem);
 				return cb_scalar_value(cl_splat(p->b, vcl, cb_as_scalar(p, ev_elem)), t);
 			}
+			i64 sz = gb_max(1, type_size_of(t)), al = gb_max(1, type_align_of(t));
+			i64 esz = gb_max(1, type_size_of(bt->SimdVector.elem));
+			ClValue ptr = cb_alloc_temp_ptr(p, sz, al);
+			for (i64 k = 0; k < bt->SimdVector.count; k++) {
+				cb_store_to_ptr(p, k == 0 ? ptr : cl_iadd(p->b, ptr, cl_iconst(p->b, CL_I64, k * esz)), ev_elem, bt->SimdVector.elem);
+			}
+			return cbValue{cbVal_Addr, t, {ptr}};
 		}
 		u32 cl = cb_scalar_cl_type(t);
 		if (cl == CL_F32) {
@@ -147,10 +154,17 @@ gb_internal cbValue cb_emit_const_value(cbProcedure *p, ExactValue const &ev, Ty
 		}
 		if (bt != nullptr && bt->kind == Type_SimdVector) {
 			u32 vcl = cb_scalar_cl_type(t);
+			cbValue ev_elem = cb_emit_const_value(p, ev, bt->SimdVector.elem);
 			if (vcl != CL_VOID) {
-				cbValue ev_elem = cb_emit_const_value(p, ev, bt->SimdVector.elem);
 				return cb_scalar_value(cl_splat(p->b, vcl, cb_as_scalar(p, ev_elem)), t);
 			}
+			i64 sz = gb_max(1, type_size_of(t)), al = gb_max(1, type_align_of(t));
+			i64 esz = gb_max(1, type_size_of(bt->SimdVector.elem));
+			ClValue ptr = cb_alloc_temp_ptr(p, sz, al);
+			for (i64 k = 0; k < bt->SimdVector.count; k++) {
+				cb_store_to_ptr(p, k == 0 ? ptr : cl_iadd(p->b, ptr, cl_iconst(p->b, CL_I64, k * esz)), ev_elem, bt->SimdVector.elem);
+			}
+			return cbValue{cbVal_Addr, t, {ptr}};
 		}
 		u32 cl = cb_scalar_cl_type(t);
 		f64 fv = exact_value_to_f64(ev);
@@ -552,7 +566,7 @@ gb_internal bool cb_encode_const_bytes(
 			Ast *elem = expr->CompoundLit.elems[i];
 			if (elem->kind == Ast_FieldValue) {
 				String fname = elem->FieldValue.field->Ident.token.string;
-				Selection sel = lookup_field(bt, string_interner_insert(fname), false);
+				Selection sel = lookup_field(bt, string_interner_insert(fname), false, true);
 				if (sel.entity == nullptr) return false;
 				i64 off = type_offset_of_from_selection(bt, sel);
 				if (!cb_encode_const_bytes(gen, elem->FieldValue.value, sel.entity->type, buf, base_off + off, relocs)) {

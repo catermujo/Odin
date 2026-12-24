@@ -612,6 +612,12 @@ gb_internal void cb_emit_type_info_data(cbGenerator *gen) {
 
 		// Record body fields (field 0 is `using _: Type_Info`)
 		auto foff = [&](isize field_idx) -> i64 {
+			if (rec_bt == nullptr || rec_bt->kind != Type_Struct || field_idx < 0 || field_idx >= rec_bt->Struct.fields.count) {
+				gb_printf_err("[cb-rtti] bad foff(%td) on kind=%d t_kind=%d fields=%td\n",
+					field_idx, rec_bt ? cast(int)rec_bt->kind : -1, cast(int)t->kind,
+					(rec_bt && rec_bt->kind == Type_Struct) ? rec_bt->Struct.fields.count : -1);
+				return 0;
+			}
 			return type_offset_of(rec_bt, field_idx);
 		};
 

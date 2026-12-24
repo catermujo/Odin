@@ -702,9 +702,10 @@ fn compile_pending_functions(
     let compile_one = |ctx: &mut Context, ctrl_plane: &mut ControlPlane, func_id: FuncId, func: Function| -> Result<CompiledFunc, String> {
         ctx.clear();
         ctx.func = func;
+        let fname = ctx.func.name.to_string();
         let res = ctx
             .compile(&**isa, ctrl_plane)
-            .map_err(|e| format!("define_function({}) failed: {e:?}", func_id.as_u32()))?;
+            .map_err(|e| format!("define_function({}) [{}] failed: {e:?}", func_id.as_u32(), fname))?;
         let alignment = res.buffer.min_alignment as u64;
         let compiled = ctx.compiled_code().unwrap();
         let buffer = &compiled.buffer;
