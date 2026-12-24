@@ -533,6 +533,11 @@ enum OptimizationLevel : i32 {
 	OptimizationLevel_Aggressive =  3,
 };
 
+enum BackendKind : u8 {
+	Backend_LLVM      = 0,
+	Backend_Cranelift = 1,
+};
+
 enum SemanticsFormat : u8 {
 	SemanticsFormat_Invalid,
 	SemanticsFormat_Json,
@@ -597,6 +602,7 @@ struct BuildContext {
 	bool   generate_docs;
 	bool   custom_optimization_level;
 	i32    optimization_level;
+	BackendKind backend;
 	bool   show_timings;
 	TimingsExportFormat export_timings_format;
 	String export_timings_file;
