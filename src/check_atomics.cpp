@@ -1843,11 +1843,12 @@ gb_internal void check_atomics(Checker *c) {
 				continue;
 			}
 			AtomicScan s = {};
-			s.reads  = array_make<AtomicAt>  (temporary_allocator(), 0, 0);
-			s.writes = array_make<AtomicAt>  (temporary_allocator(), 0, 0);
-			s.syncs  = array_make<AtomicSync>(temporary_allocator(), 0, 0);
-			s.arms   = array_make<AtomicArm> (temporary_allocator(), 0, 0);
-			s.locals = &locals;
+			s.reads        = array_make<AtomicAt>  (temporary_allocator(), 0, 0);
+			s.writes       = array_make<AtomicAt>  (temporary_allocator(), 0, 0);
+			s.syncs        = array_make<AtomicSync>(temporary_allocator(), 0, 0);
+			s.scope_defers = array_make<AtomicSync>(temporary_allocator(), 0, 0);
+			s.arms         = array_make<AtomicArm> (temporary_allocator(), 0, 0);
+			s.locals       = &locals;
 			check_atomic_scan(&s, decl->proc->proc_info->body, false);
 		}
 		ptr_set_destroy(&walked);
