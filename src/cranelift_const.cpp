@@ -55,6 +55,30 @@ gb_internal cbValue cb_emit_const_value(cbProcedure *p, ExactValue const &ev, Ty
 		return cb_scalar_value(cl_iconst(p->b, cl, ev.value_bool ? 1 : 0), t);
 	}
 	case ExactValue_Integer: {
+		Type *bt = base_type(t);
+		if (bt != nullptr && bt->kind == Type_Array) {
+			cbFlatType ft = cb_flatten_type(t);
+			if (ft.ok && ft.count == bt->Array.count) {
+				cbValue ev_elem = cb_emit_const_value(p, ev, bt->Array.elem);
+				cbValue out = {};
+				out.kind = cbVal_Scalars;
+				out.type = t;
+				out.scalars.count = ft.count;
+				for (isize i = 0; i < ft.count; i++) out.scalars.vals[i] = cb_as_scalar(p, ev_elem);
+				return out;
+			}
+		}
+		if (bt != nullptr && bt->kind == Type_Matrix) {
+			cbValue ev_elem = cb_emit_const_value(p, ev, bt->Matrix.elem);
+			return cb_emit_convert(p, ev_elem, t);
+		}
+		if (bt != nullptr && bt->kind == Type_SimdVector) {
+			u32 vcl = cb_scalar_cl_type(t);
+			if (vcl != CL_VOID) {
+				cbValue ev_elem = cb_emit_const_value(p, ev, bt->SimdVector.elem);
+				return cb_scalar_value(cl_splat(p->b, vcl, cb_as_scalar(p, ev_elem)), t);
+			}
+		}
 		u32 cl = cb_scalar_cl_type(t);
 		if (cl == CL_F32) {
 			return cb_scalar_value(cl_f32const(p->b, cast(f32)exact_value_to_i64(ev)), t);
@@ -73,6 +97,30 @@ gb_internal cbValue cb_emit_const_value(cbProcedure *p, ExactValue const &ev, Ty
 	}
 	case ExactValue_Float:
 	case ExactValue_Rational: {
+		Type *bt = base_type(t);
+		if (bt != nullptr && bt->kind == Type_Array) {
+			cbFlatType ft = cb_flatten_type(t);
+			if (ft.ok && ft.count == bt->Array.count) {
+				cbValue ev_elem = cb_emit_const_value(p, ev, bt->Array.elem);
+				cbValue out = {};
+				out.kind = cbVal_Scalars;
+				out.type = t;
+				out.scalars.count = ft.count;
+				for (isize i = 0; i < ft.count; i++) out.scalars.vals[i] = cb_as_scalar(p, ev_elem);
+				return out;
+			}
+		}
+		if (bt != nullptr && bt->kind == Type_Matrix) {
+			cbValue ev_elem = cb_emit_const_value(p, ev, bt->Matrix.elem);
+			return cb_emit_convert(p, ev_elem, t);
+		}
+		if (bt != nullptr && bt->kind == Type_SimdVector) {
+			u32 vcl = cb_scalar_cl_type(t);
+			if (vcl != CL_VOID) {
+				cbValue ev_elem = cb_emit_const_value(p, ev, bt->SimdVector.elem);
+				return cb_scalar_value(cl_splat(p->b, vcl, cb_as_scalar(p, ev_elem)), t);
+			}
+		}
 		u32 cl = cb_scalar_cl_type(t);
 		f64 fv = exact_value_to_f64(ev);
 		if (cl == CL_F32) {
@@ -139,11 +187,21 @@ gb_internal cbValue cb_emit_const_value(cbProcedure *p, ExactValue const &ev, Ty
 			return cb_emit_comp_lit(p, ev.value_compound, t);
 		}
 		return cb_zero_value(p, t);
+	case ExactValue_Typeid: {
+		u64 id = ev.value_typeid != nullptr ? type_hash_canonical_type(default_type(ev.value_typeid)) : 0;
+		return cb_scalar_value(cl_iconst(p->b, CL_I64, cast(i64)id), t);
+	}
 	case ExactValue_Procedure: {
 		Entity *pe = entity_of_node(ev.value_procedure);
 		if (pe != nullptr && pe->kind == Entity_Procedure) {
 			ClFuncRef fref = cb_import_proc(p, pe);
 			return cb_scalar_value(cl_func_addr(p->b, CL_I64, fref), t);
+		}
+		return cb_zero_value(p, t);
+	}
+	case ExactValue_Variant: {
+		if (ev.value_variant != nullptr) {
+			return cb_emit_expr(p, ev.value_variant, t);
 		}
 		return cb_zero_value(p, t);
 	}
@@ -229,9 +287,137 @@ gb_internal bool cb_encode_const_bytes(
 			gb_memmove(buf + base_off, &pv, 8);
 			return true;
 		}
+		case ExactValue_Typeid: {
+			u64 id = ev.value_typeid != nullptr ? type_hash_canonical_type(default_type(ev.value_typeid)) : 0;
+			gb_memmove(buf + base_off, &id, 8);
+			return true;
+		}
+		case ExactValue_Procedure: {
+			Entity *pe = entity_of_node(ev.value_procedure);
+			if (pe != nullptr && pe->kind == Entity_Procedure) {
+				ClFuncId fid = cb_declare_proc(gen, pe);
+				ClDataReloc r = {cast(u32)base_off, CL_RELOC_FUNC, fid, 0};
+				array_add(relocs, r);
+				return true;
+			}
+			return true;
+		}
 		default:
 			return false;
 		}
+	}
+	if (expr->kind == Ast_CompoundLit && bt->kind == Type_Slice) {
+		isize n = expr->CompoundLit.elems.count;
+		if (n == 0) return true;
+		Type *elem_t = bt->Slice.elem;
+		i64 esz = type_size_of(elem_t);
+		i64 al = gb_max(1, type_align_of(elem_t));
+		i64 arr_sz = esz * n;
+		u8 *abuf = gb_alloc_array(temporary_allocator(), u8, gb_max(1, arr_sz));
+		gb_zero_size(abuf, gb_max(1, arr_sz));
+		Array<ClDataReloc> arelocs = {};
+		array_init(&arelocs, temporary_allocator());
+		for (isize i = 0; i < n; i++) {
+			if (!cb_encode_const_bytes(gen, expr->CompoundLit.elems[i], elem_t, abuf, i * esz, &arelocs)) {
+				return false;
+			}
+		}
+		ClDataId arr_id = cb_intern_rodata_blob(gen, abuf, arr_sz, al, arelocs.data, arelocs.count, ".sarr.");
+		ClDataReloc r = {cast(u32)base_off, CL_RELOC_DATA, arr_id, 0};
+		array_add(relocs, r);
+		i64 len = n;
+		gb_memmove(buf + base_off + 8, &len, 8);
+		return true;
+	}
+	if (expr->kind == Ast_CompoundLit && bt->kind == Type_BitSet) {
+		u64 bits = 0;
+		for (Ast *elem : expr->CompoundLit.elems) {
+			if (elem->kind == Ast_BinaryExpr &&
+			    (elem->BinaryExpr.op.kind == Token_RangeFull || elem->BinaryExpr.op.kind == Token_RangeHalf)) {
+				if (elem->BinaryExpr.left->tav.mode != Addressing_Constant || elem->BinaryExpr.right->tav.mode != Addressing_Constant) return false;
+				i64 lo = exact_value_to_i64(elem->BinaryExpr.left->tav.value());
+				i64 hi = exact_value_to_i64(elem->BinaryExpr.right->tav.value());
+				if (elem->BinaryExpr.op.kind == Token_RangeHalf) hi -= 1;
+				for (i64 v = lo; v <= hi; v++) {
+					i64 bit = v - bt->BitSet.lower;
+					if (bit >= 0 && bit < 64) bits |= (1ull << bit);
+				}
+			} else if (elem->tav.mode == Addressing_Constant) {
+				i64 v = exact_value_to_i64(elem->tav.value());
+				i64 bit = v - bt->BitSet.lower;
+				if (bit >= 0 && bit < 64) bits |= (1ull << bit);
+			} else {
+				return false;
+			}
+		}
+		i64 sz = type_size_of(bt);
+		if (sz <= 8) gb_memmove(buf + base_off, &bits, sz);
+		return true;
+	}
+	if (expr->kind == Ast_CompoundLit && bt->kind == Type_BitField) {
+		u64 bits = 0;
+		for (isize i = 0; i < expr->CompoundLit.elems.count; i++) {
+			Ast *elem = expr->CompoundLit.elems[i];
+			isize fi = i;
+			Ast *vexpr = elem;
+			if (elem->kind == Ast_FieldValue) {
+				String fname = elem->FieldValue.field->Ident.token.string;
+				vexpr = elem->FieldValue.value;
+				fi = -1;
+				for (isize k = 0; k < bt->BitField.fields.count; k++) {
+					if (bt->BitField.fields[k]->token.string == fname) { fi = k; break; }
+				}
+			}
+			if (fi < 0 || fi >= bt->BitField.fields.count || vexpr->tav.mode != Addressing_Constant) return false;
+			u64 v = exact_value_to_u64(vexpr->tav.value());
+			i64 bsz = bt->BitField.bit_sizes[fi];
+			i64 boff = bt->BitField.bit_offsets[fi];
+			u64 mask = bsz >= 64 ? ~0ull : ((1ull << bsz) - 1ull);
+			bits |= (v & mask) << boff;
+		}
+		i64 sz = type_size_of(bt);
+		if (sz <= 8) gb_memmove(buf + base_off, &bits, sz);
+		return true;
+	}
+	if (expr->kind == Ast_CompoundLit && bt->kind == Type_Matrix) {
+		i64 rows = bt->Matrix.row_count;
+		i64 cols = bt->Matrix.column_count;
+		i64 stride = matrix_type_stride_in_elems(bt);
+		i64 esz = type_size_of(bt->Matrix.elem);
+		bool rm = bt->Matrix.is_row_major;
+		i64 total = rows * cols;
+		for (isize i = 0; i < expr->CompoundLit.elems.count && i < total; i++) {
+			i64 r = i / cols;
+			i64 c = i % cols;
+			i64 off = (rm ? (r * stride + c) : (c * stride + r)) * esz;
+			if (!cb_encode_const_bytes(gen, expr->CompoundLit.elems[i], bt->Matrix.elem, buf, base_off + off, relocs)) {
+				return false;
+			}
+		}
+		return true;
+	}
+	if (expr->kind == Ast_CompoundLit && bt->kind == Type_EnumeratedArray) {
+		i64 elem_sz = type_size_of(bt->EnumeratedArray.elem);
+		i64 minv = exact_value_to_i64(*bt->EnumeratedArray.min_value);
+		i64 idx = 0;
+		for (Ast *elem : expr->CompoundLit.elems) {
+			if (elem->kind == Ast_FieldValue) {
+				if (elem->FieldValue.field->tav.mode != Addressing_Constant) return false;
+				i64 k = exact_value_to_i64(elem->FieldValue.field->tav.value()) - minv;
+				if (!cb_encode_const_bytes(gen, elem->FieldValue.value, bt->EnumeratedArray.elem, buf, base_off + k * elem_sz, relocs)) {
+					return false;
+				}
+				idx = k + 1;
+			} else {
+				if (idx < bt->EnumeratedArray.count) {
+					if (!cb_encode_const_bytes(gen, elem, bt->EnumeratedArray.elem, buf, base_off + idx * elem_sz, relocs)) {
+						return false;
+					}
+				}
+				idx++;
+			}
+		}
+		return true;
 	}
 	if (expr->kind == Ast_CompoundLit && bt->kind == Type_SimdVector) {
 		i64 elem_sz = type_size_of(bt->SimdVector.elem);
@@ -283,7 +469,7 @@ gb_internal bool cb_encode_const_bytes(
 		}
 		return true;
 	}
-	if (expr->kind == Ast_CompoundLit && bt->kind == Type_Struct && !bt->Struct.is_raw_union) {
+	if (expr->kind == Ast_CompoundLit && bt->kind == Type_Struct && !bt->Struct.is_raw_union && bt->Struct.soa_kind == StructSoa_None) {
 		for (isize i = 0; i < expr->CompoundLit.elems.count; i++) {
 			Ast *elem = expr->CompoundLit.elems[i];
 			if (elem->kind == Ast_FieldValue) {

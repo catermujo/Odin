@@ -98,6 +98,18 @@ gb_internal bool cb_emit_proc_body_node(cbGenerator *gen, Entity *e, Type *type,
 		p.has_context = true;
 		p.context_ptr = cl_block_param(p.b, p.entry_block, cast(size_t)(param_idx++));
 	}
+	if (p.mutates_context) {
+		i64 ctx_sz = t_context != nullptr ? gb_max(1, type_size_of(t_context)) : 128;
+		ClStackSlot ctx_slot = cl_create_stack_slot(p.b, cast(u32)ctx_sz, 3);
+		ClValue local_ctx = cl_stack_addr(p.b, CL_I64, ctx_slot, 0);
+		if (p.has_context) {
+			cb_emit_memcpy(&p, local_ctx, p.context_ptr, ctx_sz, 8, 8);
+		} else {
+			cb_emit_memset_zero(&p, local_ctx, ctx_sz, 8);
+		}
+		p.has_context = true;
+		p.context_ptr = local_ctx;
+	}
 
 	// Bind named return locals
 	if (bt->Proc.results != nullptr) {
@@ -114,23 +126,7 @@ gb_internal bool cb_emit_proc_body_node(cbGenerator *gen, Entity *e, Type *type,
 	if (!cb_curr_block_terminated(&p)) {
 		cb_emit_defers(&p, 0);
 		if (p.named_results.count > 0 && sig->ret.kind != cbAbi_Ignore) {
-			cbValue rv = cb_empty_value(bt->Proc.results);
-			cbFlatType ft = cb_flatten_type(bt->Proc.results);
-			if (p.named_results.count == 1) {
-				rv = cb_load_addr(&p, cb_local_to_addr(&p, p.named_results[0]));
-			} else if (ft.ok) {
-				rv.kind = cbVal_Scalars;
-				rv.type = bt->Proc.results;
-				rv.scalars.count = ft.count;
-				isize li = 0;
-				for (cbLocal *nl : p.named_results) {
-					cbValue lv = cb_load_addr(&p, cb_local_to_addr(&p, nl));
-					if (lv.kind == cbVal_Scalar) rv.scalars.vals[li++] = lv.scalar;
-					else if (lv.kind == cbVal_Scalars) {
-						for (isize j = 0; j < lv.scalars.count; j++) rv.scalars.vals[li++] = lv.scalars.vals[j];
-					}
-				}
-			}
+			cbValue rv = cb_pack_named_results(&p, bt->Proc.results, &p.named_results);
 			cb_emit_return_values(&p, rv);
 		} else {
 			cb_emit_return_values(&p, cb_empty_value(bt->Proc.results));
