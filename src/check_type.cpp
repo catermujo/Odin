@@ -4601,6 +4601,9 @@ gb_internal bool check_procedure_type(CheckerContext *ctx, Type *type, Ast *proc
 				error(ident, "Only variables can be captured by a 'lambda', got '%.*s'", LIT(ident->Ident.token.string));
 				continue;
 			}
+			if (!by_ref && outer->type && is_type_no_copy(outer->type)) {
+				error(ident, "Invalid use of #no_copy value in lambda capture");
+			}
 			add_entity_use(c, ident, outer);
 
 			// a body-local shadow entity masks the outer variable inside the lambda. Body references
