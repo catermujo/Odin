@@ -55,6 +55,8 @@ class FuzzerEndToEndTest(unittest.TestCase):
             Feature.CORE | Feature.PROC_GROUP,
             Feature.CORE | Feature.DEFER_CF,
             Feature.CORE | Feature.WHERE_SIMD,
+            Feature.CORE | Feature.ARRAY_PROG,
+            Feature.CORE | Feature.MATRIX_OPS,
         )
         for feat in cases:
             for seed in (1, 2, 3):
@@ -114,6 +116,8 @@ class FuzzerEndToEndTest(unittest.TestCase):
             Feature.PROC_GROUP,
             Feature.DEFER_CF,
             Feature.WHERE_SIMD,
+            Feature.ARRAY_PROG,
+            Feature.MATRIX_OPS,
         ):
             for seed in range(1, 5):
                 with self.subTest(feature=feat, seed=seed):

@@ -492,6 +492,9 @@ def _setup_features(ctx: GenCtx, root_scope: Scope) -> list[str]:
             )
         )
 
+    if Feature.MATRIX_OPS in ctx.enabled:
+        ctx.program.imports.add("base:intrinsics")
+
     # Seed one simple global and one Pair struct for core.
     ctx.program.decls.append("Pair :: struct { a: int, b: int }")
     ctx.program.decls.append("_g_acc: int = 3")
@@ -879,7 +882,7 @@ def _gen_optional_ok_stmt(ctx: GenCtx, scope: Scope, indent: int) -> list[str]:
 
 def _gen_soa_stmt(ctx: GenCtx, scope: Scope, indent: int) -> list[str]:
     pad = "\t" * indent
-    variants = ["fixed", "dynamic", "capped", "enum_dense"]
+    variants = ["fixed", "dynamic", "capped", "enum_dense", "compound_and_view"]
     if Feature.WITH in ctx.enabled and scope.depth < ctx.max_depth:
         variants.extend(("with_soa", "with_soa"))
     if Feature.PARAPOLY in ctx.enabled:
@@ -887,6 +890,19 @@ def _gen_soa_stmt(ctx: GenCtx, scope: Scope, indent: int) -> list[str]:
     variant = ctx.rng.choice(variants)
     v1 = gen_int_expr(ctx, scope)
     v2 = gen_int_expr(ctx, scope)
+
+    if variant == "compound_and_view":
+        sa = ctx.fresh("sac")
+        sp = ctx.fresh("sap")
+        sv = ctx.fresh("sav")
+        return [
+            f"{pad}{sa} := #soa[4]_Soa_Elem{{{{x = {v1}, y = {v2}}}, {{x = {v2}, y = {v1}}}, {{x = 1, y = 2}}, {{x = 3, y = 4}}}}",
+            f"{pad}{sp} := &{sa}[1]",
+            f"{pad}{sp}.x += 5",
+            f"{pad}{sa}[2].y -= 1",
+            f"{pad}{sv}: #soa[]_Soa_Elem = {sa}[:]",
+            f"{pad}_mix({sv}.x[1] + {sv}.y[2] + {sa}[0].x)",
+        ]
 
     if variant == "with_soa":
         sd = ctx.fresh("sd")
@@ -1274,6 +1290,68 @@ def _gen_where_simd_stmt(ctx: GenCtx, scope: Scope, indent: int) -> list[str]:
     ]
 
 
+def _gen_array_prog_stmt(ctx: GenCtx, scope: Scope, indent: int) -> list[str]:
+    pad = "\t" * indent
+    e1 = gen_int_expr(ctx, scope)
+    e2 = gen_int_expr(ctx, scope)
+    ai = ctx.fresh("api")
+    bi = ctx.fresh("bpi")
+    af = ctx.fresh("apf")
+    sw = ctx.fresh("apsw")
+    sx = ctx.fresh("apsx")
+    sy = ctx.fresh("apsy")
+    arr = ctx.fresh("aparr")
+    fm = ctx.fresh("apfm")
+    return [
+        f"{pad}{ai} := [4]i32{{i32({e1} & 0xff), 2, i32({e2} & 0xff), -3}}",
+        f"{pad}{bi} := [4]i32{{1, 4, -2, 5}}",
+        f"{pad}{ai} = ({ai} + {bi}) * {bi} - {bi}",
+        f"{pad}{ai} += 3",
+        f"{pad}{ai} *= 2",
+        f"{pad}{af} := [4]f32{{f32({e1} & 0xf), 1, f32({e2} & 0xf), 2}}",
+        f"{pad}{af} += 2",
+        f"{pad}{af} *= 3",
+        f"{pad}{sw} := {ai}.wzyx",
+        f"{pad}{ai}.xy = {ai}.yx",
+        f"{pad}{fm} := int({e1}) %% ((int({e2}) & 7) | 1)",
+        f"{pad}{sx} := int({e1})",
+        f"{pad}{sy} := int({e2})",
+        f"{pad}{sx}, {sy} = {sy}, {sx}",
+        f"{pad}{arr} := [2]int{{{sx}, {sy}}}",
+        f"{pad}{arr}[0], {arr}[1] = {arr}[1], {arr}[0]",
+        f"{pad}_mix(int({sw}[0]) + int({ai}[0]) + int({af}[2]) + {fm} + {sx} + {arr}[0])",
+    ]
+
+
+def _gen_matrix_ops_stmt(ctx: GenCtx, scope: Scope, indent: int) -> list[str]:
+    pad = "\t" * indent
+    e1 = gen_int_expr(ctx, scope)
+    e2 = gen_int_expr(ctx, scope)
+    a = ctx.fresh("mxa")
+    b = ctx.fresh("mxb")
+    m = ctx.fresh("mxm")
+    v3 = ctx.fresh("mxv3")
+    v2 = ctx.fresh("mxv2")
+    mv = ctx.fresh("mxmv")
+    vm = ctx.fresh("mxvm")
+    mt = ctx.fresh("mxmt")
+    op = ctx.fresh("mxop")
+    fl = ctx.fresh("mxfl")
+    return [
+        f"{pad}{a} := f32(({e1}) & 0xf)",
+        f"{pad}{b} := f32(({e2}) & 0xf)",
+        f"{pad}{m} := matrix[2, 3]f32{{{a}, 1, 2, {b}, 3, 4}}",
+        f"{pad}{v3} := [3]f32{{1, {a}, 2}}",
+        f"{pad}{v2} := [2]f32{{{b}, 3}}",
+        f"{pad}{mv} := {m} * {v3}",
+        f"{pad}{vm} := {v2} * {m}",
+        f"{pad}{mt} := intrinsics.transpose({m})",
+        f"{pad}{op} := intrinsics.outer_product({v2}, {v3})",
+        f"{pad}{fl} := intrinsics.matrix_flatten({mt})",
+        f"{pad}_mix(int({mv}[0, 0] + {mv}[1, 0]) + int({vm}[0, 0] + {vm}[0, 2]) + int({op}[1, 2]) + int({fl}[0] + {fl}[5]))",
+    ]
+
+
 def _maybe_inject_sabotage(ctx: GenCtx, scope: Scope, indent: int) -> list[str] | None:
     if ctx.sabotage_done or ctx.sabotage_target is None:
         return None
@@ -1553,6 +1631,27 @@ def _maybe_inject_sabotage(ctx: GenCtx, scope: Scope, indent: int) -> list[str] 
         ctx.program.sabotage_kind = "where_simd:where_false"
         return [f"{pad}_mix(int(_ws_add(i8(1), i8(2))))"]
 
+    if target == Feature.ARRAY_PROG:
+        ctx.sabotage_done = True
+        ctx.program.expected = Expected.ERROR
+        ctx.program.expected_substr = "Mixture of swizzle kinds"
+        ctx.program.sabotage_kind = "array_prog:bad_swizzle"
+        v = ctx.fresh("apbad")
+        return [f"{pad}{v} := [4]i32{{1, 2, 3, 4}}", f"{pad}_ = {v}.xr"]
+
+    if target == Feature.MATRIX_OPS:
+        ctx.sabotage_done = True
+        ctx.program.expected = Expected.ERROR
+        ctx.program.expected_substr = "Mismatched types in binary matrix expression"
+        ctx.program.sabotage_kind = "matrix_ops:dim_mismatch"
+        m1 = ctx.fresh("mxbad1")
+        m2 = ctx.fresh("mxbad2")
+        return [
+            f"{pad}{m1} := matrix[2, 3]int{{1, 2, 3, 4, 5, 6}}",
+            f"{pad}{m2} := matrix[2, 2]int{{1, 2, 3, 4}}",
+            f"{pad}_ = {m1} * {m2}",
+        ]
+
     return None
 
 
@@ -1602,6 +1701,10 @@ def gen_block(ctx: GenCtx, scope: Scope, stmts_budget: int, indent: int = 1) -> 
             lines.extend(_gen_defer_cf_stmt(ctx, scope, indent))
         elif chosen == Feature.WHERE_SIMD:
             lines.extend(_gen_where_simd_stmt(ctx, scope, indent))
+        elif chosen == Feature.ARRAY_PROG:
+            lines.extend(_gen_array_prog_stmt(ctx, scope, indent))
+        elif chosen == Feature.MATRIX_OPS:
+            lines.extend(_gen_matrix_ops_stmt(ctx, scope, indent))
     return lines
 
 
@@ -1623,6 +1726,8 @@ def _sabotage_candidates(features: Feature) -> list[Feature]:
         Feature.PROC_GROUP,
         Feature.DEFER_CF,
         Feature.WHERE_SIMD,
+        Feature.ARRAY_PROG,
+        Feature.MATRIX_OPS,
     )
     return [f for f in supported if f in features]
 

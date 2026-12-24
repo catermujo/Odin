@@ -24,6 +24,8 @@ class Feature(Flag):
     PROC_GROUP = auto()
     DEFER_CF = auto()
     WHERE_SIMD = auto()
+    ARRAY_PROG = auto()
+    MATRIX_OPS = auto()
 
     ALL = (
         CORE
@@ -44,6 +46,8 @@ class Feature(Flag):
         | PROC_GROUP
         | DEFER_CF
         | WHERE_SIMD
+        | ARRAY_PROG
+        | MATRIX_OPS
     )
 
 
@@ -65,6 +69,8 @@ NON_CORE_FEATURES: tuple[Feature, ...] = (
     Feature.PROC_GROUP,
     Feature.DEFER_CF,
     Feature.WHERE_SIMD,
+    Feature.ARRAY_PROG,
+    Feature.MATRIX_OPS,
 )
 
 _FEATURE_NAMES: dict[str, Feature] = {
@@ -86,6 +92,8 @@ _FEATURE_NAMES: dict[str, Feature] = {
     "proc_group": Feature.PROC_GROUP,
     "defer_cf": Feature.DEFER_CF,
     "where_simd": Feature.WHERE_SIMD,
+    "array_prog": Feature.ARRAY_PROG,
+    "matrix_ops": Feature.MATRIX_OPS,
     "all": Feature.ALL,
 }
 
