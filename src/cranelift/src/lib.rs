@@ -299,6 +299,15 @@ pub unsafe extern "C" fn cl_module_new(
         if preserve_frame_pointers { "true" } else { "false" },
     );
     let _ = flag_builder.set("enable_probestack", "false");
+    match triple.binary_format {
+        target_lexicon::BinaryFormat::Macho => {
+            let _ = flag_builder.set("tls_model", "macho");
+        }
+        target_lexicon::BinaryFormat::Elf => {
+            let _ = flag_builder.set("tls_model", "elf_gd");
+        }
+        _ => {}
+    }
 
     let isa_builder = match isa::lookup(triple.clone()) {
         Ok(b) => b,
@@ -1368,6 +1377,15 @@ pub unsafe extern "C" fn cl_trap(b: *mut ClBuilder, trap_code: u8) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cl_debugtrap(b: *mut ClBuilder) {
     unsafe { (*b).as_mut() }.ins().debugtrap();
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cl_value_type(b: *const ClBuilder, val: u32) -> u32 {
+    let ty = unsafe { (*b).as_ref() }
+        .func
+        .dfg
+        .value_type(Value::from_u32(val));
+    type_to_id(ty)
 }
 
 #[unsafe(no_mangle)]

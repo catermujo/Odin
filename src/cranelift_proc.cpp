@@ -1,0 +1,158 @@
+gb_internal void cb_init_proc(cbProcedure *p, cbGenerator *gen, Entity *e, Type *type, String name, cbProcSig *sig, ClFuncId fid) {
+	gb_zero_item(p);
+	p->gen = gen;
+	p->entity = e;
+	p->type = type;
+	p->name = name;
+	p->sig = *sig;
+	p->func_id = fid;
+	p->func = cl_func_new(sig->cl_sig);
+	p->b = cl_builder_new(gen->mod, p->func);
+
+	ptr_set_init(&p->addr_taken, 64);
+	map_init(&p->locals);
+	array_init(&p->named_results, heap_allocator());
+	array_init(&p->defers, heap_allocator());
+	array_init(&p->loops, heap_allocator());
+	array_init(&p->inline_frames, heap_allocator());
+	array_init(&p->inline_stack, heap_allocator());
+	map_init(&p->func_refs);
+	map_init(&p->data_refs);
+	map_init(&p->sig_refs);
+
+	p->entry_block = cl_block_new(p->b);
+	cl_append_block_params_for_function_params(p->b, p->entry_block);
+	cb_start_block(p, p->entry_block);
+	cl_seal_block(p->b, p->entry_block);
+}
+
+gb_internal bool cb_finish_proc(cbProcedure *p) {
+	cl_seal_all_blocks(p->b);
+	cl_builder_finalize(p->b);
+
+	char *err = nullptr;
+	bool ok = cl_define_func(p->gen->mod, p->func_id, p->func, &err);
+	if (!ok) {
+		gb_printf_err("Error (cranelift): define_func('%.*s') failed: %s\n", LIT(p->name), err ? err : "(unknown)");
+		if (err) cl_free_string(err);
+		p->gen->had_error = true;
+	}
+
+	ptr_set_destroy(&p->addr_taken);
+	map_destroy(&p->locals);
+	array_free(&p->named_results);
+	array_free(&p->defers);
+	array_free(&p->loops);
+	array_free(&p->inline_frames);
+	array_free(&p->inline_stack);
+	map_destroy(&p->func_refs);
+	map_destroy(&p->data_refs);
+	map_destroy(&p->sig_refs);
+	return ok;
+}
+
+gb_internal bool cb_emit_proc_body_node(cbGenerator *gen, Entity *e, Type *type, String name, cbProcSig *sig, ClFuncId fid, Ast *proc_lit) {
+	if (proc_lit == nullptr || proc_lit->ProcLit.body == nullptr) {
+		return true;
+	}
+	if (gb_get_env("ODIN_CB_TRACE", temporary_allocator()) != nullptr) {
+		gb_printf_err("[cb] emit proc: %.*s\n", LIT(name));
+	}
+
+	cbProcedure p = {};
+	cb_init_proc(&p, gen, e, type, name, sig, fid);
+
+	// SROA pre-pass
+	cb_collect_addr_taken(&p, proc_lit->ProcLit.body);
+
+	// Bind incoming ABI parameters
+	isize param_idx = 0;
+	if (sig->has_sret) {
+		p.has_sret = true;
+		p.sret_ptr = cl_block_param(p.b, p.entry_block, cast(size_t)(param_idx++));
+	}
+
+	Type *bt = base_type(type);
+	TypeTuple *param_tup = bt->Proc.params != nullptr ? &bt->Proc.params->Tuple : nullptr;
+	if (param_tup != nullptr) {
+		for (isize i = 0; i < sig->params.count; i++) {
+			Entity *pe = param_tup->variables[i];
+			cbAbiArg const &arg = sig->params[i];
+			ClValue raw_vals[CB_MAX_ODIN_DIRECT_LEAVES] = {};
+			isize rcount = 0;
+			ClValue indirect_ptr = 0;
+			if (arg.kind == cbAbi_Indirect) {
+				indirect_ptr = cl_block_param(p.b, p.entry_block, cast(size_t)(param_idx++));
+			} else if (arg.kind != cbAbi_Ignore) {
+				for (isize j = 0; j < arg.cl_count; j++) {
+					raw_vals[rcount++] = cl_block_param(p.b, p.entry_block, cast(size_t)(param_idx++));
+				}
+			}
+			cbLocal *loc = cb_create_local(&p, pe, pe->type);
+			cbValue pv = cb_unpack_value_from_abi(&p, arg, raw_vals, rcount, indirect_ptr);
+			cb_store_addr(&p, cb_local_to_addr(&p, loc), pv);
+		}
+	}
+
+	if (sig->has_context) {
+		p.has_context = true;
+		p.context_ptr = cl_block_param(p.b, p.entry_block, cast(size_t)(param_idx++));
+	}
+
+	// Bind named return locals
+	if (bt->Proc.results != nullptr) {
+		TypeTuple *rtup = &bt->Proc.results->Tuple;
+		for (isize i = 0; i < rtup->variables.count; i++) {
+			Entity *re = rtup->variables[i];
+			cbLocal *rl = cb_create_local(&p, re->token.string.len != 0 ? re : nullptr, re->type);
+			array_add(&p.named_results, rl);
+		}
+	}
+
+	cb_emit_stmt(&p, proc_lit->ProcLit.body);
+
+	if (!cb_curr_block_terminated(&p)) {
+		cb_emit_defers(&p, 0);
+		if (p.named_results.count > 0 && sig->ret.kind != cbAbi_Ignore) {
+			cbValue rv = cb_empty_value(bt->Proc.results);
+			cbFlatType ft = cb_flatten_type(bt->Proc.results);
+			if (p.named_results.count == 1) {
+				rv = cb_load_addr(&p, cb_local_to_addr(&p, p.named_results[0]));
+			} else if (ft.ok) {
+				rv.kind = cbVal_Scalars;
+				rv.type = bt->Proc.results;
+				rv.scalars.count = ft.count;
+				isize li = 0;
+				for (cbLocal *nl : p.named_results) {
+					cbValue lv = cb_load_addr(&p, cb_local_to_addr(&p, nl));
+					if (lv.kind == cbVal_Scalar) rv.scalars.vals[li++] = lv.scalar;
+					else if (lv.kind == cbVal_Scalars) {
+						for (isize j = 0; j < lv.scalars.count; j++) rv.scalars.vals[li++] = lv.scalars.vals[j];
+					}
+				}
+			}
+			cb_emit_return_values(&p, rv);
+		} else {
+			cb_emit_return_values(&p, cb_empty_value(bt->Proc.results));
+		}
+	}
+
+	return cb_finish_proc(&p);
+}
+
+gb_internal bool cb_emit_proc_body(cbGenerator *gen, Entity *e) {
+	if (e->Procedure.is_foreign) return true;
+	DeclInfo *decl = decl_info_of_entity(e);
+	if (decl == nullptr || decl->proc_lit == nullptr || decl->proc_lit->ProcLit.body == nullptr) {
+		return true;
+	}
+
+	ClFuncId fid = cb_declare_proc(gen, e);
+	cbProcSig *sig = *map_get(&gen->proc_sigs, e);
+	String name = cb_entity_name(gen, e);
+	return cb_emit_proc_body_node(gen, e, e->type, name, sig, fid, decl->proc_lit);
+}
+
+gb_internal bool cb_emit_anon_proc_body(cbGenerator *gen, cbAnonProc const &ap) {
+	return cb_emit_proc_body_node(gen, nullptr, ap.type, ap.name, ap.sig, ap.func_id, ap.proc_lit);
+}

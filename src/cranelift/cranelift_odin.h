@@ -225,6 +225,9 @@ void cl_seal_block(ClBuilder *b, ClBlock block);
 void cl_seal_all_blocks(ClBuilder *b);
 bool cl_is_current_block_filled(const ClBuilder *b);
 
+/* Queries */
+uint32_t cl_value_type(const ClBuilder *b, ClValue val);
+
 /* Variables (SSA mem2reg) */
 ClVar cl_declare_var(ClBuilder *b, uint32_t ty);
 void cl_def_var(ClBuilder *b, ClVar var, ClValue val);

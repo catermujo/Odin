@@ -3,12 +3,301 @@
 
 #include "cranelift_odin.h"
 
+enum { CB_MAX_SROA_LEAVES = 8 };
+enum { CB_MAX_ODIN_DIRECT_LEAVES = 4 };
+enum { CB_MAX_INLINE_DEPTH_FORCE = 8 };
+enum { CB_MAX_INLINE_DEPTH_AUTO = 4 };
+enum { CB_MAX_AUTO_INLINE_STMTS = 25 };
+
+struct cbFlatLeaf {
+	i64   byte_offset;
+	u32   cl_type;
+	Type *leaf_type;
+};
+
+struct cbFlatType {
+	cbFlatLeaf leaves[CB_MAX_SROA_LEAVES];
+	isize      count;
+	bool       ok;
+};
+
+enum cbValueKind : u8 {
+	cbVal_Empty = 0,
+	cbVal_Scalar,
+	cbVal_Scalars,
+	cbVal_Addr,
+	cbVal_Tuple, // multiple independent Odin values (e.g. multi-return)
+};
+
+struct cbValue {
+	cbValueKind kind;
+	Type       *type;
+	union {
+		ClValue scalar;
+		struct {
+			ClValue vals[CB_MAX_SROA_LEAVES];
+			isize   count;
+		} scalars;
+		ClValue addr;
+		struct {
+			cbValue *elems;
+			isize    count;
+		} tuple;
+	};
+};
+
+enum cbLocalKind : u8 {
+	cbLocal_Empty = 0,
+	cbLocal_Vars,
+	cbLocal_Slot,
+	cbLocal_Ref, // pointer stored in vars[0] (CL_I64), dereferenced on load/store (e.g. `for &x in arr`)
+};
+
+struct cbLocal {
+	cbLocalKind kind;
+	Type       *type;
+	cbFlatType  flat;
+	ClVar       vars[CB_MAX_SROA_LEAVES];
+	ClStackSlot slot;
+};
+
+enum cbAddrKind : u8 {
+	cbAddr_Invalid = 0,
+	cbAddr_Empty,
+	cbAddr_LocalVars,
+	cbAddr_Mem,
+	cbAddr_Swizzle,
+};
+
+struct cbAddr {
+	cbAddrKind kind;
+	Type      *type;
+	cbLocal   *local;
+	isize      leaf_start;
+	isize      leaf_count;
+	ClValue    ptr;
+	// For cbAddr_Swizzle
+	cbAddr    *base;
+	u8         swizzle_count;
+	u8         swizzle_indices[4];
+};
+
+enum cbAbiArgKind : u8 {
+	cbAbi_Ignore = 0,
+	cbAbi_Direct,      // 1 or more scalar leaves
+	cbAbi_PackedInt,   // non-HFA <= 16B composite packed into 1-2 ints
+	cbAbi_Indirect,    // pointer to caller memory
+};
+
+struct cbAbiArg {
+	cbAbiArgKind kind;
+	Type        *type;
+	u32          cl_types[CB_MAX_ODIN_DIRECT_LEAVES];
+	isize        cl_count;
+	i64          byte_size;
+};
+
+struct cbProcSig {
+	ProcCallingConvention odin_cc;
+	u32                   cl_cc;
+	bool                  is_foreign;
+	bool                  is_c_vararg;
+	bool                  has_context;
+	bool                  has_sret;
+	cbAbiArg              ret;
+	Array<cbAbiArg>       params;
+	ClSig                *cl_sig;
+};
+
+struct cbDefer {
+	Ast   *stmt;
+	isize  scope_depth;
+	isize  inline_depth;
+};
+
+struct cbLoopTarget {
+	Ast    *label_node;
+	String  label_name;
+	ClBlock break_block;
+	ClBlock continue_block;
+	isize   defer_depth;
+	isize   inline_depth;
+};
+
+struct cbInlineFrame {
+	Entity              *callee;
+	Type                *ret_type;
+	ClBlock              return_block;
+	cbLocal             *ret_local; // nullptr if void
+	isize                defer_depth;
+	isize                loop_depth;
+	bool                 has_prev_context;
+	ClValue              prev_context;
+	Array<cbLocal *>     named_results;
+	PtrMap<Entity *, cbLocal *> saved_locals;
+};
+
+struct cbBranchResult {
+	ClBlock block;
+	bool    is_or_return;
+};
+
+struct cbProcedure {
+	struct cbGenerator *gen;
+	Entity             *entity;
+	Type               *type;
+	String              name;
+	cbProcSig           sig;
+	ClFuncId            func_id;
+	ClFunc             *func;
+	ClBuilder          *b;
+
+	ClBlock entry_block;
+	ClBlock current_block;
+	bool    block_terminated;
+
+	bool    has_context;
+	ClValue context_ptr;
+	bool    has_sret;
+	ClValue sret_ptr;
+
+	// Local variables & SROA state
+	PtrSet<Entity *>            addr_taken;
+	PtrMap<Entity *, cbLocal *> locals;
+	Array<cbLocal *>            named_results;
+
+	// Control flow & defer stacks
+	Array<cbDefer>       defers;
+	Array<cbLoopTarget>  loops;
+	Array<cbInlineFrame> inline_frames;
+	Array<Entity *>      inline_stack;
+	isize                scope_depth;
+
+	// Per-function imported refs cache
+	PtrMap<Entity *, ClFuncRef>     func_refs;
+	PtrMap<Entity *, ClGlobalValue> data_refs;
+	PtrMap<Type *, ClSigRef>        sig_refs;
+};
+
+struct cbAnonProc {
+	ClFuncId   func_id;
+	Type      *type;
+	String     name;
+	cbProcSig *sig;
+	Ast       *proc_lit;
+};
+
 struct cbGenerator : LinkerData {
 	Checker     *checker;
 	CheckerInfo *info;
+
+	ClModule    *mod;
+	u32          ptr_type;
+	u32          default_cc;
+
+	bool         had_error;
+
+	// Declarations
+	PtrMap<Entity *, ClFuncId>    func_ids;
+	PtrMap<Entity *, ClDataId>    data_ids;
+	PtrMap<Entity *, cbProcSig *> proc_sigs;
+	PtrMap<Entity *, String>      entity_names;
+	StringMap<ClDataId>           string_literals;
+	u64                           anon_counter;
+	u64                           str_counter;
+
+	// Worklist of Odin procedures with bodies to emit
+	PtrSet<Entity *>  queued_procs;
+	Array<Entity *>   proc_queue;
+	Array<cbAnonProc> anon_procs;
+	Array<Entity *>   emitted_globals;
+	Array<Entity *>   nonconst_globals;
+
+	// Well-known data
+	ClDataId type_table_id;
+	bool     has_type_table;
 };
 
-gb_internal bool cb_init_generator(cbGenerator *gen, Checker *c);
-gb_internal bool cb_generate_code(cbGenerator *gen, CodeGenGlobalPlan const &plan);
+// Error reporting
+gb_internal void cb_report_error(char const *what, char *err);
+gb_internal void cb_errorf(cbGenerator *gen, char const *fmt, ...);
+
+// Types (cranelift_type.cpp)
+gb_internal u32  cb_scalar_cl_type(Type *t);
+gb_internal u32  cb_int_cl_type(i64 bytes);
+gb_internal i64  cb_cl_type_size(u32 cl_type);
+gb_internal u8   cb_align_shift(i64 align);
+gb_internal bool cb_is_zero_sized(Type *t);
+gb_internal bool cb_try_flatten_type(Type *t, cbFlatLeaf *leaves, isize *count);
+gb_internal cbFlatType cb_flatten_type(Type *t);
+gb_internal bool cb_is_hfa(Type *t, u32 *out_elem_cl, isize *out_count);
+gb_internal bool cb_is_signed_type(Type *t);
+gb_internal bool cb_is_float_type(Type *t);
+gb_internal bool cb_is_int_type(Type *t);
+gb_internal bool cb_is_bool_type(Type *t);
+gb_internal bool cb_is_ptr_like_type(Type *t);
+gb_internal cbValue cb_empty_value(Type *t);
+gb_internal cbValue cb_scalar_value(ClValue v, Type *t);
+gb_internal cbValue cb_zero_value(cbProcedure *p, Type *t);
+gb_internal ClValue cb_as_scalar(cbProcedure *p, cbValue v);
+gb_internal ClValue cb_value_to_ptr(cbProcedure *p, cbValue v);
+gb_internal cbValue cb_load_from_ptr(cbProcedure *p, ClValue ptr, Type *t);
+gb_internal void    cb_store_to_ptr(cbProcedure *p, ClValue ptr, cbValue v, Type *dst_type);
+gb_internal cbValue cb_load_addr(cbProcedure *p, cbAddr addr);
+gb_internal void    cb_store_addr(cbProcedure *p, cbAddr addr, cbValue v);
+gb_internal ClValue cb_addr_to_ptr(cbProcedure *p, cbAddr addr);
+gb_internal ClValue cb_coerce_int(cbProcedure *p, ClValue v, u32 src_cl, u32 dst_cl, bool is_signed);
+gb_internal ClValue cb_ensure_i1_bool(cbProcedure *p, ClValue v, Type *t);
+gb_internal ClValue cb_bool_to_type(cbProcedure *p, ClValue bval, Type *dst_type);
+gb_internal void    cb_emit_memcpy(cbProcedure *p, ClValue dst, ClValue src, i64 size, i64 dst_align, i64 src_align);
+gb_internal void    cb_emit_memset_zero(cbProcedure *p, ClValue dst, i64 size, i64 align);
+
+// ABI & Declarations (cranelift_abi.cpp)
+gb_internal String cb_entity_name(cbGenerator *gen, Entity *e);
+gb_internal void   cb_add_foreign_library(cbGenerator *gen, Entity *lib);
+gb_internal cbProcSig *cb_compute_proc_sig(cbGenerator *gen, Type *proc_type, bool is_foreign, bool is_export, bool is_c_vararg);
+gb_internal ClFuncId cb_declare_proc(cbGenerator *gen, Entity *e);
+gb_internal ClDataId cb_declare_global(cbGenerator *gen, Entity *e);
+gb_internal ClFuncRef cb_import_proc(cbProcedure *p, Entity *e);
+gb_internal ClGlobalValue cb_import_global(cbProcedure *p, Entity *e);
+gb_internal void cb_queue_proc(cbGenerator *gen, Entity *e);
+
+// Constants & Globals (cranelift_const.cpp)
+gb_internal ClDataId cb_intern_string_literal(cbGenerator *gen, String s);
+gb_internal cbValue  cb_emit_const_value(cbProcedure *p, ExactValue const &ev, Type *type);
+gb_internal bool     cb_try_define_static_global(cbGenerator *gen, Entity *e, Ast *init_expr);
+gb_internal bool     cb_define_zero_global(cbGenerator *gen, Entity *e);
+
+// SROA & Inliner (cranelift_sroa_inline.cpp)
+gb_internal void     cb_collect_addr_taken(cbProcedure *p, Ast *node);
+gb_internal cbLocal *cb_create_local(cbProcedure *p, Entity *e, Type *t, bool force_slot = false);
+gb_internal cbLocal *cb_lookup_local(cbProcedure *p, Entity *e);
+gb_internal isize    cb_count_stmts(Ast *node, isize limit);
+gb_internal bool     cb_try_inline_call(cbProcedure *p, Ast *call_node, Entity *callee, cbValue *out_val);
+
+// Expressions (cranelift_expr.cpp)
+gb_internal cbValue cb_emit_expr(cbProcedure *p, Ast *expr, Type *type_hint = nullptr);
+gb_internal cbValue cb_emit_comp_lit(cbProcedure *p, Ast *expr, Type *type_hint = nullptr);
+gb_internal cbAddr  cb_emit_addr(cbProcedure *p, Ast *expr);
+gb_internal cbValue cb_emit_convert(cbProcedure *p, cbValue val, Type *dst_type);
+gb_internal cbValue cb_emit_binary_op(cbProcedure *p, TokenKind op, cbValue lhs, cbValue rhs, Type *result_type);
+gb_internal cbValue cb_emit_call(cbProcedure *p, Ast *call_node, Type *type_hint = nullptr);
+gb_internal void    cb_emit_bounds_check(cbProcedure *p, ClValue idx, ClValue len, Ast *node);
+
+// Statements (cranelift_stmt.cpp)
+gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt);
+gb_internal void cb_emit_defers(cbProcedure *p, isize to_defer_depth);
+gb_internal void cb_emit_return_values(cbProcedure *p, cbValue val);
+gb_internal void cb_start_block(cbProcedure *p, ClBlock blk);
+gb_internal void cb_emit_jump(cbProcedure *p, ClBlock target);
+gb_internal void cb_emit_brif(cbProcedure *p, ClValue cond, ClBlock then_blk, ClBlock else_blk);
+gb_internal bool cb_curr_block_terminated(cbProcedure *p);
+
+// Procedures (cranelift_proc.cpp)
+gb_internal void cb_init_proc(cbProcedure *p, cbGenerator *gen, Entity *e, Type *type, String name, cbProcSig *sig, ClFuncId fid);
+gb_internal bool cb_finish_proc(cbProcedure *p);
+gb_internal bool cb_emit_proc_body_node(cbGenerator *gen, Entity *e, Type *type, String name, cbProcSig *sig, ClFuncId fid, Ast *proc_lit);
+gb_internal bool cb_emit_proc_body(cbGenerator *gen, Entity *e);
+gb_internal bool cb_emit_anon_proc_body(cbGenerator *gen, cbAnonProc const &ap);
 
 #endif /* ODIN_CRANELIFT_BACKEND_HPP */
