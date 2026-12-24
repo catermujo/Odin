@@ -4842,7 +4842,9 @@ gb_internal void init_map_internal_debug_types(Type *type) {
 
 	gb_unused(type_size_of(debug_type));
 
-	type->Map.debug_metadata_type = debug_type;
+	// Separate LLVM modules may lower the same map concurrently. Publish one complete layout.
+	Type *expected = nullptr;
+	type->Map.debug_metadata_type.compare_exchange_strong(expected, debug_type);
 }
 
 
