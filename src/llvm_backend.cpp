@@ -4467,10 +4467,7 @@ gb_internal bool lb_llvm_object_generation(lbGenerator *gen, bool do_threading) 
 
 		thread_pool_wait(&global_thread_pool);
 		lb_exit_if_worker_failed();
-		// In module order, as before the object cache: a worker leaves its object either at the usual path or in
-		// the cache (object_path).
-		for (auto const &entry : gen->modules) {
-			lbModule *m = entry.value;
+		for (lbModule *m : modules) {
 			if (!m->is_non_empty) {
 				continue;
 			}
