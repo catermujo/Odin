@@ -96,3 +96,13 @@ test_downcast_assert_force_disable_proc_tag :: proc(t: ^testing.T) {
 		testing.expect_value(t, downcast_assert_disabled_by_tag(x), u8(0))
 	}
 }
+
+@test
+test_downcast_assert_map_runtime :: proc(t: ^testing.T) {
+	m := make(map[int]int)
+	defer delete(m)
+	m[1] = 11
+	m[-7] = 42
+	testing.expect_value(t, m[1], 11)
+	testing.expect_value(t, m[-7], 42)
+}
