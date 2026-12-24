@@ -71,3 +71,10 @@ Run `python3 alias_stress.py /path/to/odin` with a ThreadSanitizer build to dete
 races during local and imported alias lookup. The test checks the generated
 package four times with eight workers, then runs it and verifies every caller's
 result. With a regular compiler it checks for crashes, hangs and wrong results.
+
+## Shared procedure constraints
+
+Run `python3 where_stress.py /path/to/odin` with a ThreadSanitizer compiler to
+race direct calls, overload trials and body checks on the same specializations.
+The test also runs the selected overloads and checks the diagnostic for a failed
+direct call with one and eight workers.
