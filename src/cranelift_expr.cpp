@@ -1,4 +1,17 @@
 // Forward decl for AST inline execution
+gb_internal i64 cb_union_variant_index(Type *u, Type *v) {
+	if (u == nullptr || v == nullptr) return -1;
+	u = base_type(u);
+	if (u->kind != Type_Union) return -1;
+	for_array(i, u->Union.variants) {
+		Type *vt = u->Union.variants[i];
+		if (union_variant_index_types_equal(v, vt)) {
+			return (u->Union.kind == UnionType_no_nil) ? cast(i64)i : cast(i64)(i + 1);
+		}
+	}
+	return -1;
+}
+
 gb_internal bool cb_try_inline_call(cbProcedure *p, Ast *call_node, Entity *callee, cbValue *out_val);
 
 gb_internal ClValue cb_emit_union_tag_load(cbProcedure *p, cbValue uval, Type *ut) {
@@ -730,8 +743,12 @@ gb_internal cbValue cb_emit_convert(cbProcedure *p, cbValue val, Type *dst_type)
 		if (is_type_union_maybe_pointer(dst_t)) {
 			cb_store_to_ptr(p, ptr, val, val.type);
 		} else {
+			Type *vt = val.type != nullptr ? default_type(val.type) : nullptr;
+			i64 tag_idx = vt != nullptr ? cb_union_variant_index(dst_t, vt) : -1;
+			if (tag_idx < 0 && src_t != nullptr) {
+				tag_idx = cb_union_variant_index(dst_t, src_t);
+			}
 			cb_store_to_ptr(p, ptr, val, val.type);
-			i64 tag_idx = union_variant_index_checked(dst_t, val.type);
 			i64 ts = union_tag_size(dst_t);
 			if (tag_idx >= 0 && ts > 0) {
 				i64 toff = align_formula(dst_t->Union.variant_block_size, ts);
@@ -914,6 +931,33 @@ gb_internal cbValue cb_emit_convert(cbProcedure *p, cbValue val, Type *dst_type)
 		ClValue mag = cl_select(p->b, is_zero_exp, sub, cl_select(p->b, is_max_exp, inf_nan, norm));
 		ClValue f32v = cl_raw_bitcast(p->b, CL_F32, cl_bor(p->b, sign, mag));
 		return cb_scalar_value(d_cl == CL_F64 ? cl_fpromote(p->b, CL_F64, f32v) : f32v, dst_type);
+	}
+
+	// IEEE-754 f32/f64 -> f16 (round-to-nearest-even branchless pack)
+	bool d_is_f16 = (dst_t != nullptr && dst_t->kind == Type_Basic &&
+	                 (dst_t->Basic.kind == Basic_f16 || dst_t->Basic.kind == Basic_f16le || dst_t->Basic.kind == Basic_f16be));
+	if (d_is_f16 && (s_cl == CL_F32 || s_cl == CL_F64)) {
+		ClValue f32v = (s_cl == CL_F64) ? cl_fdemote(p->b, CL_F32, cb_as_scalar(p, val)) : cb_as_scalar(p, val);
+		ClValue bits = cl_raw_bitcast(p->b, CL_I32, f32v);
+		ClValue sign = cl_ushr(p->b, cl_band(p->b, bits, cl_iconst(p->b, CL_I32, 0x80000000u)), cl_iconst(p->b, CL_I32, 16));
+		ClValue absb = cl_band(p->b, bits, cl_iconst(p->b, CL_I32, 0x7FFFFFFF));
+		ClValue is_nan = cl_icmp(p->b, CL_ICC_UGT, absb, cl_iconst(p->b, CL_I32, 0x7F800000));
+		ClValue is_ovf = cl_icmp(p->b, CL_ICC_UGE, absb, cl_iconst(p->b, CL_I32, 0x477FF000));
+		ClValue is_sub = cl_icmp(p->b, CL_ICC_ULT, absb, cl_iconst(p->b, CL_I32, 0x38800000));
+		// Normal path: rebias exponent (127 -> 15) + RNE rounding
+		ClValue norm_base = cl_isub(p->b, absb, cl_iconst(p->b, CL_I32, 0x38000000));
+		ClValue norm_lsb = cl_band(p->b, cl_ushr(p->b, norm_base, cl_iconst(p->b, CL_I32, 13)), cl_iconst(p->b, CL_I32, 1));
+		ClValue norm_r = cl_ushr(p->b, cl_iadd(p->b, norm_base, cl_iadd(p->b, cl_iconst(p->b, CL_I32, 0xFFF), norm_lsb)), cl_iconst(p->b, CL_I32, 13));
+		// Subnormal path: scale by 2^-112 in f32 magic add
+		ClValue magic_f = cl_raw_bitcast(p->b, CL_F32, cl_iconst(p->b, CL_I32, 0x3F000000)); // 0.5
+		ClValue sub_f = cl_fadd(p->b, cl_raw_bitcast(p->b, CL_F32, absb), magic_f);
+		ClValue sub_r = cl_isub(p->b, cl_raw_bitcast(p->b, CL_I32, sub_f), cl_iconst(p->b, CL_I32, 0x3F000000));
+		ClValue h_mag = cl_select(p->b, is_nan, cl_iconst(p->b, CL_I32, 0x7E00),
+		                cl_select(p->b, is_ovf, cl_iconst(p->b, CL_I32, 0x7C00),
+		                cl_select(p->b, is_sub, sub_r, norm_r)));
+		ClValue h16 = cl_ireduce(p->b, CL_I16, cl_bor(p->b, sign, h_mag));
+		if (dst_t->Basic.kind == Basic_f16be) h16 = cl_bswap(p->b, h16);
+		return cb_scalar_value(h16, dst_type);
 	}
 
 	// Scalar <-> Scalar (with endianness byte-swap for i/u/f*be types on little-endian arm64)
@@ -3996,7 +4040,7 @@ gb_internal cbValue cb_emit_expr(cbProcedure *p, Ast *expr, Type *type_hint) {
 	if (expr->tav.mode == Addressing_Constant) {
 		return cb_emit_const_value(p, expr->tav.value(), t);
 	}
-	if (expr->tav.mode == Addressing_Type) {
+	if (expr->tav.mode == Addressing_Type || is_ast_type(expr)) {
 		u64 h = t != nullptr && is_type_typed(t) ? type_hash_canonical_type(default_type(t)) : 0;
 		return cb_scalar_value(cl_iconst(p->b, CL_I64, cast(i64)h), t_typeid);
 	}
@@ -4522,7 +4566,7 @@ gb_internal cbValue cb_emit_expr(cbProcedure *p, Ast *expr, Type *type_hint) {
 				if (pcl == CL_VOID) pcl = CL_I64;
 				ok = cl_icmp(p->b, CL_ICC_NE, pv, cl_iconst(p->b, pcl, 0));
 			} else {
-				i64 want_tag = union_variant_index_checked(st, target_t);
+				i64 want_tag = cb_union_variant_index(st, target_t);
 				ClValue got_tag = cb_emit_union_tag_load(p, src, st);
 				ok = cl_icmp(p->b, CL_ICC_EQ, got_tag, cl_iconst(p->b, CL_I64, want_tag));
 			}

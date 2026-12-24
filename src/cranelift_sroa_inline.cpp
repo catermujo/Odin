@@ -261,6 +261,20 @@ gb_internal cbLocal *cb_create_local(cbProcedure *p, Entity *e, Type *t, bool fo
 	}
 	i64 sz = gb_max(1, type_size_of(t));
 	i64 al = gb_max(1, type_align_of(t));
+	if (al > 16) {
+		// Over-aligned local (>16B): allocate padded 16B-aligned slot and store aligned pointer in a Ref var.
+		ClStackSlot slot = cl_create_stack_slot(p->b, cast(u32)(sz + al - 1), 4);
+		ClValue raw = cl_stack_addr(p->b, CL_I64, slot, 0);
+		ClValue aligned = cl_band(p->b, cl_iadd(p->b, raw, cl_iconst(p->b, CL_I64, al - 1)), cl_iconst(p->b, CL_I64, ~(al - 1)));
+		loc->kind = cbLocal_Ref;
+		loc->vars[0] = cl_declare_var(p->b, CL_I64);
+		cl_def_var(p->b, loc->vars[0], aligned);
+		if (zero_init) {
+			cb_emit_memset_zero(p, aligned, sz, al);
+		}
+		if (e != nullptr) map_set(&p->locals, e, loc);
+		return loc;
+	}
 	loc->kind = cbLocal_Slot;
 	loc->slot = cl_create_stack_slot(p->b, cast(u32)sz, cb_align_shift(al));
 	if (zero_init) {

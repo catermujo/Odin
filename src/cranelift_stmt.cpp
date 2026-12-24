@@ -840,6 +840,7 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 				cl_def_var(p->b, iv, reverse ? cl_isub(p->b, cur, cl_iconst(p->b, CL_I64, 1)) : cl_iadd(p->b, cur, cl_iconst(p->b, CL_I64, 1)));
 				cb_emit_jump(p, cond_blk);
 			} else if (bt != nullptr && bt->kind == Type_Basic && is_type_string(bt) && !is_type_cstring(bt) && !is_type_cstring16(bt)) {
+				bool is16 = (bt->Basic.kind == Basic_string16);
 				cbValue sv = cb_emit_expr(p, rexpr);
 				if (sv.kind == cbVal_Addr) {
 					sv = cb_load_from_ptr(p, sv.addr, default_type(bt));
@@ -850,7 +851,9 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 				cl_def_var(p->b, offv, reverse ? slen : cl_iconst(p->b, CL_I64, 0));
 				cbLocal *v0_loc = (val0 != nullptr && entity_of_node(val0) != nullptr) ? cb_create_local(p, entity_of_node(val0), t_rune) : nullptr;
 				cbLocal *v1_loc = (val1 != nullptr && entity_of_node(val1) != nullptr) ? cb_create_local(p, entity_of_node(val1), t_int) : nullptr;
-				Entity *dec_proc = cb_find_runtime_proc(p->gen, reverse ? "string_decode_last_rune" : "string_decode_rune");
+				Entity *dec_proc = cb_find_runtime_proc(p->gen,
+					is16 ? (reverse ? "string16_decode_last_rune" : "string16_decode_rune")
+					     : (reverse ? "string_decode_last_rune" : "string_decode_rune"));
 				ClVar next_off = cl_declare_var(p->b, CL_I64);
 				cl_def_var(p->b, next_off, cl_iconst(p->b, CL_I64, 0));
 				cb_emit_jump(p, cond_blk);
@@ -863,7 +866,8 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 				ClValue w_val = cl_iconst(p->b, CL_I64, 1);
 				if (dec_proc != nullptr) {
 					ClFuncRef dref = cb_import_proc(p, dec_proc);
-					ClValue sub_ptr = reverse ? sptr : cl_iadd(p->b, sptr, off);
+					ClValue byte_off = is16 ? cl_imul(p->b, off, cl_iconst(p->b, CL_I64, 2)) : off;
+					ClValue sub_ptr = reverse ? sptr : cl_iadd(p->b, sptr, byte_off);
 					ClValue sub_len = reverse ? off : cl_isub(p->b, slen, off);
 					ClValue dargs[2] = {sub_ptr, sub_len};
 					ClValue dres[2] = {};
@@ -1167,7 +1171,7 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 						if (is_type_union_maybe_pointer(pbt)) {
 							match = cl_icmp(p->b, CL_ICC_NE, tag_val, cl_iconst(p->b, CL_I64, 0));
 						} else {
-							i64 tidx = union_variant_index_checked(pbt, case_t);
+							i64 tidx = cb_union_variant_index(pbt, case_t);
 							match = cl_icmp(p->b, CL_ICC_EQ, tag_val, cl_iconst(p->b, CL_I64, tidx));
 						}
 					}
@@ -1222,6 +1226,38 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 
 		cb_start_block(p, exit_blk);
 		array_pop(&p->loops);
+		cb_pop_defers_to_scope(p, my_depth);
+		p->scope_depth--;
+		break;
+	}
+
+	case Ast_WithStmt: {
+		if (stmt->WithStmt.body == nullptr) {
+			cb_emit_stmt(p, stmt->WithStmt.opener);
+			break;
+		}
+		p->scope_depth++;
+		isize my_depth = p->scope_depth;
+		bool has_label = (stmt->WithStmt.label != nullptr);
+		ClBlock label_exit = 0;
+		if (has_label) {
+			label_exit = cl_block_new(p->b);
+			cbLoopTarget lt = {};
+			lt.label_node = stmt->WithStmt.label;
+			lt.label_name = stmt->WithStmt.label->Ident.token.string;
+			lt.break_block = label_exit;
+			lt.defer_depth = p->defers.count;
+			lt.inline_depth = p->inline_frames.count;
+			lt.label_only = true;
+			array_add(&p->loops, lt);
+		}
+		cb_emit_stmt(p, stmt->WithStmt.opener);
+		cb_emit_stmt(p, stmt->WithStmt.body);
+		if (has_label) {
+			if (!p->block_terminated) cb_emit_jump(p, label_exit);
+			cb_start_block(p, label_exit);
+			array_pop(&p->loops);
+		}
 		cb_pop_defers_to_scope(p, my_depth);
 		p->scope_depth--;
 		break;
