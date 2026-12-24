@@ -204,6 +204,198 @@ def _setup_features(ctx: GenCtx, root_scope: Scope) -> list[str]:
             )
         )
 
+    if Feature.WHEN_TAGS in ctx.enabled:
+        ctx.program.extra_files = {
+            "cfg/cfg.odin": "\n".join(
+                [
+                    "package cfg",
+                    "",
+                    "ENABLE_A :: true",
+                    "ENABLE_B :: false",
+                    "FACTOR   :: 3",
+                    "",
+                ]
+            ),
+            "config.odin": "\n".join(
+                [
+                    "package main",
+                    "",
+                    'import "./cfg"',
+                    "",
+                    "_WHEN_ON  :: cfg.ENABLE_A && #config(FUZZ_WHEN_ON, true)",
+                    "_WHEN_OFF :: cfg.ENABLE_B",
+                    "_WHEN_VAL :: cfg.FACTOR + 1",
+                    "",
+                ]
+            ),
+            "gated_on.odin": "\n".join(
+                [
+                    "#+when _WHEN_ON",
+                    "package main",
+                    "",
+                    "_when_gated_fn :: proc(x: int) -> int {",
+                    "\treturn x * _WHEN_VAL + 5",
+                    "}",
+                    "",
+                ]
+            ),
+            "gated_off.odin": "\n".join(
+                [
+                    "#+when _WHEN_OFF",
+                    "package main",
+                    "",
+                    "_when_gated_fn :: proc(x: int) -> int {",
+                    "\treturn undeclared_dead_when_symbol",
+                    "}",
+                    "",
+                ]
+            ),
+        }
+        ctx.program.decls.append(
+            "\n".join(
+                [
+                    "when _WHEN_LATER_FLAG { _WHEN_RES :: 11 } else { _WHEN_RES :: 22 }",
+                    "when true { _WHEN_LATER_FLAG :: true }",
+                    "#assert(_WHEN_RES == 11)",
+                ]
+            )
+        )
+
+    if Feature.BIT_FIELD in ctx.enabled:
+        bf_decls = [
+            "_BF_Mode :: enum u8 { Idle = 0, Run = 1, Halt = 2, Err = 3 }",
+            "_BF_Bits :: bit_field u16 {",
+            "\tactive: bool     | 1,",
+            "\tmode:   _BF_Mode | 2,",
+            "\tcount:  u8       | 5,",
+            "\tdelta:  i8       | 4,",
+            "}",
+            "_BF_Flags :: struct {",
+            "\tusing bits: _BF_Bits,",
+            "\ttag:        u8,",
+            "}",
+            "_BF_Nested :: struct {",
+            "\tusing flags: _BF_Flags,",
+            "}",
+            "_BF_CONST_FULL :: _BF_Nested{active = true, mode = .Run, count = 13, delta = -3, tag = 7}",
+        ]
+        if Feature.PARAPOLY in ctx.enabled:
+            bf_decls.extend(
+                [
+                    "",
+                    "_pp_bf_sum :: proc(b: bit_field $T { a: u8 | 3, c: u8 | 5 }) -> u8 {",
+                    "\treturn b.a + b.c",
+                    "}",
+                ]
+            )
+        ctx.program.decls.append("\n".join(bf_decls))
+
+    if Feature.OR_RETURN in ctx.enabled:
+        or_decls = [
+            "_Or_Err :: enum { None, Bad, Empty }",
+            "",
+            "_or_step :: proc(v: int, fail: bool) -> (int, _Or_Err) {",
+            "\tif fail { return 0, .Bad }",
+            "\treturn v * 2 + 1, .None",
+            "}",
+            "",
+            "_or_ok :: proc(v: int, ok: bool) -> (int, bool) {",
+            "\tif !ok { return 0, false }",
+            "\treturn v + 5, true",
+            "}",
+            "",
+            "_or_chain_basic :: proc(x: int, fail: bool) -> (res: int, err: _Or_Err) {",
+            "\tdefer _mix(x + 17)",
+            "\ta := _or_step(x, false) or_return",
+            "\tb := _or_step(a, fail) or_return",
+            "\treturn b + 3, .None",
+            "}",
+        ]
+        if Feature.WITH in ctx.enabled:
+            or_decls.extend(
+                [
+                    "",
+                    "_or_chain_with :: proc(x: int, fail: bool) -> (res: int, err: _Or_Err) {",
+                    "\twith wv := _w_begin_val(&_wlog, 3) {",
+                    "\t\ta := _or_step(x + wv, fail) or_return",
+                    "\t\treturn a + 1, .None",
+                    "\t}",
+                    "}",
+                ]
+            )
+        if Feature.WITH in ctx.enabled and Feature.NO_COPY in ctx.enabled:
+            or_decls.extend(
+                [
+                    "",
+                    "_or_chain_with_nc :: proc(x: int, fail: bool) -> (res: int, err: _Or_Err) {",
+                    "\twith nc := _nc_open_ptr(x) {",
+                    "\t\ta := _or_step(nc.tag, fail) or_return",
+                    "\t\treturn a + 2, .None",
+                    "\t}",
+                    "}",
+                ]
+            )
+        if Feature.GUARDED_BY in ctx.enabled:
+            or_decls.extend(
+                [
+                    "",
+                    "_or_chain_guarded :: proc(x: int, fail: bool) -> (res: int, err: _Or_Err) {",
+                    "\tsync.mutex_lock(&_g_mu)",
+                    "\tdefer sync.mutex_unlock(&_g_mu)",
+                    "\t_g_val += x",
+                    "\ta := _or_step(_g_val, fail) or_return",
+                    "\treturn a, .None",
+                    "}",
+                ]
+            )
+        ctx.program.decls.append("\n".join(or_decls))
+
+    if Feature.SOA in ctx.enabled and Feature.PARAPOLY in ctx.enabled:
+        ctx.program.decls.append(
+            "\n".join(
+                [
+                    "_pp_soa_sum :: proc(s: #soa[]$T) -> int {",
+                    "\ttotal := 0",
+                    "\tfor e in s { total += e.x + e.y }",
+                    "\treturn total",
+                    "}",
+                    "",
+                    "_pp_soa_col_sum :: proc(xs: []$T) -> T {",
+                    "\ttotal: T",
+                    "\tfor v in xs { total += v }",
+                    "\treturn total",
+                    "}",
+                ]
+            )
+        )
+
+    if Feature.SOA in ctx.enabled and Feature.WITH in ctx.enabled:
+        soa_with_decls = [
+            "_soa_close :: proc(d: ^#soa[dynamic]_Soa_Elem) {",
+            "\tdelete(d^)",
+            "}",
+            "",
+            "@(deferred_out_by_ptr=_soa_close)",
+            "_soa_open :: proc(a, b: int) -> #soa[dynamic]_Soa_Elem {",
+            "\td: #soa[dynamic]_Soa_Elem",
+            "\tappend(&d, _Soa_Elem{x = a, y = b}, _Soa_Elem{x = b, y = a})",
+            "\treturn d",
+            "}",
+        ]
+        if Feature.OR_RETURN in ctx.enabled:
+            soa_with_decls.extend(
+                [
+                    "",
+                    "_or_chain_soa_with :: proc(a, b: int, fail: bool) -> (res: int, err: _Or_Err) {",
+                    "\twith d := _soa_open(a, b) {",
+                    "\t\tv := _or_step(d.x[0] + d.y[1], fail) or_return",
+                    "\t\treturn v, .None",
+                    "\t}",
+                    "}",
+                ]
+            )
+        ctx.program.decls.append("\n".join(soa_with_decls))
+
     # Seed one simple global and one Pair struct for core.
     ctx.program.decls.append("Pair :: struct { a: int, b: int }")
     ctx.program.decls.append("_g_acc: int = 3")
@@ -590,10 +782,41 @@ def _gen_optional_ok_stmt(ctx: GenCtx, scope: Scope, indent: int) -> list[str]:
 
 def _gen_soa_stmt(ctx: GenCtx, scope: Scope, indent: int) -> list[str]:
     pad = "\t" * indent
-    variant = ctx.rng.choice(("fixed", "dynamic", "capped", "enum_dense"))
+    variants = ["fixed", "dynamic", "capped", "enum_dense"]
+    if Feature.WITH in ctx.enabled and scope.depth < ctx.max_depth:
+        variants.extend(("with_soa", "with_soa"))
+    if Feature.PARAPOLY in ctx.enabled:
+        variants.extend(("poly_soa", "poly_soa"))
+    variant = ctx.rng.choice(variants)
     v1 = gen_int_expr(ctx, scope)
     v2 = gen_int_expr(ctx, scope)
 
+    if variant == "with_soa":
+        sd = ctx.fresh("sd")
+        inner = scope.child(in_with=True)
+        body = gen_block(ctx, inner, 1, indent + 1)
+        if Feature.PARAPOLY in ctx.enabled:
+            sink = f"{pad}\t_mix(_pp_soa_sum({sd}[:]) + _pp_soa_col_sum({sd}.x))"
+        else:
+            sink = f"{pad}\t_mix({sd}.x[0] + {sd}.y[1])"
+        return [
+            f"{pad}with {sd} := _soa_open({v1}, {v2}) {{",
+            *body,
+            sink,
+            f"{pad}}}",
+        ]
+    if variant == "poly_soa":
+        sa = ctx.fresh("sa")
+        sd = ctx.fresh("sd")
+        return [
+            f"{pad}{sa}: #soa[4]_Soa_Elem",
+            f"{pad}{sa}[0] = _Soa_Elem{{x = {v1}, y = {v2}}}",
+            f"{pad}{sa}[1] = _Soa_Elem{{x = {v2}, y = {v1}}}",
+            f"{pad}{sd}: #soa[dynamic]_Soa_Elem",
+            f"{pad}defer delete({sd})",
+            f"{pad}append(&{sd}, _Soa_Elem{{x = {v1}, y = {v2}}}, _Soa_Elem{{x = {v2}, y = {v1}}})",
+            f"{pad}_mix(_pp_soa_col_sum({sa}.x[:]) + _pp_soa_sum({sd}[:]) + _pp_soa_col_sum({sd}.y))",
+        ]
     if variant == "fixed":
         sa = ctx.fresh("sa")
         idx = ctx.fresh("sx")
@@ -635,6 +858,128 @@ def _gen_soa_stmt(ctx: GenCtx, scope: Scope, indent: int) -> list[str]:
         f"{pad}{se}[.E] = _Soa_Elem{{x = {v2}, y = {v1}}}",
         f"{pad}{de}: [_Soa_Dir]int = {{ .N = 1, .E = 2, .S = 3, .W = 4 }}",
         f"{pad}_mix({se}.x[.N] + {de}[.E])",
+    ]
+
+
+def _gen_when_tags_stmt(ctx: GenCtx, scope: Scope, indent: int) -> list[str]:
+    pad = "\t" * indent
+    expr = gen_int_expr(ctx, scope)
+    return [
+        f"{pad}_mix(_when_gated_fn({expr}) + _WHEN_RES)",
+        f"{pad}when _WHEN_ON {{ _mix({expr}) }} else {{ _mix(0) }}",
+    ]
+
+
+def _gen_bit_field_stmt(ctx: GenCtx, scope: Scope, indent: int) -> list[str]:
+    pad = "\t" * indent
+    variants = ["promoted_const", "promoted_runtime", "direct_mutate"]
+    if Feature.PARAPOLY in ctx.enabled:
+        variants.append("poly_bf")
+    variant = ctx.rng.choice(variants)
+    expr = gen_int_expr(ctx, scope)
+
+    if variant == "promoted_const":
+        return [
+            f"{pad}_mix(int(_BF_CONST_FULL.count) + int(_BF_CONST_FULL.delta) + int(_BF_CONST_FULL.tag))"
+        ]
+    if variant == "promoted_runtime":
+        n = ctx.fresh("bfn")
+        return [
+            f"{pad}{n} := _BF_Nested{{active = true, mode = .Run, count = u8(({expr}) & 0x1f), delta = i8((({expr}) & 7) - 3), tag = u8(({expr}) & 0xff)}}",
+            f"{pad}_mix(int({n}.count) + int({n}.delta) + int({n}.tag))",
+        ]
+    if variant == "direct_mutate":
+        b = ctx.fresh("bfb")
+        return [
+            f"{pad}{b}: _BF_Bits",
+            f"{pad}{b}.active = true",
+            f"{pad}{b}.mode = .Halt",
+            f"{pad}{b}.count = u8(({expr}) & 0x1f)",
+            f"{pad}{b}.delta = i8((({expr}) & 7) - 3)",
+            f"{pad}_mix(int({b}.count) + int({b}.delta) + int({b}.mode))",
+        ]
+    b8 = ctx.fresh("bf8")
+    b16 = ctx.fresh("bf16")
+    return [
+        f"{pad}{b8}: bit_field u8 {{ a: u8 | 3, c: u8 | 5 }}",
+        f"{pad}{b8}.a = u8(({expr}) & 7)",
+        f"{pad}{b8}.c = u8(({expr}) & 0x1f)",
+        f"{pad}{b16}: bit_field u16 {{ a: u8 | 3, c: u8 | 5 }}",
+        f"{pad}{b16}.a = u8(({expr}) & 7)",
+        f"{pad}{b16}.c = u8(({expr}) & 0x1f)",
+        f"{pad}_mix(int(_pp_bf_sum({b8})) + int(_pp_bf_sum({b16})))",
+    ]
+
+
+def _gen_or_return_stmt(ctx: GenCtx, scope: Scope, indent: int) -> list[str]:
+    pad = "\t" * indent
+    variants = ["chain_basic", "or_else", "or_break"]
+    if Feature.WITH in ctx.enabled:
+        variants.append("chain_with")
+    if Feature.WITH in ctx.enabled and Feature.NO_COPY in ctx.enabled:
+        variants.append("chain_with_nc")
+    if Feature.GUARDED_BY in ctx.enabled and scope.is_lock_held("_g_mu") is None:
+        variants.append("chain_guarded")
+    if Feature.LAMBDA in ctx.enabled:
+        variants.append("lambda_or_return")
+    if Feature.SOA in ctx.enabled and Feature.WITH in ctx.enabled:
+        variants.append("chain_soa_with")
+
+    variant = ctx.rng.choice(variants)
+    expr = gen_int_expr(ctx, scope)
+
+    if variant == "or_else":
+        v = ctx.fresh("orv")
+        cond = gen_bool_expr(ctx, scope)
+        fallback = gen_int_expr(ctx, scope)
+        return [f"{pad}{v} := _or_ok({expr}, {cond}) or_else ({fallback})", f"{pad}_mix({v})"]
+    if variant == "or_break":
+        i = ctx.fresh("ori")
+        v = ctx.fresh("orv")
+        return [
+            f"{pad}for {i} in 0..<4 {{",
+            f"{pad}\t{v} := _or_ok({i} + ({expr}), {i} < 2) or_break",
+            f"{pad}\t_mix({v})",
+            f"{pad}}}",
+        ]
+    if variant == "lambda_or_return":
+        x = ctx.fresh("orx")
+        fn = ctx.fresh("orlam")
+        r1 = ctx.fresh("orr1")
+        o1 = ctx.fresh("oro1")
+        r2 = ctx.fresh("orr2")
+        o2 = ctx.fresh("oro2")
+        v = ctx.fresh("orv")
+        return [
+            f"{pad}{x} := {expr}",
+            f"{pad}{fn} := lambda [{x}](fail: bool) -> (res: int, ok: bool) {{",
+            f"{pad}\t{v} := _or_ok({x}, !fail) or_return",
+            f"{pad}\treturn {v} * 2, true",
+            f"{pad}}}",
+            f"{pad}{r1}, {o1} := {fn}(false)",
+            f"{pad}{r2}, {o2} := {fn}(true)",
+            f"{pad}_mix({r1} + int({o1}) + {r2} + int({o2}))",
+        ]
+    if variant == "chain_soa_with":
+        expr2 = gen_int_expr(ctx, scope)
+        r1, e1, r2, e2 = ctx.fresh("r1"), ctx.fresh("e1"), ctx.fresh("r2"), ctx.fresh("e2")
+        return [
+            f"{pad}{r1}, {e1} := _or_chain_soa_with({expr}, {expr2}, false)",
+            f"{pad}{r2}, {e2} := _or_chain_soa_with({expr}, {expr2}, true)",
+            f"{pad}_mix({r1} + int({e1}) + {r2} + int({e2}))",
+        ]
+
+    fn_name = {
+        "chain_basic": "_or_chain_basic",
+        "chain_with": "_or_chain_with",
+        "chain_with_nc": "_or_chain_with_nc",
+        "chain_guarded": "_or_chain_guarded",
+    }[variant]
+    r1, e1, r2, e2 = ctx.fresh("r1"), ctx.fresh("e1"), ctx.fresh("r2"), ctx.fresh("e2")
+    return [
+        f"{pad}{r1}, {e1} := {fn_name}({expr}, false)",
+        f"{pad}{r2}, {e2} := {fn_name}({expr}, true)",
+        f"{pad}_mix({r1} + int({e1}) + {r2} + int({e2}))",
     ]
 
 
@@ -876,6 +1221,46 @@ def _maybe_inject_sabotage(ctx: GenCtx, scope: Scope, indent: int) -> list[str] 
         ctx.program.sabotage_kind = "parapoly:bad_constraint"
         return [f"{pad}_mix(_pp_box_get(42))"]
 
+    if target == Feature.WHEN_TAGS:
+        ctx.sabotage_done = True
+        ctx.program.expected = Expected.ERROR
+        ctx.program.expected_substr = "Contradictory global 'when' conditions"
+        ctx.program.sabotage_kind = "when_tags:cycle"
+        ctx.program.decls.append(
+            "when _CYC_B == 1 { _CYC_A :: 1 }\nwhen _CYC_A == 1 { _CYC_B :: 1 }"
+        )
+        return []
+
+    if target == Feature.BIT_FIELD:
+        ctx.sabotage_done = True
+        if Feature.DOWNCAST in ctx.enabled and ctx.rng.random() < 0.5:
+            ctx.program.expected = Expected.RUNTIME_TRAP
+            ctx.program.expected_substr = "Invalid downcast from"
+            ctx.program.sabotage_kind = "bit_field:downcast_overflow"
+            x = ctx.fresh("bfx")
+            b = ctx.fresh("bfb")
+            return [
+                f"{pad}{x} := u8(32)",
+                f"{pad}{b}: _BF_Bits",
+                f"{pad}{b}.count = {x}",
+                f"{pad}_mix(int({b}.count))",
+            ]
+        ctx.program.expected = Expected.ERROR
+        ctx.program.expected_substr = "The total bit size of a bit_field's fields"
+        ctx.program.sabotage_kind = "bit_field:oversized"
+        ctx.program.decls.append("_BF_Oversized :: bit_field u8 { x: u8 | 6, y: u8 | 4 }")
+        b = ctx.fresh("bfbad")
+        return [f"{pad}{b}: _BF_Oversized", f"{pad}_ = {b}"]
+
+    if target == Feature.OR_RETURN:
+        ctx.sabotage_done = True
+        ctx.program.expected = Expected.ERROR
+        ctx.program.expected_substr = (
+            "'or_return' requires the current procedure to have at least one return value"
+        )
+        ctx.program.sabotage_kind = "or_return:void_proc"
+        return [f"{pad}_ = _or_ok(1, true) or_return"]
+
     return None
 
 
@@ -909,6 +1294,12 @@ def gen_block(ctx: GenCtx, scope: Scope, stmts_budget: int, indent: int = 1) -> 
             lines.extend(_gen_soa_stmt(ctx, scope, indent))
         elif chosen == Feature.PARAPOLY:
             lines.extend(_gen_parapoly_stmt(ctx, scope, indent))
+        elif chosen == Feature.WHEN_TAGS:
+            lines.extend(_gen_when_tags_stmt(ctx, scope, indent))
+        elif chosen == Feature.BIT_FIELD:
+            lines.extend(_gen_bit_field_stmt(ctx, scope, indent))
+        elif chosen == Feature.OR_RETURN:
+            lines.extend(_gen_or_return_stmt(ctx, scope, indent))
     return lines
 
 
@@ -922,6 +1313,9 @@ def _sabotage_candidates(features: Feature) -> list[Feature]:
         Feature.OPTIONAL_OK,
         Feature.SOA,
         Feature.PARAPOLY,
+        Feature.WHEN_TAGS,
+        Feature.BIT_FIELD,
+        Feature.OR_RETURN,
     )
     return [f for f in supported if f in features]
 

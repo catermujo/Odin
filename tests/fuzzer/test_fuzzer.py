@@ -30,6 +30,9 @@ class FuzzerEndToEndTest(unittest.TestCase):
             Feature.CORE | Feature.OPTIONAL_OK,
             Feature.CORE | Feature.SOA,
             Feature.CORE | Feature.PARAPOLY,
+            Feature.CORE | Feature.WHEN_TAGS,
+            Feature.CORE | Feature.BIT_FIELD,
+            Feature.CORE | Feature.OR_RETURN,
         )
         for feat in cases:
             for seed in (1, 2, 3):
@@ -53,6 +56,24 @@ class FuzzerEndToEndTest(unittest.TestCase):
                     msg=f"{res.detail}\n---stderr---\n{res.stderr}\n---src---\n{prog.render()}",
                 )
 
+    def test_soa_with_parapoly_or_return_combo(self) -> None:
+        feats = (
+            Feature.CORE
+            | Feature.SOA
+            | Feature.WITH
+            | Feature.PARAPOLY
+            | Feature.OR_RETURN
+        )
+        for seed in range(1, 6):
+            with self.subTest(seed=seed):
+                prog = generate_program(seed=seed, features=feats, sabotage=False)
+                res = self._eval(prog, diff_opt=True)
+                self.assertEqual(
+                    res.outcome,
+                    Outcome.PASS,
+                    msg=f"{res.detail}\n---stderr---\n{res.stderr}\n---src---\n{prog.render()}",
+                )
+
     def test_sabotage_diagnostics(self) -> None:
         for feat in (
             Feature.WITH,
@@ -63,6 +84,9 @@ class FuzzerEndToEndTest(unittest.TestCase):
             Feature.OPTIONAL_OK,
             Feature.SOA,
             Feature.PARAPOLY,
+            Feature.WHEN_TAGS,
+            Feature.BIT_FIELD,
+            Feature.OR_RETURN,
         ):
             for seed in range(1, 5):
                 with self.subTest(feature=feat, seed=seed):

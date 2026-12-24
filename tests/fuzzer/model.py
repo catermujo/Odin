@@ -16,6 +16,9 @@ class Feature(Flag):
     OPTIONAL_OK = auto()
     SOA = auto()
     PARAPOLY = auto()
+    WHEN_TAGS = auto()
+    BIT_FIELD = auto()
+    OR_RETURN = auto()
 
     ALL = (
         CORE
@@ -28,6 +31,9 @@ class Feature(Flag):
         | OPTIONAL_OK
         | SOA
         | PARAPOLY
+        | WHEN_TAGS
+        | BIT_FIELD
+        | OR_RETURN
     )
 
 
@@ -41,6 +47,9 @@ NON_CORE_FEATURES: tuple[Feature, ...] = (
     Feature.OPTIONAL_OK,
     Feature.SOA,
     Feature.PARAPOLY,
+    Feature.WHEN_TAGS,
+    Feature.BIT_FIELD,
+    Feature.OR_RETURN,
 )
 
 _FEATURE_NAMES: dict[str, Feature] = {
@@ -54,6 +63,9 @@ _FEATURE_NAMES: dict[str, Feature] = {
     "optional_ok": Feature.OPTIONAL_OK,
     "soa": Feature.SOA,
     "parapoly": Feature.PARAPOLY,
+    "when_tags": Feature.WHEN_TAGS,
+    "bit_field": Feature.BIT_FIELD,
+    "or_return": Feature.OR_RETURN,
     "all": Feature.ALL,
 }
 
@@ -208,6 +220,7 @@ class Program:
     expected: Expected = Expected.VALID
     expected_substr: str = ""
     extra_flags: list[str] = field(default_factory=list)
+    extra_files: dict[str, str] = field(default_factory=dict)
     features: Feature = Feature.CORE
     sabotage_kind: str = ""
     raw_source: str | None = None

@@ -171,6 +171,7 @@ def evaluate_program(
         expected=prog.expected,
         expected_substr=prog.expected_substr,
         extra_flags=prog.extra_flags,
+        extra_files=prog.extra_files,
         work_dir=work_dir,
         timeout=timeout,
         diff_opt=diff_opt,
@@ -185,6 +186,7 @@ def evaluate_source(
     expected: Expected,
     expected_substr: str = "",
     extra_flags: list[str] | None = None,
+    extra_files: dict[str, str] | None = None,
     work_dir: Path,
     timeout: float = 15.0,
     diff_opt: bool = True,
@@ -194,10 +196,18 @@ def evaluate_source(
     work_dir.mkdir(parents=True, exist_ok=True)
     src_path = work_dir / "main.odin"
     src_path.write_text(source, encoding="utf-8")
+    if extra_files:
+        for rel_path, content in extra_files.items():
+            dest = work_dir / rel_path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(content, encoding="utf-8")
+        target_args = [str(work_dir)]
+    else:
+        target_args = [str(src_path), "-file"]
     commands: list[list[str]] = []
 
     if expected == Expected.ANY:
-        check_cmd = [str(compiler), "check", str(src_path), "-file", *flags]
+        check_cmd = [str(compiler), "check", *target_args, *flags]
         commands.append(check_cmd)
         check_res = _run_proc(check_cmd, cwd=work_dir, timeout=timeout, capture_hang=True)
         bad = _crash_or_timeout(check_res, commands)
@@ -208,8 +218,7 @@ def evaluate_source(
             build_cmd = [
                 str(compiler),
                 "build",
-                str(src_path),
-                "-file",
+                *target_args,
                 "-build-mode:obj",
                 f"-out:{obj_path}",
                 *flags,
@@ -222,7 +231,7 @@ def evaluate_source(
         return RunResult(outcome=Outcome.PASS, commands=commands)
 
     if expected == Expected.ERROR:
-        cmd = [str(compiler), "check", str(src_path), "-file", *flags]
+        cmd = [str(compiler), "check", *target_args, *flags]
         commands.append(cmd)
         res = _run_proc(cmd, cwd=work_dir, timeout=timeout, capture_hang=True)
         bad = _crash_or_timeout(res, commands)
@@ -247,7 +256,7 @@ def evaluate_source(
         return RunResult(outcome=Outcome.PASS, commands=commands, stderr=res.stderr)
 
     if expected == Expected.WARNING:
-        cmd = [str(compiler), "check", str(src_path), "-file", *flags]
+        cmd = [str(compiler), "check", *target_args, *flags]
         commands.append(cmd)
         res = _run_proc(cmd, cwd=work_dir, timeout=timeout, capture_hang=True)
         bad = _crash_or_timeout(res, commands)
@@ -277,8 +286,7 @@ def evaluate_source(
         build_cmd = [
             str(compiler),
             "build",
-            str(src_path),
-            "-file",
+            *target_args,
             "-o:none",
             f"-out:{bin_trap}",
             *flags,
@@ -336,8 +344,7 @@ def evaluate_source(
     build_none_cmd = [
         str(compiler),
         "build",
-        str(src_path),
-        "-file",
+        *target_args,
         "-o:none",
         f"-out:{bin_none}",
         *flags,
@@ -377,8 +384,7 @@ def evaluate_source(
         build_agg_cmd = [
             str(compiler),
             "build",
-            str(src_path),
-            "-file",
+            *target_args,
             "-o:aggressive",
             f"-out:{bin_agg}",
             *flags,
@@ -421,8 +427,7 @@ def evaluate_source(
             build_cache_cmd = [
                 str(compiler),
                 "build",
-                str(src_path),
-                "-file",
+                *target_args,
                 "-use-separate-modules",
                 f"-out:{bin_cache}",
                 *flags,
@@ -525,6 +530,7 @@ def shrink_failing_program(
                 expected=prog.expected,
                 expected_substr=prog.expected_substr,
                 extra_flags=prog.extra_flags,
+                extra_files=prog.extra_files,
                 work_dir=Path(tmp),
                 timeout=timeout,
                 diff_opt=diff_opt,
@@ -548,6 +554,12 @@ def save_repro(
     repro_dir.mkdir(parents=True, exist_ok=True)
     (repro_dir / "original.odin").write_text(original, encoding="utf-8")
     (repro_dir / "repro.odin").write_text(shrunk_source, encoding="utf-8")
+    if prog.extra_files:
+        files_root = repro_dir / "files"
+        for rel_path, content in prog.extra_files.items():
+            dest = files_root / rel_path
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(content, encoding="utf-8")
     meta = {
         "seed": seed,
         "outcome": result.outcome.value,
@@ -557,6 +569,7 @@ def save_repro(
         "features": feature_names(prog.features),
         "sabotage_kind": prog.sabotage_kind,
         "extra_flags": prog.extra_flags,
+        "extra_files": sorted(prog.extra_files),
         "commands": result.commands,
         "stdout": result.stdout,
         "stderr": result.stderr,

@@ -129,7 +129,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--features",
         default="all",
-        help="Comma-separated features: core,lambda,with,no_copy,escape,guarded_by,downcast,optional_ok,soa,parapoly,all.",
+        help="Comma-separated features: core,lambda,with,no_copy,escape,guarded_by,downcast,optional_ok,soa,parapoly,when_tags,bit_field,or_return,all.",
     )
     parser.add_argument(
         "--mix",
