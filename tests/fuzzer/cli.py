@@ -27,6 +27,8 @@ class Task:
     sabotage_rate: float
     diff_opt: bool
     diff_cache: bool
+    diff_matrix: bool
+    diff_cache_inval: bool
     timeout: float
     out_dir: str
     shrink: bool
@@ -78,6 +80,8 @@ def _run_task(task: Task) -> TaskOutcome:
             timeout=task.timeout,
             diff_opt=task.diff_opt,
             diff_cache=task.diff_cache,
+            diff_matrix=task.diff_matrix,
+            diff_cache_inval=task.diff_cache_inval,
         )
     if result.outcome == Outcome.PASS:
         return TaskOutcome(seed=task.seed, outcome=Outcome.PASS)
@@ -90,6 +94,8 @@ def _run_task(task: Task) -> TaskOutcome:
             timeout=task.timeout,
             diff_opt=task.diff_opt,
             diff_cache=task.diff_cache,
+            diff_matrix=task.diff_matrix,
+            diff_cache_inval=task.diff_cache_inval,
         )
         if task.shrink
         else prog.render()
@@ -129,7 +135,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--features",
         default="all",
-        help="Comma-separated features: core,lambda,with,no_copy,escape,guarded_by,downcast,optional_ok,soa,parapoly,when_tags,bit_field,or_return,all.",
+        help=(
+            "Comma-separated features: core,lambda,with,no_copy,escape,guarded_by,"
+            "downcast,optional_ok,soa,parapoly,when_tags,bit_field,or_return,"
+            "union_switch,using_distinct,proc_group,defer_cf,where_simd,all."
+        ),
     )
     parser.add_argument(
         "--mix",
@@ -154,6 +164,18 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Compare cold vs warm ODIN_OBJECT_CACHE=1 builds.",
+    )
+    parser.add_argument(
+        "--diff-matrix",
+        action="store_true",
+        default=False,
+        help="Compare -o:none against -no-threaded-checker, -use-separate-modules -debug, and -sanitize:address.",
+    )
+    parser.add_argument(
+        "--diff-cache-inval",
+        action="store_true",
+        default=False,
+        help="Mutate a file after warming ODIN_OBJECT_CACHE=1 and compare warm vs clean builds.",
     )
     parser.add_argument("--runs", type=int, default=100, help="Number of cases to run.")
     parser.add_argument("--seed", type=int, default=1, help="Starting integer seed.")
@@ -197,6 +219,8 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     odin_root = _default_odin_root()
+    if not os.environ.get("ODIN_ROOT") and args.compiler.resolve().parent != odin_root:
+        os.environ["ODIN_ROOT"] = str(odin_root)
     corpus = (
         tuple(str(p) for p in collect_corpus(odin_root))
         if args.mode in ("mutate", "hybrid")
@@ -212,6 +236,8 @@ def main(argv: list[str] | None = None) -> int:
             sabotage_rate=args.sabotage_rate,
             diff_opt=args.diff_opt,
             diff_cache=args.diff_cache,
+            diff_matrix=args.diff_matrix,
+            diff_cache_inval=args.diff_cache_inval,
             timeout=args.timeout,
             out_dir=str(args.out.resolve()),
             shrink=not args.no_shrink,

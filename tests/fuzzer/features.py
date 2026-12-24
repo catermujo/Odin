@@ -234,7 +234,7 @@ def _setup_features(ctx: GenCtx, root_scope: Scope) -> list[str]:
                     "package main",
                     "",
                     "_when_gated_fn :: proc(x: int) -> int {",
-                    "\treturn x * _WHEN_VAL + 5",
+                    "\treturn x * _WHEN_VAL + _WHEN_VAL",
                     "}",
                     "",
                 ]
@@ -395,6 +395,102 @@ def _setup_features(ctx: GenCtx, root_scope: Scope) -> list[str]:
                 ]
             )
         ctx.program.decls.append("\n".join(soa_with_decls))
+
+    if Feature.UNION_SWITCH in ctx.enabled:
+        ctx.program.decls.append(
+            "\n".join(
+                [
+                    "_US_Pair :: struct { x, y: int }",
+                    "_US_Val :: union #no_nil { int, bool, _US_Pair }",
+                    "_US_Opt :: union #shared_nil { ^int, []int }",
+                ]
+            )
+        )
+
+    if Feature.USING_DISTINCT in ctx.enabled:
+        ctx.program.directives.append("#+feature using-stmt")
+        ctx.program.decls.append(
+            "\n".join(
+                [
+                    "_UD_Id :: distinct int",
+                    "_UD_Base :: struct { base_v: int }",
+                    "_UD_Wrap :: struct { using base: _UD_Base, extra: int }",
+                    "_UD_Tag :: enum { Alpha = 2, Beta = 5, Gamma = 9 }",
+                    "",
+                    "_ud_read :: proc(using w: _UD_Wrap) -> int {",
+                    "\treturn base_v + extra",
+                    "}",
+                ]
+            )
+        )
+
+    if Feature.PROC_GROUP in ctx.enabled:
+        pg_decls = [
+            "_pg_i :: proc(x: int) -> int { return x * 3 + 1 }",
+            "_pg_b :: proc(b: bool) -> int { return b ? 17 : 29 }",
+            "_pg_p :: proc(p: Pair) -> int { return p.a - p.b }",
+        ]
+        pg_members = ["_pg_i", "_pg_b", "_pg_p"]
+        if Feature.PARAPOLY in ctx.enabled:
+            pg_decls.append("_pg_arr :: proc(a: [$N]$T) -> int { return int(N) + int(a[0]) }")
+            pg_members.append("_pg_arr")
+        pg_decls.append(f"_pg_eval :: proc{{{', '.join(pg_members)}}}")
+        ctx.program.decls.append("\n".join(pg_decls))
+
+    if Feature.DEFER_CF in ctx.enabled:
+        dcf_body = [
+            "_dcf_switch :: proc(x: int) -> int {",
+            "\tacc := 0",
+            "\tdefer _mix(acc + 3)",
+            "\tswitch x & 3 {",
+            "\tcase 0:",
+            "\t\tacc += 10",
+            "\t\tfallthrough",
+            "\tcase 1:",
+            "\t\tdefer _mix(11)",
+            "\t\tacc += 20",
+            "\tcase 2:",
+            "\t\tdouter: for i in 0..<4 {",
+            "\t\t\tdefer _mix(i + 5)",
+            "\t\t\tif i == 1 { continue douter }",
+            "\t\t\tif i == 3 { break douter }",
+            "\t\t\tacc += i * 3",
+            "\t\t}",
+            "\tcase:",
+            "\t\tacc += 7",
+            "\t}",
+        ]
+        if Feature.WITH in ctx.enabled:
+            dcf_body.extend(
+                [
+                    "\twith wv := _w_begin_val(&_wlog, 4) {",
+                    "\t\tacc += wv",
+                    "\t}",
+                ]
+            )
+        dcf_body.extend(["\treturn acc", "}"])
+        ctx.program.decls.append("\n".join(dcf_body))
+
+    if Feature.WHERE_SIMD in ctx.enabled:
+        ctx.program.imports.add("base:intrinsics")
+        ctx.program.imports.add("core:simd")
+        ctx.program.decls.append(
+            "\n".join(
+                [
+                    "_ws_add :: proc(a, b: $T) -> T where intrinsics.type_is_numeric(T), size_of(T) >= 4 {",
+                    "\treturn a + b",
+                    "}",
+                    "",
+                    "_ws_mat_trace :: proc(a, b: int) -> int {",
+                    "\tm := matrix[2, 2]int{a, 1, 2, b}",
+                    "\tp := m * m",
+                    "\tv: #simd[4]i32 = {i32(a), i32(b), 3, -1}",
+                    "\tw := v + v",
+                    "\treturn p[0, 0] + p[1, 1] + int(simd.reduce_add_ordered(w))",
+                    "}",
+                ]
+            )
+        )
 
     # Seed one simple global and one Pair struct for core.
     ctx.program.decls.append("Pair :: struct { a: int, b: int }")
@@ -1036,6 +1132,148 @@ def _gen_parapoly_stmt(ctx: GenCtx, scope: Scope, indent: int) -> list[str]:
     ]
 
 
+def _gen_union_switch_stmt(ctx: GenCtx, scope: Scope, indent: int) -> list[str]:
+    pad = "\t" * indent
+    expr = gen_int_expr(ctx, scope)
+    u = ctx.fresh("usv")
+    opt = ctx.fresh("uso")
+    out = ctx.fresh("usr")
+    lines = [
+        f"{pad}{u}: _US_Val = {expr}",
+        f"{pad}{out} := 0",
+        f"{pad}switch &v in {u} {{",
+        f"{pad}case int:",
+        f"{pad}\tv += 1",
+        f"{pad}\t{out} = v",
+        f"{pad}case bool:",
+        f"{pad}\t{out} = v ? 5 : 9",
+        f"{pad}case _US_Pair:",
+        f"{pad}\t{out} = v.x + v.y",
+        f"{pad}}}",
+        f"{pad}{u} = _US_Pair{{x = {expr}, y = {out}}}",
+        f"{pad}switch v in {u} {{",
+        f"{pad}case int:",
+        f"{pad}\t_mix(v)",
+        f"{pad}case bool:",
+        f"{pad}\t_mix(v ? 1 : 0)",
+        f"{pad}case _US_Pair:",
+        f"{pad}\t_mix(v.x + v.y)",
+        f"{pad}}}",
+        f"{pad}{opt}: _US_Opt",
+        f"{pad}if {opt} == nil {{ _mix({u}.(int) or_else 13) }}",
+    ]
+    if Feature.LAMBDA in ctx.enabled:
+        fn = ctx.fresh("uslam")
+        lines.extend(
+            [
+                f"{pad}{fn} := lambda [](x: _US_Val) -> int {{",
+                f"{pad}\treturn x.(int) or_else 7",
+                f"{pad}}}",
+                f"{pad}_mix({fn}({u}))",
+            ]
+        )
+    if Feature.WITH in ctx.enabled and scope.depth < ctx.max_depth:
+        lines.extend(
+            [
+                f"{pad}with _w_begin(&_wlog, 6) {{",
+                f"{pad}\t_mix({out})",
+                f"{pad}}}",
+            ]
+        )
+    return lines
+
+
+def _gen_using_distinct_stmt(ctx: GenCtx, scope: Scope, indent: int) -> list[str]:
+    pad = "\t" * indent
+    expr = gen_int_expr(ctx, scope)
+    a = ctx.fresh("uda")
+    b = ctx.fresh("udb")
+    w = ctx.fresh("udw")
+    lines = [
+        f"{pad}{a} := _UD_Id({expr})",
+        f"{pad}{b} := {a} + _UD_Id(3)",
+        f"{pad}{w} := _UD_Wrap{{base = _UD_Base{{base_v = int({b})}}, extra = 4}}",
+        f"{pad}_mix({w}.base_v + _ud_read({w}))",
+        f"{pad}{{",
+        f"{pad}\tusing _UD_Tag",
+        f"{pad}\t_mix(int(Alpha) + int(Beta) + int(Gamma))",
+        f"{pad}}}",
+    ]
+    if Feature.BIT_FIELD in ctx.enabled:
+        n = ctx.fresh("udbf")
+        lines.extend(
+            [
+                f"{pad}{n} := _BF_Nested{{active = true, mode = .Run, count = u8(int({a}) & 0x1f), delta = 1, tag = 2}}",
+                f"{pad}_mix(int({n}.count) + int({n}.tag))",
+            ]
+        )
+    if Feature.PARAPOLY in ctx.enabled:
+        lines.append(f"{pad}_mix(int(_pp_id({a})))")
+    return lines
+
+
+def _gen_proc_group_stmt(ctx: GenCtx, scope: Scope, indent: int) -> list[str]:
+    pad = "\t" * indent
+    expr = gen_int_expr(ctx, scope)
+    cond = gen_bool_expr(ctx, scope)
+    lines = [
+        f"{pad}_mix(_pg_eval({expr}) + _pg_eval({cond}) + _pg_eval(Pair{{a = {expr}, b = 2}}))",
+    ]
+    if Feature.PARAPOLY in ctx.enabled:
+        lines.append(f"{pad}_mix(_pg_eval([2]int{{{expr}, 5}}))")
+    if Feature.LAMBDA in ctx.enabled:
+        lp = ctx.fresh("pgp")
+        fn = ctx.fresh("pglam")
+        lines.extend(
+            [
+                f"{pad}{fn} := lambda []({lp}: int) -> int {{ return _pg_eval({lp}) }}",
+                f"{pad}_mix({fn}({expr}))",
+            ]
+        )
+    return lines
+
+
+def _gen_defer_cf_stmt(ctx: GenCtx, scope: Scope, indent: int) -> list[str]:
+    pad = "\t" * indent
+    expr = gen_int_expr(ctx, scope)
+    lbl = ctx.fresh("dflbl")
+    i = ctx.fresh("dfi")
+    lines = [
+        f"{pad}_mix(_dcf_switch({expr}))",
+        f"{pad}{lbl}: for {i} in 0..<4 {{",
+        f"{pad}\tdefer _mix({i} + 1)",
+        f"{pad}\tif {i} == 1 {{ continue {lbl} }}",
+        f"{pad}\tif {i} == 2 {{ break {lbl} }}",
+        f"{pad}\t_mix({i})",
+        f"{pad}}}",
+        f"{pad}switch ({expr}) & 1 {{",
+        f"{pad}case 0:",
+        f"{pad}\tdefer _mix(19)",
+        f"{pad}\tfallthrough",
+        f"{pad}case 1:",
+        f"{pad}\tdefer _mix(23)",
+        f"{pad}\t_mix(29)",
+        f"{pad}}}",
+    ]
+    return lines
+
+
+def _gen_where_simd_stmt(ctx: GenCtx, scope: Scope, indent: int) -> list[str]:
+    pad = "\t" * indent
+    e1 = gen_int_expr(ctx, scope)
+    e2 = gen_int_expr(ctx, scope)
+    v = ctx.fresh("wsv")
+    w = ctx.fresh("wsw")
+    return [
+        f"{pad}_mix(int(_ws_add(i32({e1}), i32({e2}))) + int(_ws_add(i64({e1}), i64({e2}))))",
+        f"{pad}_mix(int(_ws_add(f64({e1}), f64({e2}))))",
+        f"{pad}_mix(_ws_mat_trace({e1}, {e2}))",
+        f"{pad}{v}: #simd[4]i32 = {{i32({e1}), 2, i32({e2}), 4}}",
+        f"{pad}{w} := {v} * {{1, 2, 3, 4}}",
+        f"{pad}_mix(int(simd.reduce_add_ordered({w})))",
+    ]
+
+
 def _maybe_inject_sabotage(ctx: GenCtx, scope: Scope, indent: int) -> list[str] | None:
     if ctx.sabotage_done or ctx.sabotage_target is None:
         return None
@@ -1262,6 +1500,59 @@ def _maybe_inject_sabotage(ctx: GenCtx, scope: Scope, indent: int) -> list[str] 
         ctx.program.sabotage_kind = "or_return:void_proc"
         return [f"{pad}_ = _or_ok(1, true) or_return"]
 
+    if target == Feature.UNION_SWITCH:
+        ctx.sabotage_done = True
+        ctx.program.expected = Expected.ERROR
+        ctx.program.expected_substr = "Unhandled switch case"
+        ctx.program.sabotage_kind = "union_switch:non_exhaustive"
+        u = ctx.fresh("usbad")
+        return [
+            f"{pad}{u}: _US_Val = 1",
+            f"{pad}switch v in {u} {{",
+            f"{pad}case int: _mix(v)",
+            f"{pad}case bool: _mix(v ? 1 : 0)",
+            f"{pad}}}",
+        ]
+
+    if target == Feature.USING_DISTINCT:
+        ctx.sabotage_done = True
+        ctx.program.expected = Expected.ERROR
+        ctx.program.expected_substr = "Cannot assign value"
+        ctx.program.sabotage_kind = "using_distinct:implicit_assign"
+        x = ctx.fresh("udbad")
+        return [f"{pad}{x}: int = _UD_Id(7)", f"{pad}_mix({x})"]
+
+    if target == Feature.PROC_GROUP:
+        ctx.sabotage_done = True
+        ctx.program.expected = Expected.ERROR
+        ctx.program.expected_substr = "No procedures or ambiguous call for procedure group"
+        ctx.program.sabotage_kind = "proc_group:no_match"
+        return [f"{pad}_mix(_pg_eval(\"nope\"))"]
+
+    if target == Feature.DEFER_CF:
+        ctx.sabotage_done = True
+        ctx.program.expected = Expected.ERROR
+        ctx.program.expected_substr = "'return' cannot be used within a defer statement"
+        ctx.program.sabotage_kind = "defer_cf:return_in_defer"
+        ctx.program.decls.append(
+            "\n".join(
+                [
+                    "_dcf_bad_ret :: proc() -> int {",
+                    "\tdefer { return 1 }",
+                    "\treturn 0",
+                    "}",
+                ]
+            )
+        )
+        return [f"{pad}_mix(_dcf_bad_ret())"]
+
+    if target == Feature.WHERE_SIMD:
+        ctx.sabotage_done = True
+        ctx.program.expected = Expected.ERROR
+        ctx.program.expected_substr = "'where' clause evaluated to false"
+        ctx.program.sabotage_kind = "where_simd:where_false"
+        return [f"{pad}_mix(int(_ws_add(i8(1), i8(2))))"]
+
     return None
 
 
@@ -1301,6 +1592,16 @@ def gen_block(ctx: GenCtx, scope: Scope, stmts_budget: int, indent: int = 1) -> 
             lines.extend(_gen_bit_field_stmt(ctx, scope, indent))
         elif chosen == Feature.OR_RETURN:
             lines.extend(_gen_or_return_stmt(ctx, scope, indent))
+        elif chosen == Feature.UNION_SWITCH:
+            lines.extend(_gen_union_switch_stmt(ctx, scope, indent))
+        elif chosen == Feature.USING_DISTINCT:
+            lines.extend(_gen_using_distinct_stmt(ctx, scope, indent))
+        elif chosen == Feature.PROC_GROUP:
+            lines.extend(_gen_proc_group_stmt(ctx, scope, indent))
+        elif chosen == Feature.DEFER_CF:
+            lines.extend(_gen_defer_cf_stmt(ctx, scope, indent))
+        elif chosen == Feature.WHERE_SIMD:
+            lines.extend(_gen_where_simd_stmt(ctx, scope, indent))
     return lines
 
 
@@ -1317,6 +1618,11 @@ def _sabotage_candidates(features: Feature) -> list[Feature]:
         Feature.WHEN_TAGS,
         Feature.BIT_FIELD,
         Feature.OR_RETURN,
+        Feature.UNION_SWITCH,
+        Feature.USING_DISTINCT,
+        Feature.PROC_GROUP,
+        Feature.DEFER_CF,
+        Feature.WHERE_SIMD,
     )
     return [f for f in supported if f in features]
 

@@ -163,6 +163,8 @@ def evaluate_program(
     timeout: float = 15.0,
     diff_opt: bool = True,
     diff_cache: bool = False,
+    diff_matrix: bool = False,
+    diff_cache_inval: bool = False,
 ) -> RunResult:
     source = prog.render()
     return evaluate_source(
@@ -176,6 +178,8 @@ def evaluate_program(
         timeout=timeout,
         diff_opt=diff_opt,
         diff_cache=diff_cache,
+        diff_matrix=diff_matrix,
+        diff_cache_inval=diff_cache_inval,
     )
 
 
@@ -191,6 +195,8 @@ def evaluate_source(
     timeout: float = 15.0,
     diff_opt: bool = True,
     diff_cache: bool = False,
+    diff_matrix: bool = False,
+    diff_cache_inval: bool = False,
 ) -> RunResult:
     flags = list(extra_flags or [])
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -417,6 +423,58 @@ def evaluate_source(
                 stderr=run_agg.stderr,
             )
 
+    if diff_matrix:
+        matrix_cases: tuple[tuple[str, list[str], dict[str, str] | None], ...] = (
+            ("no_threaded", ["-no-threaded-checker"], None),
+            ("sep_debug", ["-use-separate-modules", "-debug"], None),
+            (
+                "target_asan",
+                ["-o:none", "-sanitize:address"],
+                {
+                    **os.environ,
+                    "ASAN_OPTIONS": "detect_leaks=0:halt_on_error=1:abort_on_error=1",
+                },
+            ),
+        )
+        for label, mflags, run_env in matrix_cases:
+            bin_m = work_dir / f"out_{label}{exe_suffix}"
+            build_m_cmd = [
+                str(compiler),
+                "build",
+                *target_args,
+                *mflags,
+                f"-out:{bin_m}",
+                *flags,
+            ]
+            commands.append(build_m_cmd)
+            bm = _run_proc(build_m_cmd, cwd=work_dir, timeout=timeout, capture_hang=True)
+            bad = _crash_or_timeout(bm, commands)
+            if bad is not None:
+                return bad
+            if bm.returncode != 0:
+                return RunResult(
+                    outcome=Outcome.FALSE_REJECT,
+                    detail=f"matrix ({label}) build failed (rc={bm.returncode})",
+                    commands=commands,
+                    stdout=bm.stdout,
+                    stderr=bm.stderr,
+                )
+            rm = _run_proc([str(bin_m)], cwd=work_dir, timeout=RUNTIME_TIMEOUT, env=run_env)
+            commands.append([str(bin_m)])
+            if rm.timed_out or rm.returncode != run_none.returncode or rm.stdout != run_none.stdout:
+                return RunResult(
+                    outcome=Outcome.MISCOMPILE,
+                    detail=(
+                        f"diff -o:none vs matrix ({label}) mismatch: "
+                        f"none=(rc={run_none.returncode}, out={run_none.stdout.strip()!r}) "
+                        f"{label}=(rc={rm.returncode}, out={rm.stdout.strip()!r}, timeout={rm.timed_out})"
+                    ),
+                    commands=commands,
+                    stdout=rm.stdout,
+                    stderr=rm.stderr,
+                )
+
+    cache_warmed = False
     if diff_cache:
         cache_dir = work_dir / "obj_cache"
         cache_env = dict(os.environ)
@@ -466,6 +524,130 @@ def evaluate_source(
                         stdout=rw.stdout,
                         stderr=rw.stderr,
                     )
+        cache_warmed = True
+
+    if diff_cache_inval:
+        mut_path: Path | None = None
+        orig_text = ""
+        mut_text = ""
+        if (
+            extra_files
+            and "cfg/cfg.odin" in extra_files
+            and "FACTOR   :: 3" in extra_files["cfg/cfg.odin"]
+            and "_when_gated_fn(" in source
+        ):
+            mut_path = work_dir / "cfg" / "cfg.odin"
+            orig_text = extra_files["cfg/cfg.odin"]
+            mut_text = orig_text.replace("FACTOR   :: 3", "FACTOR   :: 4", 1)
+        elif "_fuzz_hash: u64 = 0xcbf29ce484222325" in source:
+            mut_path = src_path
+            orig_text = source
+            mut_text = source.replace("0xcbf29ce484222325", "0xcbf29ce484222326", 1)
+
+        if mut_path is not None and mut_text != orig_text:
+            cache_dir = work_dir / "obj_cache"
+            cache_env = dict(os.environ)
+            cache_env["ODIN_OBJECT_CACHE"] = "1"
+            cache_env["ODIN_OBJECT_CACHE_DIR"] = str(cache_dir)
+            nocache_env = dict(os.environ)
+            nocache_env["ODIN_OBJECT_CACHE"] = "0"
+
+            if not cache_warmed:
+                bin_pre = work_dir / f"out_cache_pre{exe_suffix}"
+                pre_cmd = [
+                    str(compiler),
+                    "build",
+                    *target_args,
+                    "-use-separate-modules",
+                    f"-out:{bin_pre}",
+                    *flags,
+                ]
+                commands.append(pre_cmd)
+                bp = _run_proc(pre_cmd, cwd=work_dir, timeout=timeout, env=cache_env, capture_hang=True)
+                bad = _crash_or_timeout(bp, commands)
+                if bad is not None:
+                    return bad
+                if bp.returncode != 0:
+                    return RunResult(
+                        outcome=Outcome.FALSE_REJECT,
+                        detail=f"cache-inval (pre) build failed (rc={bp.returncode})",
+                        commands=commands,
+                        stdout=bp.stdout,
+                        stderr=bp.stderr,
+                    )
+
+            try:
+                mut_path.write_text(mut_text, encoding="utf-8")
+                bin_warm_mut = work_dir / f"out_cache_inval_warm{exe_suffix}"
+                warm_cmd = [
+                    str(compiler),
+                    "build",
+                    *target_args,
+                    "-use-separate-modules",
+                    f"-out:{bin_warm_mut}",
+                    *flags,
+                ]
+                commands.append(warm_cmd)
+                bw = _run_proc(warm_cmd, cwd=work_dir, timeout=timeout, env=cache_env, capture_hang=True)
+                bad = _crash_or_timeout(bw, commands)
+                if bad is not None:
+                    return bad
+                if bw.returncode != 0:
+                    return RunResult(
+                        outcome=Outcome.FALSE_REJECT,
+                        detail=f"cache-inval (warm) build failed (rc={bw.returncode})",
+                        commands=commands,
+                        stdout=bw.stdout,
+                        stderr=bw.stderr,
+                    )
+                rw_mut = _run_proc([str(bin_warm_mut)], cwd=work_dir, timeout=RUNTIME_TIMEOUT)
+                commands.append([str(bin_warm_mut)])
+
+                bin_clean_mut = work_dir / f"out_cache_inval_clean{exe_suffix}"
+                clean_cmd = [
+                    str(compiler),
+                    "build",
+                    *target_args,
+                    "-o:none",
+                    f"-out:{bin_clean_mut}",
+                    *flags,
+                ]
+                commands.append(clean_cmd)
+                bcl = _run_proc(clean_cmd, cwd=work_dir, timeout=timeout, env=nocache_env, capture_hang=True)
+                bad = _crash_or_timeout(bcl, commands)
+                if bad is not None:
+                    return bad
+                if bcl.returncode != 0:
+                    return RunResult(
+                        outcome=Outcome.FALSE_REJECT,
+                        detail=f"cache-inval (clean) build failed (rc={bcl.returncode})",
+                        commands=commands,
+                        stdout=bcl.stdout,
+                        stderr=bcl.stderr,
+                    )
+                rc_mut = _run_proc([str(bin_clean_mut)], cwd=work_dir, timeout=RUNTIME_TIMEOUT)
+                commands.append([str(bin_clean_mut)])
+
+                if (
+                    rw_mut.timed_out
+                    or rc_mut.timed_out
+                    or rw_mut.returncode != 0
+                    or rc_mut.returncode != 0
+                    or rw_mut.stdout != rc_mut.stdout
+                ):
+                    return RunResult(
+                        outcome=Outcome.MISCOMPILE,
+                        detail=(
+                            f"diff cache invalidation mismatch ({mut_path.name}): "
+                            f"warm=(rc={rw_mut.returncode}, out={rw_mut.stdout.strip()!r}, timeout={rw_mut.timed_out}) "
+                            f"clean=(rc={rc_mut.returncode}, out={rc_mut.stdout.strip()!r}, timeout={rc_mut.timed_out})"
+                        ),
+                        commands=commands,
+                        stdout=rw_mut.stdout,
+                        stderr=rw_mut.stderr,
+                    )
+            finally:
+                mut_path.write_text(orig_text, encoding="utf-8")
 
     return RunResult(outcome=Outcome.PASS, commands=commands, stdout=run_none.stdout)
 
@@ -516,6 +698,8 @@ def shrink_failing_program(
     timeout: float = 15.0,
     diff_opt: bool = True,
     diff_cache: bool = False,
+    diff_matrix: bool = False,
+    diff_cache_inval: bool = False,
     max_calls: int = 80,
 ) -> str:
     target = initial.outcome
@@ -535,6 +719,8 @@ def shrink_failing_program(
                 timeout=timeout,
                 diff_opt=diff_opt,
                 diff_cache=diff_cache,
+                diff_matrix=diff_matrix,
+                diff_cache_inval=diff_cache_inval,
             )
             return res.outcome == target and res.detail.split(":", 1)[0] == target_detail_head
 

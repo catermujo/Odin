@@ -30,17 +30,22 @@ _INJECT_SNIPPETS = (
 def collect_corpus(odin_root: Path) -> list[Path]:
     tests_dir = odin_root / "tests"
     candidates: list[Path] = []
-    for sub in ("issues", "internal"):
+    for sub in ("issues", "internal", "core"):
         base = tests_dir / sub
         if not base.is_dir():
             continue
-        for path in sorted(base.glob("*.odin")):
-            if _usable_seed(path):
-                candidates.append(path)
-        if sub == "issues":
-            for path in sorted(base.glob("*/*.odin")):
+        if sub == "core":
+            for path in sorted(base.rglob("*.odin")):
                 if _usable_seed(path):
                     candidates.append(path)
+        else:
+            for path in sorted(base.glob("*.odin")):
+                if _usable_seed(path):
+                    candidates.append(path)
+            if sub == "issues":
+                for path in sorted(base.glob("*/*.odin")):
+                    if _usable_seed(path):
+                        candidates.append(path)
     return candidates
 
 
@@ -72,6 +77,10 @@ def mutate_source(src: str, rng: random.Random, donor: str | None = None) -> str
                 "flip_op",
                 "inject_stmt",
                 "keyword_splice",
+                "duplicate_decl",
+                "inject_when_cycle",
+                "inject_where",
+                "inject_fork_attr",
             )
         )
         if op == "delete_line" and len(lines) > 3:
@@ -130,6 +139,64 @@ def mutate_source(src: str, rng: random.Random, donor: str | None = None) -> str
                 if hits:
                     idx = rng.choice(hits)
                     lines.insert(idx, "@(deferred_none)")
+        elif op == "duplicate_decl":
+            hits = [
+                i
+                for i, line in enumerate(lines)
+                if " :: " in line and not line.lstrip().startswith("//")
+            ]
+            if hits:
+                idx = rng.choice(hits)
+                lines.insert(idx + 1, lines[idx])
+        elif op == "inject_when_cycle":
+            insert_at = 0
+            for i, line in enumerate(lines):
+                stripped = line.lstrip()
+                if stripped.startswith(("package ", "import ", "#+", "//")) or not stripped:
+                    insert_at = i + 1
+                else:
+                    break
+            snippet = rng.choice(
+                (
+                    [
+                        "when _FUZZ_CYC_B == 1 { _FUZZ_CYC_A :: 1 }",
+                        "when _FUZZ_CYC_A == 1 { _FUZZ_CYC_B :: 1 }",
+                    ],
+                    [
+                        "when size_of(int) == 8 { _FUZZ_NEST :: 1 }",
+                        "when _FUZZ_NEST == 1 { when true { _FUZZ_NEST :: 1 } }",
+                    ],
+                )
+            )
+            for offset, sline in enumerate(snippet):
+                lines.insert(insert_at + offset, sline)
+        elif op == "inject_where":
+            hits = [
+                i
+                for i, line in enumerate(lines)
+                if ":: proc(" in line and "{" in line and " where " not in line
+            ]
+            if hits:
+                idx = rng.choice(hits)
+                clause = rng.choice((" where size_of(int) > 0", " where false"))
+                lines[idx] = lines[idx].replace("{", f"{clause} {{", 1)
+        elif op == "inject_fork_attr":
+            choice = rng.choice(("no_nil", "shared_nil", "soa", "optional_ok", "no_downcast_assert"))
+            if choice in ("no_nil", "shared_nil"):
+                hits = [i for i, line in enumerate(lines) if ":: union {" in line]
+                if hits:
+                    idx = rng.choice(hits)
+                    lines[idx] = lines[idx].replace(":: union {", f":: union #{choice} {{", 1)
+            elif choice == "soa":
+                hits = [i for i, line in enumerate(lines) if ":: struct {" in line]
+                if hits:
+                    idx = rng.choice(hits)
+                    lines[idx] = lines[idx].replace(":: struct {", ":: struct #soa {", 1)
+            else:
+                hits = [i for i, line in enumerate(lines) if ":: proc(" in line and "{" in line]
+                if hits:
+                    idx = rng.choice(hits)
+                    lines[idx] = lines[idx].replace("{", f"#{choice} {{", 1)
 
     return "\n".join(lines) + "\n"
 
@@ -143,6 +210,22 @@ def _pick_non_header_index(lines: list[str], rng: random.Random) -> int | None:
     if not candidates:
         return None
     return rng.choice(candidates)
+
+
+def _sibling_extra_files(seed_path: Path) -> dict[str, str]:
+    parent = seed_path.parent
+    if parent.parent.name != "issues":
+        return {}
+    siblings = sorted(p for p in parent.glob("*.odin") if p != seed_path)
+    if not siblings or len(siblings) + 1 > 6:
+        return {}
+    extras: dict[str, str] = {}
+    for sib in siblings:
+        if not _usable_seed(sib):
+            return {}
+        rel_name = "main_sibling.odin" if sib.name == "main.odin" else sib.name
+        extras[rel_name] = sib.read_text(encoding="utf-8", errors="replace")
+    return extras
 
 
 def generate_mutated_program(
@@ -162,9 +245,11 @@ def generate_mutated_program(
     src = seed_path.read_text(encoding="utf-8", errors="replace")
     donor = donor_path.read_text(encoding="utf-8", errors="replace") if donor_path else None
     mutated = mutate_source(src, rng, donor)
+    extras = _sibling_extra_files(seed_path)
     return Program(
         raw_source=mutated,
         expected=Expected.ANY,
+        extra_files=extras,
         features=Feature.CORE,
         sabotage_kind=f"mutate:{seed_path.name}",
     )

@@ -14,9 +14,26 @@ COMPILER = ODIN_ROOT / "odin"
 
 
 class FuzzerEndToEndTest(unittest.TestCase):
-    def _eval(self, prog, *, diff_opt: bool = True):
+    def _eval(
+        self,
+        prog,
+        *,
+        diff_opt: bool = True,
+        diff_cache: bool = False,
+        diff_matrix: bool = False,
+        diff_cache_inval: bool = False,
+    ):
         with tempfile.TemporaryDirectory(prefix="odin-fuzz-test-") as tmp:
-            return evaluate_program(COMPILER, prog, Path(tmp), timeout=20.0, diff_opt=diff_opt)
+            return evaluate_program(
+                COMPILER,
+                prog,
+                Path(tmp),
+                timeout=20.0,
+                diff_opt=diff_opt,
+                diff_cache=diff_cache,
+                diff_matrix=diff_matrix,
+                diff_cache_inval=diff_cache_inval,
+            )
 
     def test_individual_features_valid(self) -> None:
         cases = (
@@ -33,6 +50,11 @@ class FuzzerEndToEndTest(unittest.TestCase):
             Feature.CORE | Feature.WHEN_TAGS,
             Feature.CORE | Feature.BIT_FIELD,
             Feature.CORE | Feature.OR_RETURN,
+            Feature.CORE | Feature.UNION_SWITCH,
+            Feature.CORE | Feature.USING_DISTINCT,
+            Feature.CORE | Feature.PROC_GROUP,
+            Feature.CORE | Feature.DEFER_CF,
+            Feature.CORE | Feature.WHERE_SIMD,
         )
         for feat in cases:
             for seed in (1, 2, 3):
@@ -87,6 +109,11 @@ class FuzzerEndToEndTest(unittest.TestCase):
             Feature.WHEN_TAGS,
             Feature.BIT_FIELD,
             Feature.OR_RETURN,
+            Feature.UNION_SWITCH,
+            Feature.USING_DISTINCT,
+            Feature.PROC_GROUP,
+            Feature.DEFER_CF,
+            Feature.WHERE_SIMD,
         ):
             for seed in range(1, 5):
                 with self.subTest(feature=feat, seed=seed):
@@ -145,9 +172,34 @@ class FuzzerEndToEndTest(unittest.TestCase):
                 break
         self.assertTrue(saw_lambda_by_val)
 
+    def test_diff_matrix_all_features(self) -> None:
+        prog = generate_program(seed=7, features=Feature.ALL, sabotage=False)
+        res = self._eval(prog, diff_opt=True, diff_matrix=True)
+        self.assertEqual(
+            res.outcome,
+            Outcome.PASS,
+            msg=f"{res.detail}\n---stderr---\n{res.stderr}\n---src---\n{prog.render()}",
+        )
+
+    def test_diff_cache_invalidation(self) -> None:
+        single = generate_program(seed=3, features=Feature.CORE | Feature.LAMBDA, sabotage=False)
+        res_single = self._eval(single, diff_opt=False, diff_cache=True, diff_cache_inval=True)
+        self.assertEqual(
+            res_single.outcome,
+            Outcome.PASS,
+            msg=f"{res_single.detail}\n---stderr---\n{res_single.stderr}",
+        )
+        multi = generate_program(seed=4, features=Feature.CORE | Feature.WHEN_TAGS, sabotage=False)
+        res_multi = self._eval(multi, diff_opt=False, diff_cache=True, diff_cache_inval=True)
+        self.assertEqual(
+            res_multi.outcome,
+            Outcome.PASS,
+            msg=f"{res_multi.detail}\n---stderr---\n{res_multi.stderr}",
+        )
+
     def test_corpus_mutator_smoke(self) -> None:
         corpus = collect_corpus(ODIN_ROOT)
-        self.assertGreater(len(corpus), 10)
+        self.assertGreater(len(corpus), 200)
         for seed in range(100, 105):
             with self.subTest(seed=seed):
                 prog = generate_mutated_program(seed, corpus)

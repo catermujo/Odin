@@ -19,6 +19,11 @@ class Feature(Flag):
     WHEN_TAGS = auto()
     BIT_FIELD = auto()
     OR_RETURN = auto()
+    UNION_SWITCH = auto()
+    USING_DISTINCT = auto()
+    PROC_GROUP = auto()
+    DEFER_CF = auto()
+    WHERE_SIMD = auto()
 
     ALL = (
         CORE
@@ -34,6 +39,11 @@ class Feature(Flag):
         | WHEN_TAGS
         | BIT_FIELD
         | OR_RETURN
+        | UNION_SWITCH
+        | USING_DISTINCT
+        | PROC_GROUP
+        | DEFER_CF
+        | WHERE_SIMD
     )
 
 
@@ -50,6 +60,11 @@ NON_CORE_FEATURES: tuple[Feature, ...] = (
     Feature.WHEN_TAGS,
     Feature.BIT_FIELD,
     Feature.OR_RETURN,
+    Feature.UNION_SWITCH,
+    Feature.USING_DISTINCT,
+    Feature.PROC_GROUP,
+    Feature.DEFER_CF,
+    Feature.WHERE_SIMD,
 )
 
 _FEATURE_NAMES: dict[str, Feature] = {
@@ -66,6 +81,11 @@ _FEATURE_NAMES: dict[str, Feature] = {
     "when_tags": Feature.WHEN_TAGS,
     "bit_field": Feature.BIT_FIELD,
     "or_return": Feature.OR_RETURN,
+    "union_switch": Feature.UNION_SWITCH,
+    "using_distinct": Feature.USING_DISTINCT,
+    "proc_group": Feature.PROC_GROUP,
+    "defer_cf": Feature.DEFER_CF,
+    "where_simd": Feature.WHERE_SIMD,
     "all": Feature.ALL,
 }
 
@@ -228,6 +248,7 @@ class Scope:
 @dataclass
 class Program:
     imports: set[str] = field(default_factory=lambda: {"core:fmt"})
+    directives: list[str] = field(default_factory=list)
     decls: list[str] = field(default_factory=list)
     procs: list[str] = field(default_factory=list)
     main_body: list[str] = field(default_factory=list)
@@ -242,7 +263,7 @@ class Program:
     def render(self) -> str:
         if self.raw_source is not None:
             return self.raw_source
-        lines: list[str] = ["package main", ""]
+        lines: list[str] = [*self.directives, "package main", ""]
         for imp in sorted(self.imports):
             lines.append(f'import "{imp}"')
         lines.append("")
