@@ -133,6 +133,7 @@ struct cbLoopTarget {
 	ClBlock continue_block;
 	isize   defer_depth;
 	isize   inline_depth;
+	bool    label_only;
 };
 
 struct cbInlineFrame {

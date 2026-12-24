@@ -375,6 +375,16 @@ pub unsafe extern "C" fn cl_module_default_cc(mod_ptr: *const ClModule) -> u32 {
     cc_to_id(m.default_cc)
 }
 
+fn panic_payload_to_string(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cl_module_finish_to_file(
     mod_ptr: *mut ClModule,
@@ -384,21 +394,28 @@ pub unsafe extern "C" fn cl_module_finish_to_file(
     if mod_ptr.is_null() {
         return false;
     }
-    let m = unsafe { Box::from_raw(mod_ptr) };
-    let obj_path = unsafe { cstr_to_str(obj_path_c) };
-    let product = m.module.finish();
-    let bytes = match product.emit() {
-        Ok(b) => b,
-        Err(e) => {
-            unsafe { set_err(out_err, format!("failed to emit object file: {e}")) };
-            return false;
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let m = unsafe { Box::from_raw(mod_ptr) };
+        let obj_path = unsafe { cstr_to_str(obj_path_c) };
+        let product = m.module.finish();
+        let bytes = product
+            .emit()
+            .map_err(|e| format!("failed to emit object file: {e}"))?;
+        fs::write(Path::new(obj_path), bytes)
+            .map_err(|e| format!("failed to write object file '{obj_path}': {e}"))?;
+        Ok::<(), String>(())
+    }));
+    match res {
+        Ok(Ok(())) => true,
+        Ok(Err(e)) => {
+            unsafe { set_err(out_err, e) };
+            false
         }
-    };
-    if let Err(e) = fs::write(Path::new(obj_path), bytes) {
-        unsafe { set_err(out_err, format!("failed to write object file '{obj_path}': {e}")) };
-        return false;
+        Err(p) => {
+            unsafe { set_err(out_err, format!("cranelift panic in module_finish: {}", panic_payload_to_string(p))) };
+            false
+        }
     }
-    true
 }
 
 #[unsafe(no_mangle)]
@@ -502,41 +519,50 @@ pub unsafe extern "C" fn cl_define_data(
     reloc_count: usize,
     out_err: *mut *mut c_char,
 ) -> bool {
-    let m = unsafe { &mut *mod_ptr };
-    let mut desc = DataDescription::new();
-    if zero_init {
-        desc.define_zeroinit(len);
-    } else if len > 0 {
-        let slice = unsafe { slice::from_raw_parts(bytes, len) };
-        desc.define(slice.to_vec().into_boxed_slice());
-    } else {
-        desc.define(Box::new([]));
-    }
-    if align > 0 {
-        desc.set_align(align);
-    }
-    if !custom_section_c.is_null() {
-        let sec = unsafe { cstr_to_str(custom_section_c) };
-        if !sec.is_empty() {
-            desc.set_custom_section(sec);
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let m = unsafe { &mut *mod_ptr };
+        let mut desc = DataDescription::new();
+        if zero_init {
+            desc.define_zeroinit(len);
+        } else if len > 0 {
+            let slice = unsafe { slice::from_raw_parts(bytes, len) };
+            desc.define(slice.to_vec().into_boxed_slice());
+        } else {
+            desc.define(Box::new([]));
         }
-    }
-    if !relocs.is_null() && reloc_count > 0 {
-        let rslice = unsafe { slice::from_raw_parts(relocs, reloc_count) };
-        for r in rslice {
-            if r.kind == 0 {
-                let gv = m.module.declare_data_in_data(DataId::from_u32(r.target), &mut desc);
-                desc.write_data_addr(r.offset, gv, r.addend);
-            } else {
-                let fref = m.module.declare_func_in_data(FuncId::from_u32(r.target), &mut desc);
-                desc.write_function_addr(r.offset, fref);
+        if align > 0 {
+            desc.set_align(align);
+        }
+        if !custom_section_c.is_null() {
+            let sec = unsafe { cstr_to_str(custom_section_c) };
+            if !sec.is_empty() {
+                desc.set_custom_section(sec);
             }
         }
-    }
-    match m.module.define_data(DataId::from_u32(data_id), &desc) {
-        Ok(()) => true,
-        Err(e) => {
-            unsafe { set_err(out_err, format!("define_data({data_id}) failed: {e}")) };
+        if !relocs.is_null() && reloc_count > 0 {
+            let rslice = unsafe { slice::from_raw_parts(relocs, reloc_count) };
+            for r in rslice {
+                if r.kind == 0 {
+                    let gv = m.module.declare_data_in_data(DataId::from_u32(r.target), &mut desc);
+                    desc.write_data_addr(r.offset, gv, r.addend);
+                } else {
+                    let fref = m.module.declare_func_in_data(FuncId::from_u32(r.target), &mut desc);
+                    desc.write_function_addr(r.offset, fref);
+                }
+            }
+        }
+        m.module
+            .define_data(DataId::from_u32(data_id), &desc)
+            .map_err(|e| format!("define_data({data_id}) failed: {e}"))
+    }));
+    match res {
+        Ok(Ok(())) => true,
+        Ok(Err(e)) => {
+            unsafe { set_err(out_err, e) };
+            false
+        }
+        Err(p) => {
+            unsafe { set_err(out_err, format!("cranelift panic in define_data({data_id}): {}", panic_payload_to_string(p))) };
             false
         }
     }
@@ -549,18 +575,26 @@ pub unsafe extern "C" fn cl_define_func(
     func_ptr: *mut ClFunc,
     out_err: *mut *mut c_char,
 ) -> bool {
-    let m = unsafe { &mut *mod_ptr };
-    let mut f = unsafe { Box::from_raw(func_ptr) };
-    m.ctx.clear();
-    m.ctx.func = std::mem::replace(&mut f.func, Function::new());
-    match m.module.define_function(FuncId::from_u32(func_id), &mut m.ctx) {
-        Ok(()) => {
-            m.ctx.clear();
-            true
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let m = unsafe { &mut *mod_ptr };
+        let mut f = unsafe { Box::from_raw(func_ptr) };
+        m.ctx.clear();
+        m.ctx.func = std::mem::replace(&mut f.func, Function::new());
+        let r = m
+            .module
+            .define_function(FuncId::from_u32(func_id), &mut m.ctx)
+            .map_err(|e| format!("define_function({func_id}) failed: {e:?}"));
+        m.ctx.clear();
+        r
+    }));
+    match res {
+        Ok(Ok(())) => true,
+        Ok(Err(e)) => {
+            unsafe { set_err(out_err, e) };
+            false
         }
-        Err(e) => {
-            unsafe { set_err(out_err, format!("define_function({func_id}) failed: {e:?}")) };
-            m.ctx.clear();
+        Err(p) => {
+            unsafe { set_err(out_err, format!("cranelift panic in define_func({func_id}): {}", panic_payload_to_string(p))) };
             false
         }
     }

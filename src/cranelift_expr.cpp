@@ -340,8 +340,12 @@ gb_internal cbValue cb_emit_binary_op(cbProcedure *p, TokenKind op, cbValue lhs,
 				if (op == Token_not_in) present = cl_bxor(p->b, present, cl_iconst(p->b, CL_I8, 1));
 				return cb_scalar_value(cb_bool_to_type(p, present, result_type), result_type);
 			}
-			ClValue lv = cb_as_scalar(p, lhs);
-			ClValue rv = cb_as_scalar(p, rhs);
+			ClValue lv = (lhs.kind == cbVal_Empty) ? cl_iconst(p->b, bcl, 0) : cb_as_scalar(p, lhs);
+			ClValue rv = (rhs.kind == cbVal_Empty) ? cl_iconst(p->b, bcl, 0) : cb_as_scalar(p, rhs);
+			u32 l_cl = cl_value_type(p->b, lv);
+			u32 r_cl = cl_value_type(p->b, rv);
+			if (l_cl != CL_VOID && l_cl != bcl) lv = cb_coerce_int(p, lv, l_cl, bcl, false);
+			if (r_cl != CL_VOID && r_cl != bcl) rv = cb_coerce_int(p, rv, r_cl, bcl, false);
 			switch (op) {
 			case Token_Add: case Token_AddEq: case Token_Or: case Token_OrEq:
 				return cb_scalar_value(cl_bor(p->b, lv, rv), result_type);
@@ -739,6 +743,41 @@ gb_internal cbValue cb_emit_convert(cbProcedure *p, cbValue val, Type *dst_type)
 		out.type = dst_type;
 		out.addr = ptr;
 		return out;
+	}
+
+	// #subtype / `using` implicit conversion (e.g. ^Chan(T) -> ^Raw_Chan, ^Derived -> ^Base)
+	if (val.type != nullptr && is_type_typed(val.type) && is_type_typed(dst_type) &&
+	    check_is_assignable_to_using_subtype(val.type, dst_type)) {
+		bool st_is_ptr = is_type_pointer(val.type);
+		Type *st = base_type(type_deref(type_deref(val.type)));
+		if (st != nullptr && (st->kind == Type_Struct || st->kind == Type_Array)) {
+			Selection sel = {};
+			sel.index.allocator = temporary_allocator();
+			if (lookup_subtype_polymorphic_selection(dst_type, val.type, &sel) && sel.entity != nullptr) {
+				ClValue cur_ptr = st_is_ptr ? cb_as_scalar(p, val) : cb_value_to_ptr(p, val);
+				Type *cur_t = st;
+				for (isize k = 0; k < sel.index.count; k++) {
+					isize fidx = sel.index[k];
+					cur_t = base_type(cur_t);
+					if (cur_t != nullptr && cur_t->kind == Type_Pointer) {
+						cur_ptr = cl_load(p->b, CL_I64, cur_ptr, 0, CL_MEM_NORMAL);
+						cur_t = base_type(cur_t->Pointer.elem);
+					}
+					if (cur_t != nullptr && cur_t->kind == Type_Struct) {
+						i64 off = type_offset_of(cur_t, fidx);
+						if (off != 0) cur_ptr = cl_iadd(p->b, cur_ptr, cl_iconst(p->b, CL_I64, off));
+						cur_t = cur_t->Struct.fields[fidx]->type;
+					}
+				}
+				if (is_type_pointer(dst_type)) {
+					if (cur_t != nullptr && (are_types_identical(cur_t, dst_type) || are_types_identical(base_type(cur_t), dst_t))) {
+						return cb_scalar_value(cl_load(p->b, CL_I64, cur_ptr, 0, CL_MEM_NORMAL), dst_type);
+					}
+					return cb_scalar_value(cur_ptr, dst_type);
+				}
+				return cb_load_from_ptr(p, cur_ptr, dst_type);
+			}
+		}
 	}
 
 	// Scalar/Complex -> complex
@@ -2275,6 +2314,60 @@ gb_internal cbValue cb_emit_builtin_call(cbProcedure *p, Ast *call_node, Builtin
 	}
 	case BuiltinProc_read_cycle_counter_frequency:
 		return cb_scalar_value(cl_iconst(p->b, CL_I64, 24000000), res_t);
+	case BuiltinProc_syscall: {
+		if (args.count < 1) break;
+		// Declare libSystem syscall(int number, ...) with a fixed base sig and call indirectly
+		// using Apple ARM64 padded vararg convention so different arg counts never clash.
+		ClSig *base_sig = cl_sig_new(CL_CC_APPLE_AARCH64);
+		cl_sig_add_param(base_sig, CL_I32, CL_PURPOSE_NORMAL);
+		cl_sig_add_return(base_sig, CL_I64);
+		char *err = nullptr;
+		ClFuncId fid = cl_declare_func(p->gen->mod, "syscall", CL_LINKAGE_IMPORT, base_sig, &err);
+		cl_sig_free(base_sig);
+		if (fid == CL_INVALID_ID) {
+			cb_report_error("cl_declare_func(syscall) failed", err);
+			return cb_scalar_value(cl_iconst(p->b, CL_I64, -1), res_t);
+		}
+		ClFuncRef fref = cl_import_func(p->gen->mod, p->func, fid);
+		ClValue fn_ptr = cl_func_addr(p->b, CL_I64, fref);
+
+		cbValue nv = cb_emit_expr(p, args[0], t_uintptr);
+		ClValue n64 = cb_coerce_int(p, cb_as_scalar(p, nv), cb_scalar_cl_type(nv.type), CL_I64, false);
+		ClValue num_i32 = cl_ireduce(p->b, CL_I32, cl_band(p->b, n64, cl_iconst(p->b, CL_I64, 0xFFFFFF)));
+
+		ClSig *csig = cl_sig_new(CL_CC_APPLE_AARCH64);
+		cl_sig_add_param(csig, CL_I32, CL_PURPOSE_NORMAL);
+		cl_sig_add_return(csig, CL_I64);
+		Array<ClValue> call_args = {};
+		array_init(&call_args, temporary_allocator());
+		array_add(&call_args, num_i32);
+
+		if (args.count > 1) {
+			for (isize g = 1; g < 8; g++) {
+				cl_sig_add_param(csig, CL_I64, CL_PURPOSE_NORMAL);
+				array_add(&call_args, cl_iconst(p->b, CL_I64, 0));
+			}
+			for (isize f = 0; f < 8; f++) {
+				cl_sig_add_param(csig, CL_F64, CL_PURPOSE_NORMAL);
+				array_add(&call_args, cl_f64const(p->b, 0.0));
+			}
+			for (isize i = 1; i < args.count; i++) {
+				cbValue av = cb_emit_expr(p, args[i], t_uintptr);
+				u32 acl = cl_value_type(p->b, cb_as_scalar(p, av));
+				ClValue v64 = (acl != CL_VOID) ? cb_coerce_int(p, cb_as_scalar(p, av), acl, CL_I64, false) : cl_iconst(p->b, CL_I64, 0);
+				cl_sig_add_param(csig, CL_I64, CL_PURPOSE_NORMAL);
+				array_add(&call_args, v64);
+			}
+		}
+
+		ClSigRef sig_ref = cl_import_sig(p->func, csig);
+		cl_sig_free(csig);
+		ClValue res = cl_iconst(p->b, CL_I64, -1);
+		cl_call_indirect(p->b, sig_ref, fn_ptr, call_args.data, cast(size_t)call_args.count, &res, 1);
+		u32 r_cl = cb_scalar_cl_type(res_t);
+		if (r_cl != CL_VOID && r_cl != CL_I64) res = cb_coerce_int(p, res, CL_I64, r_cl, cb_is_signed_type(res_t));
+		return cb_scalar_value(res, res_t);
+	}
 	case BuiltinProc_atomic_load:
 	case BuiltinProc_atomic_load_explicit:
 		if (args.count >= 1) {
@@ -3382,6 +3475,40 @@ gb_internal cbValue cb_emit_comp_lit(cbProcedure *p, Ast *expr, Type *type_hint)
 			}
 			return cb_scalar_value(acc, t);
 		}
+		// Array-backed bit_field (e.g. bit_field [2]u16 { ... })
+		i64 sz = gb_max(1, type_size_of(t)), al = gb_max(1, type_align_of(t));
+		ClValue ptr = cb_alloc_temp_ptr(p, sz, al);
+		if (!p->in_global_init) cb_emit_memset_zero(p, ptr, sz, al);
+		cbAddr *base = permanent_alloc_item<cbAddr>();
+		*base = {};
+		base->kind = cbAddr_Mem;
+		base->type = bt->BitField.backing_type;
+		base->ptr = ptr;
+		for (isize i = 0; i < expr->CompoundLit.elems.count; i++) {
+			Ast *elem = expr->CompoundLit.elems[i];
+			isize fi = i;
+			Ast *vexpr = elem;
+			if (elem->kind == Ast_FieldValue) {
+				String fname = elem->FieldValue.field->Ident.token.string;
+				vexpr = elem->FieldValue.value;
+				fi = -1;
+				for (isize k = 0; k < bt->BitField.fields.count; k++) {
+					if (bt->BitField.fields[k]->token.string == fname) { fi = k; break; }
+				}
+			}
+			if (fi < 0 || fi >= bt->BitField.fields.count) continue;
+			Type *ft = bt->BitField.fields[fi]->type;
+			cbValue fv = cb_emit_convert(p, cb_emit_expr(p, vexpr, ft), ft);
+			cbAddr fa = {};
+			fa.kind = cbAddr_BitField;
+			fa.type = ft;
+			fa.base = base;
+			fa.bf_backing_type = bt->BitField.backing_type;
+			fa.bf_bit_offset = bt->BitField.bit_offsets[fi];
+			fa.bf_bit_size = bt->BitField.bit_sizes[fi];
+			cb_store_addr(p, fa, fv);
+		}
+		return cbValue{cbVal_Addr, t, {ptr}};
 	}
 
 	// #soa fixed array and #soa slice compound literals
