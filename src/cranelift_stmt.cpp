@@ -21,6 +21,12 @@ gb_internal void cb_emit_brif(cbProcedure *p, ClValue cond, ClBlock then_blk, Cl
 }
 
 gb_internal void cb_emit_defer_item(cbProcedure *p, cbDefer const &d) {
+	if (d.deferred_arg_count == -1) {
+		u32 free_params[1] = {CL_I64};
+		ClValue ptr = cl_use_var(p->b, d.deferred_arg_vars[0]);
+		cb_objc_call_runtime(p, "free", free_params, &ptr, 1, CL_VOID);
+		return;
+	}
 	if (d.deferred_proc != nullptr) {
 		ClFuncRef dref = cb_import_proc(p, d.deferred_proc);
 		cbProcSig *dsig = *map_get(&p->gen->proc_sigs, d.deferred_proc);
@@ -152,6 +158,10 @@ gb_internal cbValue cb_build_tuple_value(cbProcedure *p, Slice<Ast *> exprs, Typ
 				out.scalars.vals[li++] = cb_as_scalar(p, v);
 			} else if (v.kind == cbVal_Scalars) {
 				for (isize j = 0; j < vft.count; j++) out.scalars.vals[li++] = v.scalars.vals[j];
+			} else if (v.kind == cbVal_Addr) {
+				for (isize j = 0; j < vft.count; j++) {
+					out.scalars.vals[li++] = cl_load(p->b, vft.leaves[j].cl_type, v.addr, cast(i32)vft.leaves[j].byte_offset, CL_MEM_NORMAL);
+				}
 			}
 		}
 		return out;
@@ -592,7 +602,7 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 			cl_def_var(p->b, iv, reverse ? (inclusive ? hi : cl_isub(p->b, hi, cl_iconst(p->b, vcl, 1))) : lo);
 
 			cbLocal *v0_loc = (val0 != nullptr && entity_of_node(val0) != nullptr) ? cb_create_local(p, entity_of_node(val0), vt) : nullptr;
-			cbLocal *v1_loc = (val1 != nullptr && entity_of_node(val1) != nullptr) ? cb_create_local(p, entity_of_node(val1), t_int) : nullptr;
+			cbLocal *v1_loc = (val1 != nullptr && entity_of_node(val1) != nullptr) ? cb_create_local(p, entity_of_node(val1), entity_of_node(val1)->type) : nullptr;
 			ClVar cnt = cl_declare_var(p->b, CL_I64);
 			cl_def_var(p->b, cnt, cl_iconst(p->b, CL_I64, 0));
 
@@ -732,7 +742,7 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 				cl_def_var(p->b, bv, sv);
 				Type *elem_t = bt->BitSet.elem;
 				cbLocal *v0_loc = (val0 != nullptr && entity_of_node(val0) != nullptr) ? cb_create_local(p, entity_of_node(val0), elem_t) : nullptr;
-				cbLocal *v1_loc = (val1 != nullptr && entity_of_node(val1) != nullptr) ? cb_create_local(p, entity_of_node(val1), t_int) : nullptr;
+				cbLocal *v1_loc = (val1 != nullptr && entity_of_node(val1) != nullptr) ? cb_create_local(p, entity_of_node(val1), entity_of_node(val1)->type) : nullptr;
 				ClVar cnt = cl_declare_var(p->b, CL_I64);
 				cl_def_var(p->b, cnt, cl_iconst(p->b, CL_I64, 0));
 				cb_emit_jump(p, cond_blk);
@@ -853,7 +863,7 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 				ClVar offv = cl_declare_var(p->b, CL_I64);
 				cl_def_var(p->b, offv, reverse ? slen : cl_iconst(p->b, CL_I64, 0));
 				cbLocal *v0_loc = (val0 != nullptr && entity_of_node(val0) != nullptr) ? cb_create_local(p, entity_of_node(val0), t_rune) : nullptr;
-				cbLocal *v1_loc = (val1 != nullptr && entity_of_node(val1) != nullptr) ? cb_create_local(p, entity_of_node(val1), t_int) : nullptr;
+				cbLocal *v1_loc = (val1 != nullptr && entity_of_node(val1) != nullptr) ? cb_create_local(p, entity_of_node(val1), entity_of_node(val1)->type) : nullptr;
 				Entity *dec_proc = cb_find_runtime_proc(p->gen,
 					is16 ? (reverse ? "string16_decode_last_rune" : "string16_decode_rune")
 					     : (reverse ? "string_decode_last_rune" : "string_decode_rune"));
@@ -952,10 +962,18 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 			ClValue data_ptr = cl_iconst(p->b, CL_I64, 0);
 			ClValue count_val = cl_iconst(p->b, CL_I64, 0);
 			Type *elem_t = t_u8;
+			i64 enum_idx_offset = 0;
 			if (bt != nullptr && bt->kind == Type_Array) {
 				elem_t = bt->Array.elem;
 				data_ptr = rexpr_is_ptr ? cb_as_scalar(p, cb_emit_expr(p, rexpr)) : cb_addr_to_ptr(p, cb_emit_addr(p, rexpr));
 				count_val = cl_iconst(p->b, CL_I64, bt->Array.count);
+			} else if (bt != nullptr && bt->kind == Type_EnumeratedArray) {
+				elem_t = bt->EnumeratedArray.elem;
+				data_ptr = rexpr_is_ptr ? cb_as_scalar(p, cb_emit_expr(p, rexpr)) : cb_addr_to_ptr(p, cb_emit_addr(p, rexpr));
+				count_val = cl_iconst(p->b, CL_I64, bt->EnumeratedArray.count);
+				if (bt->EnumeratedArray.min_value != nullptr) {
+					enum_idx_offset = exact_value_to_i64(*bt->EnumeratedArray.min_value);
+				}
 			} else if (bt != nullptr && bt->kind == Type_Slice) {
 				elem_t = bt->Slice.elem;
 				cbValue sv = cb_emit_expr(p, rexpr);
@@ -1001,7 +1019,7 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 					v0_loc = cb_create_local(p, v0_ent, v0_ent->type);
 				}
 			}
-			cbLocal *v1_loc = (val1 != nullptr && entity_of_node(val1) != nullptr) ? cb_create_local(p, entity_of_node(val1), t_int) : nullptr;
+			cbLocal *v1_loc = (val1 != nullptr && entity_of_node(val1) != nullptr) ? cb_create_local(p, entity_of_node(val1), entity_of_node(val1)->type) : nullptr;
 
 			cb_emit_jump(p, cond_blk);
 			cb_start_block(p, cond_blk);
@@ -1021,7 +1039,8 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 				}
 			}
 			if (v1_loc != nullptr) {
-				cb_store_addr(p, cb_local_to_addr(p, v1_loc), cb_scalar_value(cur, t_int));
+				ClValue idx_val = (enum_idx_offset != 0) ? cl_iadd(p->b, cur, cl_iconst(p->b, CL_I64, enum_idx_offset)) : cur;
+				cb_store_addr(p, cb_local_to_addr(p, v1_loc), cb_emit_convert(p, cb_scalar_value(idx_val, t_i64), v1_loc->type));
 			}
 			cb_emit_stmt(p, stmt->RangeStmt.body);
 			if (!p->block_terminated) cb_emit_jump(p, step_blk);
@@ -1366,6 +1385,9 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 		}
 		break;
 	}
+
+	case Ast_UsingStmt:
+		break;
 
 	default:
 		cb_errorf(p->gen, "cranelift: unsupported statement kind %d (%.*s)", cast(int)stmt->kind, LIT(ast_strings[stmt->kind]));

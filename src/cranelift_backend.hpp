@@ -363,6 +363,7 @@ gb_internal bool cb_emit_proc_body(cbGenerator *gen, Entity *e);
 gb_internal bool cb_emit_anon_proc_body(cbGenerator *gen, cbAnonProc const &ap);
 
 // Darwin Objective-C (cranelift_objc.cpp)
+gb_internal ClValue cb_objc_call_runtime(cbProcedure *p, char const *name, u32 const *param_types, ClValue const *args, isize arg_count, u32 ret_ty);
 gb_internal cbValue cb_handle_objc_ivar_for_ptr(cbProcedure *p, cbValue self_val);
 gb_internal cbValue cb_handle_objc_ivar_get(cbProcedure *p, Ast *expr);
 gb_internal cbValue cb_handle_objc_find_selector(cbProcedure *p, Ast *expr);
