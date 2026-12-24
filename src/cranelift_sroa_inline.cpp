@@ -1,0 +1,316 @@
+gb_internal Entity *cb_unwrap_addr_entity(Ast *expr) {
+	while (expr != nullptr) {
+		if (expr->kind == Ast_ParenExpr) {
+			expr = expr->ParenExpr.expr;
+		} else if (expr->kind == Ast_Ident) {
+			return entity_of_node(expr);
+		} else if (expr->kind == Ast_SelectorExpr) {
+			expr = expr->SelectorExpr.expr;
+		} else if (expr->kind == Ast_IndexExpr) {
+			expr = expr->IndexExpr.expr;
+		} else {
+			break;
+		}
+	}
+	return nullptr;
+}
+
+gb_internal void cb_mark_addr_taken(cbProcedure *p, Ast *expr) {
+	Entity *e = cb_unwrap_addr_entity(expr);
+	if (e != nullptr && e->kind == Entity_Variable && !e->Variable.is_global) {
+		ptr_set_update(&p->addr_taken, e);
+	}
+}
+
+gb_internal void cb_collect_addr_taken(cbProcedure *p, Ast *node) {
+	if (node == nullptr) return;
+	switch (node->kind) {
+	case Ast_UnaryExpr:
+		if (node->UnaryExpr.op.kind == Token_And) {
+			cb_mark_addr_taken(p, node->UnaryExpr.expr);
+		}
+		cb_collect_addr_taken(p, node->UnaryExpr.expr);
+		break;
+	case Ast_SliceExpr: {
+		Ast *base = unparen_expr(node->SliceExpr.expr);
+		if (base != nullptr && base->tav.type != nullptr && is_type_array(base_type(base->tav.type))) {
+			cb_mark_addr_taken(p, base);
+		}
+		cb_collect_addr_taken(p, node->SliceExpr.expr);
+		cb_collect_addr_taken(p, node->SliceExpr.low);
+		cb_collect_addr_taken(p, node->SliceExpr.high);
+		break;
+	}
+	case Ast_IndexExpr: {
+		Ast *base = unparen_expr(node->IndexExpr.expr);
+		Ast *idx = node->IndexExpr.index;
+		if (base != nullptr && base->tav.type != nullptr && is_type_array(base_type(base->tav.type))) {
+			// Dynamic index into a local fixed array requires stack memory so pointer arithmetic works.
+			if (idx == nullptr || idx->tav.mode != Addressing_Constant) {
+				cb_mark_addr_taken(p, base);
+			}
+		}
+		cb_collect_addr_taken(p, node->IndexExpr.expr);
+		cb_collect_addr_taken(p, idx);
+		break;
+	}
+	case Ast_RangeStmt: {
+		for (Ast *v : node->RangeStmt.vals) {
+			if (v != nullptr && v->kind == Ast_UnaryExpr && v->UnaryExpr.op.kind == Token_And) {
+				cb_mark_addr_taken(p, node->RangeStmt.expr);
+			}
+		}
+		cb_collect_addr_taken(p, node->RangeStmt.init);
+		cb_collect_addr_taken(p, node->RangeStmt.expr);
+		cb_collect_addr_taken(p, node->RangeStmt.body);
+		break;
+	}
+	case Ast_BlockStmt:
+		for (Ast *s : node->BlockStmt.stmts) cb_collect_addr_taken(p, s);
+		break;
+	case Ast_IfStmt:
+		cb_collect_addr_taken(p, node->IfStmt.init);
+		cb_collect_addr_taken(p, node->IfStmt.cond);
+		cb_collect_addr_taken(p, node->IfStmt.body);
+		cb_collect_addr_taken(p, node->IfStmt.else_stmt);
+		break;
+	case Ast_ForStmt:
+		cb_collect_addr_taken(p, node->ForStmt.init);
+		cb_collect_addr_taken(p, node->ForStmt.cond);
+		cb_collect_addr_taken(p, node->ForStmt.post);
+		cb_collect_addr_taken(p, node->ForStmt.body);
+		break;
+	case Ast_SwitchStmt:
+		cb_collect_addr_taken(p, node->SwitchStmt.init);
+		cb_collect_addr_taken(p, node->SwitchStmt.tag);
+		cb_collect_addr_taken(p, node->SwitchStmt.body);
+		break;
+	case Ast_CaseClause:
+		for (Ast *e : node->CaseClause.list) cb_collect_addr_taken(p, e);
+		for (Ast *s : node->CaseClause.stmts) cb_collect_addr_taken(p, s);
+		break;
+	case Ast_ValueDecl:
+		for (Ast *v : node->ValueDecl.values) cb_collect_addr_taken(p, v);
+		break;
+	case Ast_AssignStmt:
+		for (Ast *l : node->AssignStmt.lhs) cb_collect_addr_taken(p, l);
+		for (Ast *r : node->AssignStmt.rhs) cb_collect_addr_taken(p, r);
+		break;
+	case Ast_ReturnStmt:
+		for (Ast *r : node->ReturnStmt.results) cb_collect_addr_taken(p, r);
+		break;
+	case Ast_ExprStmt:
+		cb_collect_addr_taken(p, node->ExprStmt.expr);
+		break;
+	case Ast_DeferStmt:
+		cb_collect_addr_taken(p, node->DeferStmt.stmt);
+		break;
+	case Ast_BinaryExpr:
+		cb_collect_addr_taken(p, node->BinaryExpr.left);
+		cb_collect_addr_taken(p, node->BinaryExpr.right);
+		break;
+	case Ast_ParenExpr:
+		cb_collect_addr_taken(p, node->ParenExpr.expr);
+		break;
+	case Ast_SelectorExpr:
+		cb_collect_addr_taken(p, node->SelectorExpr.expr);
+		break;
+	case Ast_DerefExpr:
+		cb_collect_addr_taken(p, node->DerefExpr.expr);
+		break;
+	case Ast_CallExpr:
+		cb_collect_addr_taken(p, node->CallExpr.proc);
+		for (Ast *a : node->CallExpr.args) {
+			if (a != nullptr && a->kind == Ast_FieldValue) {
+				cb_collect_addr_taken(p, a->FieldValue.value);
+			} else {
+				cb_collect_addr_taken(p, a);
+			}
+		}
+		break;
+	case Ast_CompoundLit:
+		for (Ast *e : node->CompoundLit.elems) {
+			if (e != nullptr && e->kind == Ast_FieldValue) {
+				cb_collect_addr_taken(p, e->FieldValue.value);
+			} else {
+				cb_collect_addr_taken(p, e);
+			}
+		}
+		break;
+	case Ast_TernaryIfExpr:
+		cb_collect_addr_taken(p, node->TernaryIfExpr.cond);
+		cb_collect_addr_taken(p, node->TernaryIfExpr.x);
+		cb_collect_addr_taken(p, node->TernaryIfExpr.y);
+		break;
+	case Ast_OrElseExpr:
+		cb_collect_addr_taken(p, node->OrElseExpr.x);
+		cb_collect_addr_taken(p, node->OrElseExpr.y);
+		break;
+	case Ast_OrReturnExpr:
+		cb_collect_addr_taken(p, node->OrReturnExpr.expr);
+		break;
+	case Ast_TypeCast:
+		cb_collect_addr_taken(p, node->TypeCast.expr);
+		break;
+	case Ast_AutoCast:
+		cb_collect_addr_taken(p, node->AutoCast.expr);
+		break;
+	case Ast_WhenStmt:
+		if (node->WhenStmt.is_cond_determined) {
+			cb_collect_addr_taken(p, node->WhenStmt.determined_cond ? node->WhenStmt.body : node->WhenStmt.else_stmt);
+		}
+		break;
+	case Ast_ProcLit:
+		// Nested proc literals have their own SROA frame.
+		break;
+	default:
+		break;
+	}
+}
+
+gb_internal cbLocal *cb_create_local(cbProcedure *p, Entity *e, Type *t, bool force_slot) {
+	cbLocal *loc = permanent_alloc_item<cbLocal>();
+	loc->type = t;
+	if (t == nullptr || cb_is_zero_sized(t)) {
+		loc->kind = cbLocal_Empty;
+		if (e != nullptr) map_set(&p->locals, e, loc);
+		return loc;
+	}
+	bool addr_taken = force_slot || (e != nullptr && ptr_set_exists(&p->addr_taken, e));
+	if (!addr_taken) {
+		cbFlatType ft = cb_flatten_type(t);
+		if (ft.ok && ft.count > 0) {
+			loc->kind = cbLocal_Vars;
+			loc->flat = ft;
+			for (isize i = 0; i < ft.count; i++) {
+				loc->vars[i] = cl_declare_var(p->b, ft.leaves[i].cl_type);
+				cl_def_var(p->b, loc->vars[i], cb_zero_cl_value(p, ft.leaves[i].cl_type));
+			}
+			if (e != nullptr) map_set(&p->locals, e, loc);
+			return loc;
+		}
+	}
+	i64 sz = gb_max(1, type_size_of(t));
+	i64 al = gb_max(1, type_align_of(t));
+	loc->kind = cbLocal_Slot;
+	loc->slot = cl_create_stack_slot(p->b, cast(u32)sz, cb_align_shift(al));
+	if (e != nullptr) map_set(&p->locals, e, loc);
+	return loc;
+}
+
+gb_internal cbLocal *cb_lookup_local(cbProcedure *p, Entity *e) {
+	if (cbLocal **found = map_get(&p->locals, e)) {
+		return *found;
+	}
+	return nullptr;
+}
+
+gb_internal cbAddr cb_local_to_addr(cbProcedure *p, cbLocal *loc) {
+	cbAddr a = {};
+	a.type = loc->type;
+	if (loc->kind == cbLocal_Empty) {
+		a.kind = cbAddr_Empty;
+		return a;
+	}
+	if (loc->kind == cbLocal_Ref) {
+		a.kind = cbAddr_Mem;
+		a.ptr = cl_use_var(p->b, loc->vars[0]);
+		return a;
+	}
+	if (loc->kind == cbLocal_Vars) {
+		a.kind = cbAddr_LocalVars;
+		a.local = loc;
+		a.leaf_start = 0;
+		a.leaf_count = loc->flat.count;
+		return a;
+	}
+	a.kind = cbAddr_Mem;
+	a.ptr = cl_stack_addr(p->b, CL_I64, loc->slot, 0);
+	return a;
+}
+
+gb_internal isize cb_count_stmts(Ast *node, isize limit) {
+	if (node == nullptr || limit <= 0) return 0;
+	isize n = 0;
+	switch (node->kind) {
+	case Ast_EmptyStmt:
+		return 0;
+	case Ast_BlockStmt:
+		for (Ast *s : node->BlockStmt.stmts) {
+			n += cb_count_stmts(s, limit - n);
+			if (n > limit) return n;
+		}
+		return n;
+	case Ast_IfStmt:
+		n = 1 + cb_count_stmts(node->IfStmt.body, limit) + cb_count_stmts(node->IfStmt.else_stmt, limit);
+		return n;
+	case Ast_ForStmt:
+		return 1 + cb_count_stmts(node->ForStmt.body, limit);
+	case Ast_RangeStmt:
+		return 1 + cb_count_stmts(node->RangeStmt.body, limit);
+	case Ast_SwitchStmt:
+		return 1 + cb_count_stmts(node->SwitchStmt.body, limit);
+	case Ast_CaseClause:
+		for (Ast *s : node->CaseClause.stmts) {
+			n += cb_count_stmts(s, limit - n);
+			if (n > limit) return n;
+		}
+		return n;
+	case Ast_WhenStmt:
+		if (node->WhenStmt.is_cond_determined) {
+			return cb_count_stmts(node->WhenStmt.determined_cond ? node->WhenStmt.body : node->WhenStmt.else_stmt, limit);
+		}
+		return 0;
+	case Ast_ProcLit:
+		// Don't inline procs that define nested proc literals.
+		return limit + 1;
+	case Ast_ValueDecl:
+		for (Ast *v : node->ValueDecl.values) {
+			if (v != nullptr && v->kind == Ast_ProcLit) {
+				return limit + 1;
+			}
+		}
+		return 1;
+	default:
+		return 1;
+	}
+}
+
+gb_internal bool cb_should_inline(cbProcedure *p, Ast *call_node, Entity *callee) {
+	if (callee == nullptr || callee->kind != Entity_Procedure) return false;
+	if (callee->Procedure.is_foreign) return false;
+	Type *bt = base_type(callee->type);
+	if (bt->Proc.c_vararg) return false;
+	if (bt->Proc.calling_convention != ProcCC_Odin && bt->Proc.calling_convention != ProcCC_Contextless) {
+		return false;
+	}
+
+	DeclInfo *decl = decl_info_of_entity(callee);
+	if (decl == nullptr || decl->proc_lit == nullptr || decl->proc_lit->ProcLit.body == nullptr) {
+		return false;
+	}
+
+	// Reject recursion against self or active inline frames.
+	if (callee == p->entity) return false;
+	for (Entity *active : p->inline_stack) {
+		if (active == callee) return false;
+	}
+
+	ProcInlining call_inl = call_node->CallExpr.inlining;
+	ProcInlining proc_inl = decl->proc_lit->ProcLit.inlining;
+	if (call_inl == ProcInlining_no_inline || proc_inl == ProcInlining_no_inline) {
+		return false;
+	}
+
+	isize depth = p->inline_frames.count;
+	bool force = (call_inl == ProcInlining_inline || proc_inl == ProcInlining_inline);
+	if (force) {
+		return depth < CB_MAX_INLINE_DEPTH_FORCE;
+	}
+
+	if (build_context.optimization_level >= OptimizationLevel_Minimal && depth < CB_MAX_INLINE_DEPTH_AUTO) {
+		isize sc = cb_count_stmts(decl->proc_lit->ProcLit.body, CB_MAX_AUTO_INLINE_STMTS);
+		return sc <= CB_MAX_AUTO_INLINE_STMTS;
+	}
+	return false;
+}

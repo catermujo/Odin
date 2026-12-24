@@ -1,0 +1,689 @@
+gb_internal u32 cb_int_cl_type(i64 bytes) {
+	switch (bytes) {
+	case 1:  return CL_I8;
+	case 2:  return CL_I16;
+	case 4:  return CL_I32;
+	case 8:  return CL_I64;
+	case 16: return CL_I128;
+	default: return CL_VOID;
+	}
+}
+
+gb_internal i64 cb_cl_type_size(u32 cl_type) {
+	switch (cl_type) {
+	case CL_VOID:  return 0;
+	case CL_I8:    return 1;
+	case CL_I16:   return 2;
+	case CL_I32:   return 4;
+	case CL_I64:   return 8;
+	case CL_I128:  return 16;
+	case CL_F32:   return 4;
+	case CL_F64:   return 8;
+	case CL_I8X16:
+	case CL_I16X8:
+	case CL_I32X4:
+	case CL_I64X2:
+	case CL_F32X4:
+	case CL_F64X2:
+		return 16;
+	default:
+		return 0;
+	}
+}
+
+gb_internal u8 cb_align_shift(i64 align) {
+	if (align <= 1) return 0;
+	u8 shift = 0;
+	i64 a = 1;
+	while (a < align && shift < 12) {
+		a <<= 1;
+		shift++;
+	}
+	return shift;
+}
+
+gb_internal bool cb_is_zero_sized(Type *t) {
+	if (t == nullptr) return true;
+	if (!is_type_typed(t)) return false;
+	return type_size_of(t) == 0;
+}
+
+gb_internal Type *cb_unwrap_single_tuple(Type *t) {
+	while (t != nullptr) {
+		Type *bt = base_type(t);
+		if (bt->kind == Type_Tuple && bt->Tuple.variables.count == 1) {
+			t = bt->Tuple.variables[0]->type;
+		} else {
+			break;
+		}
+	}
+	return t;
+}
+
+gb_internal u32 cb_scalar_cl_type(Type *t) {
+	if (t == nullptr) return CL_VOID;
+	t = base_type(cb_unwrap_single_tuple(t));
+	switch (t->kind) {
+	case Type_Basic:
+		switch (t->Basic.kind) {
+		case Basic_bool:
+		case Basic_b8:
+		case Basic_i8:
+		case Basic_u8:
+		case Basic_UntypedBool:
+			return CL_I8;
+		case Basic_b16:
+		case Basic_i16:
+		case Basic_u16:
+		case Basic_i16le:
+		case Basic_u16le:
+		case Basic_i16be:
+		case Basic_u16be:
+		case Basic_f16:
+		case Basic_f16le:
+		case Basic_f16be:
+			return CL_I16;
+		case Basic_b32:
+		case Basic_i32:
+		case Basic_u32:
+		case Basic_i32le:
+		case Basic_u32le:
+		case Basic_i32be:
+		case Basic_u32be:
+		case Basic_rune:
+			return CL_I32;
+		case Basic_b64:
+		case Basic_i64:
+		case Basic_u64:
+		case Basic_i64le:
+		case Basic_u64le:
+		case Basic_i64be:
+		case Basic_u64be:
+		case Basic_int:
+		case Basic_uint:
+		case Basic_uintptr:
+		case Basic_rawptr:
+		case Basic_cstring:
+		case Basic_typeid:
+		case Basic_UntypedRune:
+		case Basic_UntypedInteger:
+			return CL_I64;
+		case Basic_i128:
+		case Basic_u128:
+		case Basic_i128le:
+		case Basic_u128le:
+		case Basic_i128be:
+		case Basic_u128be:
+			return CL_I128;
+		case Basic_f32:
+		case Basic_f32le:
+		case Basic_f32be:
+			return CL_F32;
+		case Basic_f64:
+		case Basic_f64le:
+		case Basic_f64be:
+		case Basic_UntypedFloat:
+			return CL_F64;
+		default:
+			return CL_VOID;
+		}
+	case Type_Enum:
+		return cb_scalar_cl_type(t->Enum.base_type);
+	case Type_Pointer:
+	case Type_MultiPointer:
+	case Type_Proc:
+		return CL_I64;
+	case Type_BitSet:
+		return cb_int_cl_type(type_size_of(t));
+	case Type_BitField:
+		return cb_scalar_cl_type(t->BitField.backing_type);
+	case Type_SimdVector: {
+		i64 sz = type_size_of(t);
+		if (sz != 16) return CL_VOID;
+		u32 elem = cb_scalar_cl_type(t->SimdVector.elem);
+		switch (elem) {
+		case CL_I8:  return CL_I8X16;
+		case CL_I16: return CL_I16X8;
+		case CL_I32: return CL_I32X4;
+		case CL_I64: return CL_I64X2;
+		case CL_F32: return CL_F32X4;
+		case CL_F64: return CL_F64X2;
+		default:     return CL_VOID;
+		}
+	}
+	default:
+		return CL_VOID;
+	}
+}
+
+gb_internal bool cb_try_flatten_type_rec(Type *t, i64 base_off, cbFlatLeaf *leaves, isize *count, isize max_leaves) {
+	if (t == nullptr) return true;
+	if (!is_type_typed(t)) return false;
+	t = base_type(t);
+	if (type_size_of(t) == 0) return true;
+
+	u32 sc = cb_scalar_cl_type(t);
+	if (sc != CL_VOID) {
+		if (*count >= max_leaves) return false;
+		leaves[*count].byte_offset = base_off;
+		leaves[*count].cl_type = sc;
+		leaves[*count].leaf_type = t;
+		(*count)++;
+		return true;
+	}
+
+	switch (t->kind) {
+	case Type_Basic:
+		switch (t->Basic.kind) {
+		case Basic_string:
+			if (*count + 2 > max_leaves) return false;
+			leaves[*count] = {base_off + 0, CL_I64, t_u8_multi_ptr}; (*count)++;
+			leaves[*count] = {base_off + 8, CL_I64, t_int}; (*count)++;
+			return true;
+		case Basic_any:
+			if (*count + 2 > max_leaves) return false;
+			leaves[*count] = {base_off + 0, CL_I64, t_rawptr}; (*count)++;
+			leaves[*count] = {base_off + 8, CL_I64, t_typeid}; (*count)++;
+			return true;
+		case Basic_complex32:
+			if (*count + 2 > max_leaves) return false;
+			leaves[*count] = {base_off + 0, CL_I16, t_f16}; (*count)++;
+			leaves[*count] = {base_off + 2, CL_I16, t_f16}; (*count)++;
+			return true;
+		case Basic_complex64:
+			if (*count + 2 > max_leaves) return false;
+			leaves[*count] = {base_off + 0, CL_F32, t_f32}; (*count)++;
+			leaves[*count] = {base_off + 4, CL_F32, t_f32}; (*count)++;
+			return true;
+		case Basic_complex128:
+			if (*count + 2 > max_leaves) return false;
+			leaves[*count] = {base_off + 0, CL_F64, t_f64}; (*count)++;
+			leaves[*count] = {base_off + 8, CL_F64, t_f64}; (*count)++;
+			return true;
+		case Basic_quaternion64:
+			if (*count + 4 > max_leaves) return false;
+			for (i64 i = 0; i < 4; i++) {
+				leaves[*count] = {base_off + i * 2, CL_I16, t_f16}; (*count)++;
+			}
+			return true;
+		case Basic_quaternion128:
+			if (*count + 4 > max_leaves) return false;
+			for (i64 i = 0; i < 4; i++) {
+				leaves[*count] = {base_off + i * 4, CL_F32, t_f32}; (*count)++;
+			}
+			return true;
+		case Basic_quaternion256:
+			if (*count + 4 > max_leaves) return false;
+			for (i64 i = 0; i < 4; i++) {
+				leaves[*count] = {base_off + i * 8, CL_F64, t_f64}; (*count)++;
+			}
+			return true;
+		default:
+			return false;
+		}
+	case Type_Slice:
+		if (*count + 2 > max_leaves) return false;
+		leaves[*count] = {base_off + 0, CL_I64, alloc_type_multi_pointer(t->Slice.elem)}; (*count)++;
+		leaves[*count] = {base_off + 8, CL_I64, t_int}; (*count)++;
+		return true;
+	case Type_Array: {
+		if (t->Array.count > 4) return false;
+		i64 elem_sz = type_size_of(t->Array.elem);
+		for (i64 i = 0; i < t->Array.count; i++) {
+			if (!cb_try_flatten_type_rec(t->Array.elem, base_off + i * elem_sz, leaves, count, max_leaves)) {
+				return false;
+			}
+		}
+		return true;
+	}
+	case Type_EnumeratedArray: {
+		if (t->EnumeratedArray.count > 4) return false;
+		i64 elem_sz = type_size_of(t->EnumeratedArray.elem);
+		for (i64 i = 0; i < t->EnumeratedArray.count; i++) {
+			if (!cb_try_flatten_type_rec(t->EnumeratedArray.elem, base_off + i * elem_sz, leaves, count, max_leaves)) {
+				return false;
+			}
+		}
+		return true;
+	}
+	case Type_Struct: {
+		if (t->Struct.is_raw_union || t->Struct.soa_kind != StructSoa_None) return false;
+		for (isize i = 0; i < t->Struct.fields.count; i++) {
+			Entity *f = t->Struct.fields[i];
+			i64 off = type_offset_of(t, i);
+			if (!cb_try_flatten_type_rec(f->type, base_off + off, leaves, count, max_leaves)) {
+				return false;
+			}
+		}
+		return true;
+	}
+	case Type_Tuple: {
+		i64 off = 0;
+		for (isize i = 0; i < t->Tuple.variables.count; i++) {
+			Type *ft = t->Tuple.variables[i]->type;
+			i64 al = gb_max(1, type_align_of(ft));
+			off = align_formula_isize(off, al);
+			if (!cb_try_flatten_type_rec(ft, base_off + off, leaves, count, max_leaves)) {
+				return false;
+			}
+			off += type_size_of(ft);
+		}
+		return true;
+	}
+	default:
+		return false;
+	}
+}
+
+gb_internal bool cb_try_flatten_type(Type *t, cbFlatLeaf *leaves, isize *count) {
+	*count = 0;
+	return cb_try_flatten_type_rec(t, 0, leaves, count, CB_MAX_SROA_LEAVES);
+}
+
+gb_internal cbFlatType cb_flatten_type(Type *t) {
+	cbFlatType ft = {};
+	ft.ok = cb_try_flatten_type(t, ft.leaves, &ft.count);
+	return ft;
+}
+
+gb_internal bool cb_is_hfa(Type *t, u32 *out_elem_cl, isize *out_count) {
+	cbFlatLeaf leaves[4];
+	isize count = 0;
+	if (!cb_try_flatten_type_rec(t, 0, leaves, &count, 4)) {
+		return false;
+	}
+	if (count < 1 || count > 4) return false;
+	u32 first = leaves[0].cl_type;
+	if (first != CL_F32 && first != CL_F64) return false;
+	for (isize i = 1; i < count; i++) {
+		if (leaves[i].cl_type != first) return false;
+	}
+	if (type_size_of(t) != count * cb_cl_type_size(first)) {
+		return false;
+	}
+	if (out_elem_cl) *out_elem_cl = first;
+	if (out_count) *out_count = count;
+	return true;
+}
+
+gb_internal bool cb_is_signed_type(Type *t) {
+	if (t == nullptr) return false;
+	t = base_type(cb_unwrap_single_tuple(t));
+	if (t->kind == Type_Enum) return cb_is_signed_type(t->Enum.base_type);
+	if (t->kind != Type_Basic) return false;
+	return is_type_integer(t) && !is_type_unsigned(t);
+}
+
+gb_internal bool cb_is_float_type(Type *t) {
+	if (t == nullptr) return false;
+	t = base_type(cb_unwrap_single_tuple(t));
+	if (t->kind != Type_Basic) return false;
+	return is_type_float(t);
+}
+
+gb_internal bool cb_is_int_type(Type *t) {
+	if (t == nullptr) return false;
+	t = base_type(cb_unwrap_single_tuple(t));
+	if (t->kind == Type_Enum) return true;
+	if (t->kind == Type_BitSet) return true;
+	if (t->kind != Type_Basic) return false;
+	return is_type_integer(t) || is_type_rune(t);
+}
+
+gb_internal bool cb_is_bool_type(Type *t) {
+	if (t == nullptr) return false;
+	t = base_type(cb_unwrap_single_tuple(t));
+	if (t->kind != Type_Basic) return false;
+	return is_type_boolean(t);
+}
+
+gb_internal bool cb_is_ptr_like_type(Type *t) {
+	if (t == nullptr) return false;
+	t = base_type(cb_unwrap_single_tuple(t));
+	return t->kind == Type_Pointer ||
+	       t->kind == Type_MultiPointer ||
+	       t->kind == Type_Proc ||
+	       (t->kind == Type_Basic && (t->Basic.kind == Basic_rawptr || t->Basic.kind == Basic_cstring || t->Basic.kind == Basic_typeid));
+}
+
+gb_internal cbValue cb_empty_value(Type *t) {
+	cbValue v = {};
+	v.kind = cbVal_Empty;
+	v.type = t;
+	return v;
+}
+
+gb_internal cbValue cb_scalar_value(ClValue val, Type *t) {
+	cbValue v = {};
+	v.kind = cbVal_Scalar;
+	v.type = t;
+	v.scalar = val;
+	return v;
+}
+
+gb_internal ClValue cb_zero_cl_value(cbProcedure *p, u32 cl_type) {
+	switch (cl_type) {
+	case CL_I8:
+	case CL_I16:
+	case CL_I32:
+	case CL_I64:
+		return cl_iconst(p->b, cl_type, 0);
+	case CL_I128:
+		return cl_iconst128(p->b, 0, 0);
+	case CL_F32:
+		return cl_f32const(p->b, 0.0f);
+	case CL_F64:
+		return cl_f64const(p->b, 0.0);
+	case CL_I8X16:
+	case CL_I16X8:
+	case CL_I32X4:
+	case CL_I64X2:
+	case CL_F32X4:
+	case CL_F64X2: {
+		u8 z[16] = {};
+		return cl_vconst(p->b, cl_type, z);
+	}
+	default:
+		return cl_iconst(p->b, CL_I64, 0);
+	}
+}
+
+gb_internal void cb_emit_memcpy(cbProcedure *p, ClValue dst, ClValue src, i64 size, i64 dst_align, i64 src_align) {
+	if (size <= 0) return;
+	u8 da = cast(u8)gb_clamp(dst_align, 1, 16);
+	u8 sa = cast(u8)gb_clamp(src_align, 1, 16);
+	if (size <= 64) {
+		cl_emit_small_memcpy(p->b, dst, src, cast(u64)size, da, sa);
+	} else {
+		ClValue sz = cl_iconst(p->b, CL_I64, size);
+		cl_call_memcpy(p->b, p->gen->mod, dst, src, sz, da, sa);
+	}
+}
+
+gb_internal void cb_emit_memset_zero(cbProcedure *p, ClValue dst, i64 size, i64 align) {
+	if (size <= 0) return;
+	u8 a = cast(u8)gb_clamp(align, 1, 16);
+	if (size <= 64) {
+		cl_emit_small_memset(p->b, dst, 0, cast(u64)size, a);
+	} else {
+		ClValue z = cl_iconst(p->b, CL_I8, 0);
+		ClValue sz = cl_iconst(p->b, CL_I64, size);
+		cl_call_memset(p->b, p->gen->mod, dst, z, sz, a);
+	}
+}
+
+gb_internal cbValue cb_zero_value(cbProcedure *p, Type *t) {
+	if (t == nullptr || !is_type_typed(t) || cb_is_zero_sized(t)) {
+		return cb_empty_value(t);
+	}
+	cbFlatType ft = cb_flatten_type(t);
+	if (ft.ok) {
+		if (ft.count == 1) {
+			return cb_scalar_value(cb_zero_cl_value(p, ft.leaves[0].cl_type), t);
+		}
+		cbValue v = {};
+		v.kind = cbVal_Scalars;
+		v.type = t;
+		v.scalars.count = ft.count;
+		for (isize i = 0; i < ft.count; i++) {
+			v.scalars.vals[i] = cb_zero_cl_value(p, ft.leaves[i].cl_type);
+		}
+		return v;
+	}
+	i64 sz = type_size_of(t);
+	i64 al = gb_max(1, type_align_of(t));
+	ClStackSlot slot = cl_create_stack_slot(p->b, cast(u32)sz, cb_align_shift(al));
+	ClValue ptr = cl_stack_addr(p->b, CL_I64, slot, 0);
+	cb_emit_memset_zero(p, ptr, sz, al);
+	cbValue v = {};
+	v.kind = cbVal_Addr;
+	v.type = t;
+	v.addr = ptr;
+	return v;
+}
+
+gb_internal ClValue cb_as_scalar(cbProcedure *p, cbValue v) {
+	if (v.kind == cbVal_Scalar) return v.scalar;
+	if (v.kind == cbVal_Scalars && v.scalars.count >= 1) return v.scalars.vals[0];
+	if (v.kind == cbVal_Addr) {
+		u32 cl_ty = cb_scalar_cl_type(v.type);
+		if (cl_ty == CL_VOID) cl_ty = CL_I64;
+		return cl_load(p->b, cl_ty, v.addr, 0, CL_MEM_NORMAL);
+	}
+	u32 fallback_ty = cb_scalar_cl_type(v.type);
+	if (fallback_ty == CL_VOID) fallback_ty = CL_I64;
+	return cb_zero_cl_value(p, fallback_ty);
+}
+
+gb_internal void cb_store_to_ptr(cbProcedure *p, ClValue ptr, cbValue v, Type *dst_type) {
+	Type *t = dst_type != nullptr ? dst_type : v.type;
+	if (t == nullptr || cb_is_zero_sized(t)) return;
+	if (v.kind == cbVal_Empty) {
+		cb_emit_memset_zero(p, ptr, type_size_of(t), type_align_of(t));
+		return;
+	}
+	if (v.kind == cbVal_Scalar) {
+		cl_store(p->b, v.scalar, ptr, 0, CL_MEM_NORMAL);
+		return;
+	}
+	if (v.kind == cbVal_Scalars) {
+		cbFlatType ft = cb_flatten_type(t);
+		if (ft.ok && ft.count == v.scalars.count) {
+			for (isize i = 0; i < ft.count; i++) {
+				cl_store(p->b, v.scalars.vals[i], ptr, cast(i32)ft.leaves[i].byte_offset, CL_MEM_NORMAL);
+			}
+			return;
+		}
+	}
+	if (v.kind == cbVal_Addr) {
+		i64 sz = type_size_of(t);
+		i64 al = gb_max(1, type_align_of(t));
+		cb_emit_memcpy(p, ptr, v.addr, sz, al, al);
+		return;
+	}
+	cb_errorf(p->gen, "cranelift: cannot store value kind %d", cast(int)v.kind);
+}
+
+gb_internal ClValue cb_value_to_ptr(cbProcedure *p, cbValue v) {
+	if (v.kind == cbVal_Addr) return v.addr;
+	i64 sz = v.type != nullptr ? type_size_of(v.type) : 8;
+	i64 al = v.type != nullptr ? gb_max(1, type_align_of(v.type)) : 8;
+	if (sz <= 0) sz = 1;
+	ClStackSlot slot = cl_create_stack_slot(p->b, cast(u32)sz, cb_align_shift(al));
+	ClValue ptr = cl_stack_addr(p->b, CL_I64, slot, 0);
+	cb_store_to_ptr(p, ptr, v, v.type);
+	return ptr;
+}
+
+gb_internal cbValue cb_load_from_ptr(cbProcedure *p, ClValue ptr, Type *t) {
+	if (t == nullptr || cb_is_zero_sized(t)) {
+		return cb_empty_value(t);
+	}
+	cbFlatType ft = cb_flatten_type(t);
+	if (ft.ok) {
+		if (ft.count == 1) {
+			return cb_scalar_value(cl_load(p->b, ft.leaves[0].cl_type, ptr, cast(i32)ft.leaves[0].byte_offset, CL_MEM_NORMAL), t);
+		}
+		cbValue v = {};
+		v.kind = cbVal_Scalars;
+		v.type = t;
+		v.scalars.count = ft.count;
+		for (isize i = 0; i < ft.count; i++) {
+			v.scalars.vals[i] = cl_load(p->b, ft.leaves[i].cl_type, ptr, cast(i32)ft.leaves[i].byte_offset, CL_MEM_NORMAL);
+		}
+		return v;
+	}
+	cbValue v = {};
+	v.kind = cbVal_Addr;
+	v.type = t;
+	v.addr = ptr;
+	return v;
+}
+
+gb_internal cbValue cb_load_addr(cbProcedure *p, cbAddr addr) {
+	switch (addr.kind) {
+	case cbAddr_Empty:
+		return cb_empty_value(addr.type);
+	case cbAddr_LocalVars: {
+		if (addr.leaf_count == 0) return cb_empty_value(addr.type);
+		if (addr.leaf_count == 1) {
+			return cb_scalar_value(cl_use_var(p->b, addr.local->vars[addr.leaf_start]), addr.type);
+		}
+		cbValue v = {};
+		v.kind = cbVal_Scalars;
+		v.type = addr.type;
+		v.scalars.count = addr.leaf_count;
+		for (isize i = 0; i < addr.leaf_count; i++) {
+			v.scalars.vals[i] = cl_use_var(p->b, addr.local->vars[addr.leaf_start + i]);
+		}
+		return v;
+	}
+	case cbAddr_Mem:
+		return cb_load_from_ptr(p, addr.ptr, addr.type);
+	case cbAddr_Swizzle: {
+		cbValue base = cb_load_addr(p, *addr.base);
+		cbValue v = {};
+		v.kind = cbVal_Scalars;
+		v.type = addr.type;
+		v.scalars.count = addr.swizzle_count;
+		for (isize i = 0; i < addr.swizzle_count; i++) {
+			u8 idx = addr.swizzle_indices[i];
+			if (base.kind == cbVal_Scalars) {
+				v.scalars.vals[i] = base.scalars.vals[idx];
+			} else if (base.kind == cbVal_Addr) {
+				Type *bt = base_type(addr.base->type);
+				Type *et = bt->Array.elem;
+				i64 esz = type_size_of(et);
+				u32 ecl = cb_scalar_cl_type(et);
+				v.scalars.vals[i] = cl_load(p->b, ecl, base.addr, cast(i32)(idx * esz), CL_MEM_NORMAL);
+			}
+		}
+		return v;
+	}
+	default:
+		return cb_empty_value(addr.type);
+	}
+}
+
+gb_internal void cb_store_addr(cbProcedure *p, cbAddr addr, cbValue v) {
+	switch (addr.kind) {
+	case cbAddr_Empty:
+		return;
+	case cbAddr_LocalVars: {
+		if (addr.leaf_count == 0) return;
+		if (addr.leaf_count == 1) {
+			u32 dst_cl = addr.local->flat.leaves[addr.leaf_start].cl_type;
+			if (v.kind == cbVal_Empty) {
+				cl_def_var(p->b, addr.local->vars[addr.leaf_start], cb_zero_cl_value(p, dst_cl));
+				return;
+			}
+			u32 src_cl = cb_scalar_cl_type(v.type);
+			ClValue sv = cb_as_scalar(p, v);
+			if (v.kind == cbVal_Addr && src_cl == CL_VOID) {
+				sv = cl_load(p->b, dst_cl, v.addr, 0, CL_MEM_NORMAL);
+			} else if (src_cl != CL_VOID && src_cl != dst_cl) {
+				if (cb_is_int_type(v.type) && dst_cl != CL_F32 && dst_cl != CL_F64) {
+					sv = cb_coerce_int(p, sv, src_cl, dst_cl, cb_is_signed_type(v.type));
+				} else if (cb_cl_type_size(src_cl) == cb_cl_type_size(dst_cl)) {
+					sv = cl_bitcast(p->b, dst_cl, sv);
+				} else {
+					gbString ts1 = v.type ? type_to_string(v.type) : gb_string_make(temporary_allocator(), "<null>");
+					gbString ts2 = addr.type ? type_to_string(addr.type) : gb_string_make(temporary_allocator(), "<null>");
+					cb_errorf(p->gen, "cranelift: SROA store type mismatch in %.*s: src=%s(cl=%u) dst=%s(cl=%u)", LIT(p->name), ts1, src_cl, ts2, dst_cl);
+					gb_string_free(ts1);
+					gb_string_free(ts2);
+					return;
+				}
+			}
+			cl_def_var(p->b, addr.local->vars[addr.leaf_start], sv);
+			return;
+		}
+		if (v.kind == cbVal_Scalars && v.scalars.count == addr.leaf_count) {
+			for (isize i = 0; i < addr.leaf_count; i++) {
+				cl_def_var(p->b, addr.local->vars[addr.leaf_start + i], v.scalars.vals[i]);
+			}
+			return;
+		}
+		if (v.kind == cbVal_Addr) {
+			cbFlatType ft = cb_flatten_type(addr.type);
+			if (ft.ok && ft.count == addr.leaf_count) {
+				for (isize i = 0; i < ft.count; i++) {
+					ClValue lv = cl_load(p->b, ft.leaves[i].cl_type, v.addr, cast(i32)ft.leaves[i].byte_offset, CL_MEM_NORMAL);
+					cl_def_var(p->b, addr.local->vars[addr.leaf_start + i], lv);
+				}
+				return;
+			}
+		}
+		if (v.kind == cbVal_Empty) {
+			for (isize i = 0; i < addr.leaf_count; i++) {
+				cl_def_var(p->b, addr.local->vars[addr.leaf_start + i], cb_zero_cl_value(p, addr.local->flat.leaves[addr.leaf_start + i].cl_type));
+			}
+			return;
+		}
+		cb_errorf(p->gen, "cranelift: mismatched store into SROA local (leaf_count=%td, val_kind=%d)", addr.leaf_count, cast(int)v.kind);
+		return;
+	}
+	case cbAddr_Mem:
+		cb_store_to_ptr(p, addr.ptr, v, addr.type);
+		return;
+	case cbAddr_Swizzle: {
+		if (v.kind == cbVal_Scalars && v.scalars.count == addr.swizzle_count) {
+			if (addr.base->kind == cbAddr_LocalVars) {
+				for (isize i = 0; i < addr.swizzle_count; i++) {
+					u8 idx = addr.swizzle_indices[i];
+					cl_def_var(p->b, addr.base->local->vars[addr.base->leaf_start + idx], v.scalars.vals[i]);
+				}
+				return;
+			} else if (addr.base->kind == cbAddr_Mem) {
+				Type *bt = base_type(addr.base->type);
+				Type *et = bt->Array.elem;
+				i64 esz = type_size_of(et);
+				for (isize i = 0; i < addr.swizzle_count; i++) {
+					u8 idx = addr.swizzle_indices[i];
+					cl_store(p->b, v.scalars.vals[i], addr.base->ptr, cast(i32)(idx * esz), CL_MEM_NORMAL);
+				}
+				return;
+			}
+		}
+		cb_errorf(p->gen, "cranelift: unsupported swizzle store");
+		return;
+	}
+	default:
+		cb_errorf(p->gen, "cranelift: invalid store destination");
+		return;
+	}
+}
+
+gb_internal ClValue cb_addr_to_ptr(cbProcedure *p, cbAddr addr) {
+	if (addr.kind == cbAddr_Mem) return addr.ptr;
+	if (addr.kind == cbAddr_LocalVars) {
+		cb_errorf(p->gen, "cranelift: internal error: took address of non-address-taken SROA local");
+		return cl_iconst(p->b, CL_I64, 0);
+	}
+	return cb_value_to_ptr(p, cb_load_addr(p, addr));
+}
+
+gb_internal ClValue cb_coerce_int(cbProcedure *p, ClValue v, u32 src_cl, u32 dst_cl, bool is_signed) {
+	if (src_cl == dst_cl) return v;
+	i64 ssz = cb_cl_type_size(src_cl);
+	i64 dsz = cb_cl_type_size(dst_cl);
+	if (dsz > ssz) {
+		return is_signed ? cl_sextend(p->b, dst_cl, v) : cl_uextend(p->b, dst_cl, v);
+	}
+	return cl_ireduce(p->b, dst_cl, v);
+}
+
+gb_internal ClValue cb_ensure_i1_bool(cbProcedure *p, ClValue v, Type *t) {
+	u32 cl = cl_value_type(p->b, v);
+	if (cl == CL_VOID) cl = cb_scalar_cl_type(t);
+	if (cl == CL_VOID) cl = CL_I8;
+	ClValue z = (cl == CL_I128) ? cl_iconst128(p->b, 0, 0) : cl_iconst(p->b, cl, 0);
+	return cl_icmp(p->b, CL_ICC_NE, v, z);
+}
+
+gb_internal ClValue cb_bool_to_type(cbProcedure *p, ClValue bval, Type *dst_type) {
+	u32 dst_cl = cb_scalar_cl_type(dst_type);
+	if (dst_cl == CL_VOID) dst_cl = CL_I8;
+	if (dst_cl == CL_I8) return bval;
+	return cl_uextend(p->b, dst_cl, bval);
+}

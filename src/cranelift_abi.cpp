@@ -1,0 +1,365 @@
+gb_internal void cb_add_foreign_library(cbGenerator *gen, Entity *lib) {
+	if (lib == nullptr) return;
+	if (lib->kind != Entity_LibraryName) return;
+	mutex_lock(&gen->foreign_mutex);
+	if (!ptr_set_update(&gen->foreign_libraries_set, lib)) {
+		array_add(&gen->foreign_libraries, lib);
+	}
+	mutex_unlock(&gen->foreign_mutex);
+}
+
+gb_internal String cb_entity_name(cbGenerator *gen, Entity *e) {
+	if (e == nullptr) return str_lit("");
+	if (String *found = map_get(&gen->entity_names, e)) {
+		return *found;
+	}
+	String name = {};
+	if (e->kind == Entity_Procedure) {
+		EntityProcedureCold const *cold = entity_procedure_cold(e);
+		if ((e->flags & EntityFlag_CustomLinkName) || (e->Procedure.is_foreign && cold->link_name.len != 0)) {
+			name = cold->link_name;
+		} else if (e->Procedure.is_foreign) {
+			name = e->token.string;
+		} else if (e->Procedure.is_export && cold->link_name.len != 0) {
+			name = cold->link_name;
+		} else if (e->Procedure.is_export) {
+			name = e->token.string;
+		} else {
+			gbString s = gb_string_make(permanent_allocator(), "");
+			if (e->pkg != nullptr && e->pkg->name.len != 0) {
+				s = gb_string_append_length(s, e->pkg->name.text, e->pkg->name.len);
+				s = gb_string_appendc(s, ".");
+			}
+			String tok = e->token.string.len != 0 ? e->token.string : str_lit("anon");
+			s = gb_string_append_length(s, tok.text, tok.len);
+			s = gb_string_append_fmt(s, "__%llu", cast(unsigned long long)(++gen->anon_counter));
+			name = make_string(cast(u8 *)s, gb_string_length(s));
+		}
+	} else if (e->kind == Entity_Variable) {
+		EntityVariableCold const *cold = entity_variable_cold(e);
+		if ((e->flags & EntityFlag_CustomLinkName) || (e->Variable.is_foreign && cold->link_name.len != 0)) {
+			name = cold->link_name;
+		} else if (e->Variable.is_foreign) {
+			name = e->token.string;
+		} else {
+			gbString s = gb_string_make(permanent_allocator(), "");
+			if (e->pkg != nullptr && e->pkg->name.len != 0) {
+				s = gb_string_append_length(s, e->pkg->name.text, e->pkg->name.len);
+				s = gb_string_appendc(s, ".");
+			}
+			String tok = e->token.string.len != 0 ? e->token.string : str_lit("var");
+			s = gb_string_append_length(s, tok.text, tok.len);
+			s = gb_string_append_fmt(s, "__%llu", cast(unsigned long long)(++gen->anon_counter));
+			name = make_string(cast(u8 *)s, gb_string_length(s));
+		}
+	}
+	map_set(&gen->entity_names, e, name);
+	return name;
+}
+
+gb_internal bool cb_is_c_calling_conv(ProcCallingConvention cc) {
+	switch (cc) {
+	case ProcCC_CDecl:
+	case ProcCC_StdCall:
+	case ProcCC_FastCall:
+	case ProcCC_Win64:
+	case ProcCC_SysV:
+	case ProcCC_VectorCall:
+		return true;
+	default:
+		return false;
+	}
+}
+
+gb_internal cbAbiArg cb_classify_c_arg(Type *t, bool is_ret) {
+	cbAbiArg a = {};
+	a.type = t;
+	if (t == nullptr || cb_is_zero_sized(t)) {
+		a.kind = cbAbi_Ignore;
+		return a;
+	}
+	i64 sz = type_size_of(t);
+	a.byte_size = sz;
+
+	u32 sc = cb_scalar_cl_type(t);
+	if (sc != CL_VOID) {
+		a.kind = cbAbi_Direct;
+		a.cl_types[0] = sc;
+		a.cl_count = 1;
+		return a;
+	}
+
+	u32 hfa_cl = CL_VOID;
+	isize hfa_n = 0;
+	if (cb_is_hfa(t, &hfa_cl, &hfa_n)) {
+		a.kind = cbAbi_Direct;
+		a.cl_count = hfa_n;
+		for (isize i = 0; i < hfa_n; i++) {
+			a.cl_types[i] = hfa_cl;
+		}
+		return a;
+	}
+
+	if (sz <= 16) {
+		a.kind = cbAbi_PackedInt;
+		if (sz <= 1) {
+			a.cl_types[0] = CL_I8; a.cl_count = 1;
+		} else if (sz <= 2) {
+			a.cl_types[0] = CL_I16; a.cl_count = 1;
+		} else if (sz <= 4) {
+			a.cl_types[0] = CL_I32; a.cl_count = 1;
+		} else if (sz <= 8) {
+			a.cl_types[0] = CL_I64; a.cl_count = 1;
+		} else {
+			a.cl_types[0] = CL_I64;
+			a.cl_types[1] = CL_I64;
+			a.cl_count = 2;
+		}
+		return a;
+	}
+
+	gb_unused(is_ret);
+	a.kind = cbAbi_Indirect;
+	a.cl_types[0] = CL_I64;
+	a.cl_count = 1;
+	return a;
+}
+
+gb_internal cbAbiArg cb_classify_odin_arg(Type *t) {
+	cbAbiArg a = {};
+	a.type = t;
+	if (t == nullptr || cb_is_zero_sized(t)) {
+		a.kind = cbAbi_Ignore;
+		return a;
+	}
+	a.byte_size = type_size_of(t);
+	cbFlatLeaf leaves[CB_MAX_ODIN_DIRECT_LEAVES];
+	isize count = 0;
+	if (cb_try_flatten_type_rec(t, 0, leaves, &count, CB_MAX_ODIN_DIRECT_LEAVES)) {
+		if (count == 0) {
+			a.kind = cbAbi_Ignore;
+			return a;
+		}
+		a.kind = cbAbi_Direct;
+		a.cl_count = count;
+		for (isize i = 0; i < count; i++) {
+			a.cl_types[i] = leaves[i].cl_type;
+		}
+		return a;
+	}
+	a.kind = cbAbi_Indirect;
+	a.cl_types[0] = CL_I64;
+	a.cl_count = 1;
+	return a;
+}
+
+gb_internal cbProcSig *cb_compute_proc_sig(cbGenerator *gen, Type *proc_type, bool is_foreign, bool is_export, bool is_c_vararg) {
+	gb_unused(gen);
+	Type *bt = base_type(proc_type);
+	GB_ASSERT(bt->kind == Type_Proc);
+
+	cbProcSig *ps = permanent_alloc_item<cbProcSig>();
+	ps->odin_cc = bt->Proc.calling_convention;
+	ps->cl_cc = CL_CC_APPLE_AARCH64;
+	ps->is_foreign = is_foreign;
+	ps->is_c_vararg = is_c_vararg || bt->Proc.c_vararg;
+	bool use_c_abi = is_foreign || is_export || cb_is_c_calling_conv(ps->odin_cc);
+	ps->has_context = !use_c_abi && (ps->odin_cc == ProcCC_Odin);
+
+	ClSig *cl_sig = cl_sig_new(ps->cl_cc);
+	ps->cl_sig = cl_sig;
+
+	// Return type classification
+	Type *ret_type = cb_unwrap_single_tuple(bt->Proc.results);
+	if (ret_type != nullptr && !cb_is_zero_sized(ret_type)) {
+		ps->ret = use_c_abi ? cb_classify_c_arg(ret_type, true) : cb_classify_odin_arg(ret_type);
+		if (ps->ret.kind == cbAbi_Indirect) {
+			ps->has_sret = true;
+			cl_sig_add_param(cl_sig, CL_I64, CL_PURPOSE_SRET);
+		} else if (ps->ret.kind == cbAbi_Direct || ps->ret.kind == cbAbi_PackedInt) {
+			for (isize i = 0; i < ps->ret.cl_count; i++) {
+				cl_sig_add_return(cl_sig, ps->ret.cl_types[i]);
+			}
+		}
+	} else {
+		ps->ret.kind = cbAbi_Ignore;
+	}
+
+	// Parameters
+	array_init(&ps->params, permanent_allocator());
+	if (bt->Proc.params != nullptr) {
+		TypeTuple *tup = &bt->Proc.params->Tuple;
+		for (isize i = 0; i < tup->variables.count; i++) {
+			Entity *pe = tup->variables[i];
+			if (ps->is_c_vararg && i + 1 == tup->variables.count) {
+				// Variadic tail is handled dynamically at call sites.
+				break;
+			}
+			cbAbiArg arg = use_c_abi ? cb_classify_c_arg(pe->type, false) : cb_classify_odin_arg(pe->type);
+			array_add(&ps->params, arg);
+			if (arg.kind != cbAbi_Ignore) {
+				for (isize j = 0; j < arg.cl_count; j++) {
+					cl_sig_add_param(cl_sig, arg.cl_types[j], CL_PURPOSE_NORMAL);
+				}
+			}
+		}
+	}
+
+	if (ps->has_context) {
+		cl_sig_add_param(cl_sig, CL_I64, CL_PURPOSE_NORMAL);
+	}
+	return ps;
+}
+
+gb_internal void cb_pack_value_for_abi(cbProcedure *p, cbValue val, cbAbiArg const &arg, Array<ClValue> *out) {
+	if (arg.kind == cbAbi_Ignore) return;
+	if (arg.kind == cbAbi_Indirect) {
+		array_add(out, cb_value_to_ptr(p, val));
+		return;
+	}
+	if (arg.kind == cbAbi_Direct) {
+		if (arg.cl_count == 1) {
+			array_add(out, cb_as_scalar(p, val));
+			return;
+		}
+		if (val.kind == cbVal_Scalars && val.scalars.count == arg.cl_count) {
+			for (isize i = 0; i < arg.cl_count; i++) {
+				array_add(out, val.scalars.vals[i]);
+			}
+			return;
+		}
+		ClValue ptr = cb_value_to_ptr(p, val);
+		cbFlatType ft = cb_flatten_type(arg.type);
+		for (isize i = 0; i < ft.count; i++) {
+			array_add(out, cl_load(p->b, ft.leaves[i].cl_type, ptr, cast(i32)ft.leaves[i].byte_offset, CL_MEM_NORMAL));
+		}
+		return;
+	}
+	if (arg.kind == cbAbi_PackedInt) {
+		ClValue ptr = cb_value_to_ptr(p, val);
+		for (isize i = 0; i < arg.cl_count; i++) {
+			array_add(out, cl_load(p->b, arg.cl_types[i], ptr, cast(i32)(i * 8), CL_MEM_NORMAL));
+		}
+		return;
+	}
+}
+
+gb_internal cbValue cb_unpack_value_from_abi(cbProcedure *p, cbAbiArg const &arg, ClValue const *vals, isize count, ClValue sret_ptr) {
+	if (arg.kind == cbAbi_Ignore) {
+		return cb_empty_value(arg.type);
+	}
+	if (arg.kind == cbAbi_Indirect) {
+		return cb_load_from_ptr(p, sret_ptr, arg.type);
+	}
+	if (arg.kind == cbAbi_Direct) {
+		if (count == 1) {
+			return cb_scalar_value(vals[0], arg.type);
+		}
+		cbValue v = {};
+		v.kind = cbVal_Scalars;
+		v.type = arg.type;
+		v.scalars.count = count;
+		for (isize i = 0; i < count; i++) {
+			v.scalars.vals[i] = vals[i];
+		}
+		return v;
+	}
+	if (arg.kind == cbAbi_PackedInt) {
+		i64 sz = gb_max(1, type_size_of(arg.type));
+		i64 al = gb_max(1, type_align_of(arg.type));
+		ClStackSlot slot = cl_create_stack_slot(p->b, cast(u32)(sz <= 8 ? 8 : 16), cb_align_shift(gb_max(al, 8)));
+		ClValue ptr = cl_stack_addr(p->b, CL_I64, slot, 0);
+		for (isize i = 0; i < count; i++) {
+			cl_store(p->b, vals[i], ptr, cast(i32)(i * 8), CL_MEM_NORMAL);
+		}
+		return cb_load_from_ptr(p, ptr, arg.type);
+	}
+	return cb_empty_value(arg.type);
+}
+
+gb_internal ClFuncId cb_declare_proc(cbGenerator *gen, Entity *e) {
+	if (ClFuncId *found = map_get(&gen->func_ids, e)) {
+		return *found;
+	}
+	GB_ASSERT(e->kind == Entity_Procedure);
+	bool is_foreign = e->Procedure.is_foreign;
+	bool is_export  = e->Procedure.is_export;
+	Type *bt = base_type(e->type);
+	bool is_c_vararg = bt->Proc.c_vararg;
+	if (is_foreign) {
+		cb_add_foreign_library(gen, entity_procedure_cold(e)->foreign_library);
+	}
+	String name = cb_entity_name(gen, e);
+	cbProcSig *sig = cb_compute_proc_sig(gen, e->type, is_foreign, is_export, is_c_vararg);
+	map_set(&gen->proc_sigs, e, sig);
+
+	u32 linkage = CL_LINKAGE_LOCAL;
+	if (is_foreign) {
+		linkage = CL_LINKAGE_IMPORT;
+	} else if (is_export) {
+		linkage = CL_LINKAGE_EXPORT;
+	}
+	char *cname = alloc_cstring(temporary_allocator(), name);
+	char *err = nullptr;
+	ClFuncId fid = cl_declare_func(gen->mod, cname, linkage, sig->cl_sig, &err);
+	if (fid == CL_INVALID_ID) {
+		cb_report_error("cl_declare_func failed", err);
+		gen->had_error = true;
+	}
+	map_set(&gen->func_ids, e, fid);
+	if (!is_foreign) {
+		cb_queue_proc(gen, e);
+	}
+	return fid;
+}
+
+gb_internal ClDataId cb_declare_global(cbGenerator *gen, Entity *e) {
+	if (ClDataId *found = map_get(&gen->data_ids, e)) {
+		return *found;
+	}
+	GB_ASSERT(e->kind == Entity_Variable);
+	EntityVariableCold const *cold = entity_variable_cold(e);
+	if (e->Variable.is_foreign) {
+		cb_add_foreign_library(gen, cold->foreign_library);
+	}
+	String name = cb_entity_name(gen, e);
+	bool writable = !(e->flags & EntityFlag_Value) && !e->Variable.is_rodata;
+	bool tls = cold->thread_local_model.len != 0;
+	u32 linkage = e->Variable.is_foreign ? CL_LINKAGE_IMPORT : (e->Variable.is_export ? CL_LINKAGE_EXPORT : CL_LINKAGE_LOCAL);
+	char *cname = alloc_cstring(temporary_allocator(), name);
+	char *err = nullptr;
+	ClDataId did = cl_declare_data(gen->mod, cname, linkage, writable, tls, &err);
+	if (did == CL_INVALID_ID) {
+		cb_report_error("cl_declare_data failed", err);
+		gen->had_error = true;
+	}
+	map_set(&gen->data_ids, e, did);
+	return did;
+}
+
+gb_internal ClFuncRef cb_import_proc(cbProcedure *p, Entity *e) {
+	if (ClFuncRef *found = map_get(&p->func_refs, e)) {
+		return *found;
+	}
+	ClFuncId fid = cb_declare_proc(p->gen, e);
+	ClFuncRef fref = cl_import_func(p->gen->mod, p->func, fid);
+	map_set(&p->func_refs, e, fref);
+	return fref;
+}
+
+gb_internal ClGlobalValue cb_import_global(cbProcedure *p, Entity *e) {
+	if (ClGlobalValue *found = map_get(&p->data_refs, e)) {
+		return *found;
+	}
+	ClDataId did = cb_declare_global(p->gen, e);
+	ClGlobalValue gv = cl_import_data(p->gen->mod, p->func, did);
+	map_set(&p->data_refs, e, gv);
+	return gv;
+}
+
+gb_internal void cb_queue_proc(cbGenerator *gen, Entity *e) {
+	if (e == nullptr || e->kind != Entity_Procedure) return;
+	if (e->Procedure.is_foreign) return;
+	if (ptr_set_update(&gen->queued_procs, e)) return;
+	array_add(&gen->proc_queue, e);
+}
