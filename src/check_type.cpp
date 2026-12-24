@@ -4579,6 +4579,7 @@ gb_internal bool check_procedure_type(CheckerContext *ctx, Type *type, Ast *proc
 
 		isize cap_count = pt->captures.count;
 		auto shadows = slice_make<Entity *>(permanent_allocator(), cap_count);
+		isize valid_count = 0;
 		for (isize i = 0; i < cap_count; i++) {
 			Ast *entry = pt->captures[i];
 			bool by_ref = false;
@@ -4609,29 +4610,31 @@ gb_internal bool check_procedure_type(CheckerContext *ctx, Type *type, Ast *proc
 			// a body-local shadow entity masks the outer variable inside the lambda. Body references
 			// resolve to this shadow (which belongs to the lambda's own decl), so the capture restriction is
 			// never triggered; codegen turns reads/writes into env-struct accesses via field_index.
-			Entity *shadow = alloc_entity_variable(c->scope, ident->Ident.token, outer->type, EntityState_Resolved);
+			Type *cap_type = outer->type ? outer->type : t_invalid;
+			Entity *shadow = alloc_entity_variable(c->scope, ident->Ident.token, cap_type, EntityState_Resolved);
 			shadow->flags |= EntityFlag_Captured;
 			if (by_ref) {
 				shadow->flags |= EntityFlag_CaptureByRef;
 			}
 			shadow->aliased_of = outer;
-			shadow->Variable.field_index = cast(i32)i;
+			shadow->Variable.field_index = cast(i32)valid_count;
 			shadow->parent_proc_decl = c->decl;
 			add_entity(c, c->scope, ident, shadow);
-			shadows[i] = shadow;
+			shadows[valid_count++] = shadow;
 		}
+		shadows.count = valid_count;
 		type->Proc.captures = shadows;
 
 		// lay out the captured environment as an anonymous struct: by-value captures store the value
 		// directly, by-reference captures store a pointer to the original. Codegen allocates and fills it.
-		if (cap_count > 0) {
+		if (valid_count > 0) {
 			Type *env = alloc_type_struct();
 			Scope *env_scope = create_scope(c->info, nullptr);
-			env->Struct.fields = permanent_slice_make<Entity *>(cap_count);
-			for (isize i = 0; i < cap_count; i++) {
+			env->Struct.fields = permanent_slice_make<Entity *>(valid_count);
+			for (isize i = 0; i < valid_count; i++) {
 				Entity *shadow = shadows[i];
 				Type *field_type = shadow->type;
-				if (shadow != nullptr && (shadow->flags & EntityFlag_CaptureByRef)) {
+				if (shadow->flags & EntityFlag_CaptureByRef) {
 					field_type = alloc_type_pointer(shadow->type);
 				}
 				env->Struct.fields[i] = alloc_entity_field(env_scope, shadow->token, field_type, false, cast(i32)i, EntityState_Resolved);
