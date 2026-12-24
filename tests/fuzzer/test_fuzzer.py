@@ -1,0 +1,90 @@
+from __future__ import annotations
+
+import tempfile
+import unittest
+from pathlib import Path
+
+from tests.fuzzer.features import generate_program
+from tests.fuzzer.model import Expected, Feature
+from tests.fuzzer.mutate import collect_corpus, generate_mutated_program
+from tests.fuzzer.runner import Outcome, evaluate_program, shrink_source
+
+ODIN_ROOT = Path(__file__).resolve().parents[2]
+COMPILER = ODIN_ROOT / "odin"
+
+
+class FuzzerEndToEndTest(unittest.TestCase):
+    def _eval(self, prog, *, diff_opt: bool = True):
+        with tempfile.TemporaryDirectory(prefix="odin-fuzz-test-") as tmp:
+            return evaluate_program(COMPILER, prog, Path(tmp), timeout=20.0, diff_opt=diff_opt)
+
+    def test_individual_features_valid(self) -> None:
+        cases = (
+            Feature.CORE,
+            Feature.CORE | Feature.LAMBDA,
+            Feature.CORE | Feature.WITH,
+            Feature.CORE | Feature.NO_COPY,
+            Feature.CORE | Feature.ESCAPE,
+            Feature.CORE | Feature.GUARDED_BY,
+        )
+        for feat in cases:
+            for seed in (1, 2, 3):
+                with self.subTest(features=feat, seed=seed):
+                    prog = generate_program(seed=seed, features=feat, sabotage=False)
+                    res = self._eval(prog, diff_opt=True)
+                    self.assertEqual(
+                        res.outcome,
+                        Outcome.PASS,
+                        msg=f"{res.detail}\n---stderr---\n{res.stderr}\n---src---\n{prog.render()}",
+                    )
+
+    def test_combined_all_features_valid(self) -> None:
+        for seed in range(1, 11):
+            with self.subTest(seed=seed):
+                prog = generate_program(seed=seed, features=Feature.ALL, sabotage=False)
+                res = self._eval(prog, diff_opt=True)
+                self.assertEqual(
+                    res.outcome,
+                    Outcome.PASS,
+                    msg=f"{res.detail}\n---stderr---\n{res.stderr}\n---src---\n{prog.render()}",
+                )
+
+    def test_sabotage_diagnostics(self) -> None:
+        for feat in (Feature.WITH, Feature.NO_COPY, Feature.ESCAPE, Feature.GUARDED_BY):
+            for seed in range(1, 5):
+                with self.subTest(feature=feat, seed=seed):
+                    prog = generate_program(seed=seed, features=Feature.CORE | feat, sabotage=True)
+                    self.assertIn(prog.expected, (Expected.ERROR, Expected.WARNING))
+                    res = self._eval(prog, diff_opt=False)
+                    self.assertEqual(
+                        res.outcome,
+                        Outcome.PASS,
+                        msg=f"sabotage={prog.sabotage_kind} {res.detail}\n---stderr---\n{res.stderr}\n---src---\n{prog.render()}",
+                    )
+
+    def test_corpus_mutator_smoke(self) -> None:
+        corpus = collect_corpus(ODIN_ROOT)
+        self.assertGreater(len(corpus), 10)
+        for seed in range(100, 105):
+            with self.subTest(seed=seed):
+                prog = generate_mutated_program(seed, corpus)
+                res = self._eval(prog, diff_opt=False)
+                self.assertIn(
+                    res.outcome,
+                    (Outcome.PASS, Outcome.COMPILER_CRASH, Outcome.COMPILER_TIMEOUT),
+                )
+
+    def test_shrink_source_reduces_synthetic_failure(self) -> None:
+        lines = ["package main", ""]
+        for i in range(36):
+            lines.append(f"dummy_{i} :: proc() {{ _ = {i} }}")
+        lines.append("BOOM_MARKER :: true")
+        lines.append("main :: proc() {}")
+        src = "\n".join(lines) + "\n"
+        shrunk = shrink_source(src, lambda s: "BOOM_MARKER" in s)
+        self.assertIn("BOOM_MARKER", shrunk)
+        self.assertLessEqual(len(shrunk.splitlines()), 6)
+
+
+if __name__ == "__main__":
+    unittest.main()
