@@ -3015,6 +3015,9 @@ namespace lbAbiArm64 {
 		auto args = array_make<lbArgType>(lb_function_type_args_allocator(), arg_count);
 
 		GB_ASSERT(original_type->kind == Type_Proc);
+		if (arg_count == 0) {
+			return args;
+		}
 		auto const &params = original_type->Proc.params->Tuple.variables;
 
 		for (unsigned i = 0, j = 0; i < arg_count; i++, j++) {
@@ -3212,6 +3215,9 @@ namespace lbAbiWasm {
 
 		GB_ASSERT(original_type->kind == Type_Proc);
 		GB_ASSERT(cast(isize)arg_count <= original_type->Proc.param_count);
+		if (arg_count == 0) {
+			return args;
+		}
 		auto const &params = original_type->Proc.params->Tuple.variables;
 
 		for (unsigned i = 0, j = 0; i < arg_count; i++, j++) {
