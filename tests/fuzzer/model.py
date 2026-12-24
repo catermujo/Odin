@@ -131,6 +131,7 @@ class Scope:
         in_with: bool = False,
         in_locked_region: bool = False,
         held_locks: dict[str, str] | None = None,
+        active_locks: dict[str, str] | None = None,
     ) -> None:
         self.parent = parent
         self.syms: list[Sym] = []
@@ -148,6 +149,12 @@ class Scope:
             self.held_locks = dict(parent.held_locks)
         else:
             self.held_locks = {}
+        if active_locks is not None:
+            self.active_locks = dict(active_locks)
+        elif parent is not None:
+            self.active_locks = dict(parent.active_locks)
+        else:
+            self.active_locks = {}
 
     def add(self, sym: Sym) -> Sym:
         self.syms.append(sym)
@@ -163,10 +170,13 @@ class Scope:
         add_lock: tuple[str, str] | None = None,
     ) -> Scope:
         # guarded_by checking is intraprocedural, so lambdas do not inherit
-        # locks held by their enclosing scope.
+        # statically held locks; immediately-invoked lambdas still run on the
+        # caller's thread, so dynamic active_locks stay intact to avoid deadlock.
         locks = {} if in_lambda else dict(self.held_locks)
+        active = dict(self.active_locks)
         if add_lock is not None:
             locks[add_lock[0]] = add_lock[1]
+            active[add_lock[0]] = add_lock[1]
         return Scope(
             parent=self,
             in_lambda=in_lambda,
@@ -174,10 +184,14 @@ class Scope:
             in_with=in_with,
             in_locked_region=in_locked_region,
             held_locks=locks,
+            active_locks=active,
         )
 
     def is_lock_held(self, lock_expr: str) -> str | None:
         return self.held_locks.get(lock_expr)
+
+    def is_lock_active(self, lock_expr: str) -> str | None:
+        return self.active_locks.get(lock_expr)
 
     def _collect_visible(self, out: list[Sym], seen: set[str], globals_only: bool) -> None:
         for sym in reversed(self.syms):

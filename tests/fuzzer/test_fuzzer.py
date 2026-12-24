@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 from tests.fuzzer.features import generate_program
-from tests.fuzzer.model import Expected, Feature
+from tests.fuzzer.model import Expected, Feature, Scope
 from tests.fuzzer.mutate import collect_corpus, generate_mutated_program
 from tests.fuzzer.runner import Outcome, evaluate_program, shrink_source
 
@@ -101,6 +101,30 @@ class FuzzerEndToEndTest(unittest.TestCase):
                         Outcome.PASS,
                         msg=f"sabotage={prog.sabotage_kind} {res.detail}\n---stderr---\n{res.stderr}\n---src---\n{prog.render()}",
                     )
+
+    def test_lambda_preserves_active_locks_no_deadlock(self) -> None:
+        outer = Scope().child(in_locked_region=True, add_lock=("_rw.mu", "exclusive"))
+        inner = outer.child(in_lambda=True)
+        self.assertIsNone(inner.is_lock_held("_rw.mu"))
+        self.assertEqual(inner.is_lock_active("_rw.mu"), "exclusive")
+
+        prog = generate_program(
+            seed=123,
+            features=(
+                Feature.CORE
+                | Feature.LAMBDA
+                | Feature.WITH
+                | Feature.GUARDED_BY
+                | Feature.WHEN_TAGS
+            ),
+            sabotage=False,
+        )
+        res = self._eval(prog, diff_opt=True)
+        self.assertEqual(
+            res.outcome,
+            Outcome.PASS,
+            msg=f"{res.detail}\n---stderr---\n{res.stderr}\n---src---\n{prog.render()}",
+        )
 
     def test_no_copy_lambda_capture_sabotage(self) -> None:
         saw_lambda_by_val = False

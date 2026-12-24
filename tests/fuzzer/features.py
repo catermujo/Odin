@@ -678,14 +678,15 @@ def _gen_escape_stmt(ctx: GenCtx, scope: Scope, indent: int) -> list[str]:
 
 def _gen_guarded_by_stmt(ctx: GenCtx, scope: Scope, indent: int) -> list[str]:
     pad = "\t" * indent
-    # Never re-lock a mutex already held in this scope (no deadlocks).
+    # Never re-lock a mutex already active in this scope or enclosing callers of
+    # immediately-invoked lambdas (no self-deadlocks).
     targets = [
         ("_g_mu", "mutex", "exclusive"),
         ("_st.mu", "mutex", "exclusive"),
         ("_rw.mu", "rw", "exclusive"),
         ("_rw.mu", "rw", "shared"),
     ]
-    free = [t for t in targets if scope.is_lock_held(t[0]) is None]
+    free = [t for t in targets if scope.is_lock_active(t[0]) is None]
     if not free:
         return _gen_core_stmt(ctx, scope, indent)
 
@@ -918,7 +919,7 @@ def _gen_or_return_stmt(ctx: GenCtx, scope: Scope, indent: int) -> list[str]:
         variants.append("chain_with")
     if Feature.WITH in ctx.enabled and Feature.NO_COPY in ctx.enabled:
         variants.append("chain_with_nc")
-    if Feature.GUARDED_BY in ctx.enabled and scope.is_lock_held("_g_mu") is None:
+    if Feature.GUARDED_BY in ctx.enabled and scope.is_lock_active("_g_mu") is None:
         variants.append("chain_guarded")
     if Feature.LAMBDA in ctx.enabled:
         variants.append("lambda_or_return")
@@ -1150,7 +1151,7 @@ def _maybe_inject_sabotage(ctx: GenCtx, scope: Scope, indent: int) -> list[str] 
             ctx.program.expected_substr = "without holding its guard"
             ctx.program.sabotage_kind = "guarded_by:struct_unlocked"
             return [f"{pad}_st.count += 1"]
-        if scope.is_lock_held("_rw.mu") is None:
+        if scope.is_lock_active("_rw.mu") is None:
             ctx.sabotage_done = True
             ctx.program.expected = Expected.WARNING
             ctx.program.expected_substr = "without holding its guard"
