@@ -805,7 +805,19 @@ pub unsafe extern "C" fn cl_stack_store(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cl_iconst(b: *mut ClBuilder, ty: u32, val: i64) -> u32 {
     let cl_ty = map_type(ty).unwrap();
-    unsafe { (*b).as_mut() }.ins().iconst(cl_ty, val).as_u32()
+    let fb = unsafe { (*b).as_mut() };
+    if cl_ty == types::I128 {
+        let vlo = fb.ins().iconst(types::I64, val);
+        let vhi = fb.ins().iconst(types::I64, if val < 0 { -1 } else { 0 });
+        return fb.ins().iconcat(vlo, vhi).as_u32();
+    }
+    let masked = match cl_ty {
+        types::I8 => (val as u8) as i64,
+        types::I16 => (val as u16) as i64,
+        types::I32 => (val as u32) as i64,
+        _ => val,
+    };
+    fb.ins().iconst(cl_ty, masked).as_u32()
 }
 
 #[unsafe(no_mangle)]
@@ -923,7 +935,7 @@ pub unsafe extern "C" fn cl_bitcast(b: *mut ClBuilder, to_ty: u32, x: u32) -> u3
     let ty = map_type(to_ty).unwrap();
     unsafe { (*b).as_mut() }
         .ins()
-        .bitcast(ty, MachMemFlags::new(), Value::from_u32(x))
+        .bitcast(ty, MachMemFlags::new().with_endianness(ir::Endianness::Little), Value::from_u32(x))
         .as_u32()
 }
 
@@ -1076,7 +1088,7 @@ pub unsafe extern "C" fn cl_raw_bitcast(b: *mut ClBuilder, to_ty: u32, x: u32) -
     let ty = map_type(to_ty).unwrap();
     unsafe { (*b).as_mut() }
         .ins()
-        .bitcast(ty, MachMemFlags::new(), Value::from_u32(x))
+        .bitcast(ty, MachMemFlags::new().with_endianness(ir::Endianness::Little), Value::from_u32(x))
         .as_u32()
 }
 

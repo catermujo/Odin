@@ -15,9 +15,26 @@ gb_internal Entity *cb_unwrap_addr_entity(Ast *expr) {
 	return nullptr;
 }
 
+gb_internal bool cb_is_context_root(Ast *expr) {
+	while (expr != nullptr) {
+		if (expr->kind == Ast_ParenExpr) {
+			expr = expr->ParenExpr.expr;
+		} else if (expr->kind == Ast_SelectorExpr) {
+			expr = expr->SelectorExpr.expr;
+		} else if (expr->kind == Ast_IndexExpr) {
+			expr = expr->IndexExpr.expr;
+		} else if (expr->kind == Ast_Implicit && expr->Implicit.kind == Token_context) {
+			return true;
+		} else {
+			break;
+		}
+	}
+	return false;
+}
+
 gb_internal void cb_mark_addr_taken(cbProcedure *p, Ast *expr) {
 	Entity *e = cb_unwrap_addr_entity(expr);
-	if (e != nullptr && e->kind == Entity_Variable && !e->Variable.is_global) {
+	if (e != nullptr && e->kind == Entity_Variable && !e->Variable.is_global && (e->flags & EntityFlag_Static) == 0) {
 		ptr_set_update(&p->addr_taken, e);
 	}
 }
@@ -33,8 +50,12 @@ gb_internal void cb_collect_addr_taken(cbProcedure *p, Ast *node) {
 		break;
 	case Ast_SliceExpr: {
 		Ast *base = unparen_expr(node->SliceExpr.expr);
-		if (base != nullptr && base->tav.type != nullptr && is_type_array(base_type(base->tav.type))) {
-			cb_mark_addr_taken(p, base);
+		if (base != nullptr && base->tav.type != nullptr) {
+			Type *bt = base_type(base->tav.type);
+			if (is_type_array(bt) || is_type_dynamic_array(bt) || bt->kind == Type_FixedCapacityDynamicArray ||
+			    (bt->kind == Type_Struct && bt->Struct.soa_kind != StructSoa_None)) {
+				cb_mark_addr_taken(p, base);
+			}
 		}
 		cb_collect_addr_taken(p, node->SliceExpr.expr);
 		cb_collect_addr_taken(p, node->SliceExpr.low);
@@ -44,9 +65,13 @@ gb_internal void cb_collect_addr_taken(cbProcedure *p, Ast *node) {
 	case Ast_IndexExpr: {
 		Ast *base = unparen_expr(node->IndexExpr.expr);
 		Ast *idx = node->IndexExpr.index;
-		if (base != nullptr && base->tav.type != nullptr && is_type_array(base_type(base->tav.type))) {
-			// Dynamic index into a local fixed array requires stack memory so pointer arithmetic works.
-			if (idx == nullptr || idx->tav.mode != Addressing_Constant) {
+		if (base != nullptr && base->tav.type != nullptr) {
+			Type *bt = base_type(base->tav.type);
+			if (is_type_array(bt)) {
+				if (idx == nullptr || idx->tav.mode != Addressing_Constant) cb_mark_addr_taken(p, base);
+			} else if (bt->kind == Type_DynamicArray || bt->kind == Type_FixedCapacityDynamicArray ||
+			           bt->kind == Type_Map || bt->kind == Type_EnumeratedArray ||
+			           (bt->kind == Type_Struct && bt->Struct.soa_kind != StructSoa_None)) {
 				cb_mark_addr_taken(p, base);
 			}
 		}
@@ -54,7 +79,28 @@ gb_internal void cb_collect_addr_taken(cbProcedure *p, Ast *node) {
 		cb_collect_addr_taken(p, idx);
 		break;
 	}
+	case Ast_MatrixIndexExpr:
+		cb_mark_addr_taken(p, node->MatrixIndexExpr.expr);
+		cb_collect_addr_taken(p, node->MatrixIndexExpr.expr);
+		cb_collect_addr_taken(p, node->MatrixIndexExpr.row_index);
+		cb_collect_addr_taken(p, node->MatrixIndexExpr.column_index);
+		break;
+	case Ast_TypeSwitchStmt:
+		if (node->TypeSwitchStmt.tag != nullptr && node->TypeSwitchStmt.tag->kind == Ast_AssignStmt) {
+			for (Ast *r : node->TypeSwitchStmt.tag->AssignStmt.rhs) cb_mark_addr_taken(p, r);
+		}
+		cb_collect_addr_taken(p, node->TypeSwitchStmt.tag);
+		cb_collect_addr_taken(p, node->TypeSwitchStmt.body);
+		break;
 	case Ast_RangeStmt: {
+		Ast *rexpr = unparen_expr(node->RangeStmt.expr);
+		if (rexpr != nullptr && rexpr->tav.type != nullptr) {
+			Type *bt = base_type(rexpr->tav.type);
+			if (is_type_array(bt) || bt->kind == Type_DynamicArray || bt->kind == Type_FixedCapacityDynamicArray ||
+			    bt->kind == Type_Map || (bt->kind == Type_Struct && bt->Struct.soa_kind != StructSoa_None)) {
+				cb_mark_addr_taken(p, rexpr);
+			}
+		}
 		for (Ast *v : node->RangeStmt.vals) {
 			if (v != nullptr && v->kind == Ast_UnaryExpr && v->UnaryExpr.op.kind == Token_And) {
 				cb_mark_addr_taken(p, node->RangeStmt.expr);
@@ -93,7 +139,10 @@ gb_internal void cb_collect_addr_taken(cbProcedure *p, Ast *node) {
 		for (Ast *v : node->ValueDecl.values) cb_collect_addr_taken(p, v);
 		break;
 	case Ast_AssignStmt:
-		for (Ast *l : node->AssignStmt.lhs) cb_collect_addr_taken(p, l);
+		for (Ast *l : node->AssignStmt.lhs) {
+			if (cb_is_context_root(l)) p->mutates_context = true;
+			cb_collect_addr_taken(p, l);
+		}
 		for (Ast *r : node->AssignStmt.rhs) cb_collect_addr_taken(p, r);
 		break;
 	case Ast_ReturnStmt:
@@ -106,19 +155,35 @@ gb_internal void cb_collect_addr_taken(cbProcedure *p, Ast *node) {
 		cb_collect_addr_taken(p, node->DeferStmt.stmt);
 		break;
 	case Ast_BinaryExpr:
+		if (node->BinaryExpr.op.kind == Token_in || node->BinaryExpr.op.kind == Token_not_in) {
+			cb_mark_addr_taken(p, node->BinaryExpr.right);
+		}
 		cb_collect_addr_taken(p, node->BinaryExpr.left);
 		cb_collect_addr_taken(p, node->BinaryExpr.right);
 		break;
 	case Ast_ParenExpr:
 		cb_collect_addr_taken(p, node->ParenExpr.expr);
 		break;
-	case Ast_SelectorExpr:
+	case Ast_SelectorExpr: {
+		Ast *base = unparen_expr(node->SelectorExpr.expr);
+		if (base != nullptr && base->tav.type != nullptr) {
+			Type *bt = base_type(base->tav.type);
+			if (bt->kind == Type_DynamicArray || bt->kind == Type_Map) {
+				cb_mark_addr_taken(p, base);
+			}
+		}
 		cb_collect_addr_taken(p, node->SelectorExpr.expr);
 		break;
+	}
 	case Ast_DerefExpr:
 		cb_collect_addr_taken(p, node->DerefExpr.expr);
 		break;
-	case Ast_CallExpr:
+	case Ast_CallExpr: {
+		Ast *pe = unparen_expr(node->CallExpr.proc);
+		Entity *ce = entity_of_node(pe);
+		if (ce != nullptr && ce->kind == Entity_Builtin && ce->Builtin.id == BuiltinProc_raw_data && node->CallExpr.args.count == 1) {
+			cb_mark_addr_taken(p, node->CallExpr.args[0]);
+		}
 		cb_collect_addr_taken(p, node->CallExpr.proc);
 		for (Ast *a : node->CallExpr.args) {
 			if (a != nullptr && a->kind == Ast_FieldValue) {
@@ -128,6 +193,7 @@ gb_internal void cb_collect_addr_taken(cbProcedure *p, Ast *node) {
 			}
 		}
 		break;
+	}
 	case Ast_CompoundLit:
 		for (Ast *e : node->CompoundLit.elems) {
 			if (e != nullptr && e->kind == Ast_FieldValue) {
@@ -149,6 +215,9 @@ gb_internal void cb_collect_addr_taken(cbProcedure *p, Ast *node) {
 	case Ast_OrReturnExpr:
 		cb_collect_addr_taken(p, node->OrReturnExpr.expr);
 		break;
+	case Ast_OrBranchExpr:
+		cb_collect_addr_taken(p, node->OrBranchExpr.expr);
+		break;
 	case Ast_TypeCast:
 		cb_collect_addr_taken(p, node->TypeCast.expr);
 		break;
@@ -168,7 +237,7 @@ gb_internal void cb_collect_addr_taken(cbProcedure *p, Ast *node) {
 	}
 }
 
-gb_internal cbLocal *cb_create_local(cbProcedure *p, Entity *e, Type *t, bool force_slot) {
+gb_internal cbLocal *cb_create_local(cbProcedure *p, Entity *e, Type *t, bool force_slot, bool zero_init) {
 	cbLocal *loc = permanent_alloc_item<cbLocal>();
 	loc->type = t;
 	if (t == nullptr || cb_is_zero_sized(t)) {
@@ -194,6 +263,9 @@ gb_internal cbLocal *cb_create_local(cbProcedure *p, Entity *e, Type *t, bool fo
 	i64 al = gb_max(1, type_align_of(t));
 	loc->kind = cbLocal_Slot;
 	loc->slot = cl_create_stack_slot(p->b, cast(u32)sz, cb_align_shift(al));
+	if (zero_init) {
+		cb_emit_memset_zero(p, cl_stack_addr(p->b, CL_I64, loc->slot, 0), sz, al);
+	}
 	if (e != nullptr) map_set(&p->locals, e, loc);
 	return loc;
 }
@@ -250,6 +322,10 @@ gb_internal isize cb_count_stmts(Ast *node, isize limit) {
 		return 1 + cb_count_stmts(node->RangeStmt.body, limit);
 	case Ast_SwitchStmt:
 		return 1 + cb_count_stmts(node->SwitchStmt.body, limit);
+	case Ast_TypeSwitchStmt:
+		return 1 + cb_count_stmts(node->TypeSwitchStmt.body, limit);
+	case Ast_DeferStmt:
+		return 1 + cb_count_stmts(node->DeferStmt.stmt, limit);
 	case Ast_CaseClause:
 		for (Ast *s : node->CaseClause.stmts) {
 			n += cb_count_stmts(s, limit - n);
@@ -279,6 +355,7 @@ gb_internal isize cb_count_stmts(Ast *node, isize limit) {
 gb_internal bool cb_should_inline(cbProcedure *p, Ast *call_node, Entity *callee) {
 	if (callee == nullptr || callee->kind != Entity_Procedure) return false;
 	if (callee->Procedure.is_foreign) return false;
+	if (entity_has_deferred_procedure(callee)) return false;
 	Type *bt = base_type(callee->type);
 	if (bt->Proc.c_vararg) return false;
 	if (bt->Proc.calling_convention != ProcCC_Odin && bt->Proc.calling_convention != ProcCC_Contextless) {
@@ -310,7 +387,11 @@ gb_internal bool cb_should_inline(cbProcedure *p, Ast *call_node, Entity *callee
 
 	if (build_context.optimization_level >= OptimizationLevel_Minimal && depth < CB_MAX_INLINE_DEPTH_AUTO) {
 		isize sc = cb_count_stmts(decl->proc_lit->ProcLit.body, CB_MAX_AUTO_INLINE_STMTS);
-		return sc <= CB_MAX_AUTO_INLINE_STMTS;
+		if (sc <= CB_MAX_AUTO_INLINE_STMTS && p->inlined_stmts + sc <= 120) {
+			p->inlined_stmts += sc;
+			return true;
+		}
+		return false;
 	}
 	return false;
 }

@@ -2,6 +2,7 @@
 #include "cranelift_type.cpp"
 #include "cranelift_abi.cpp"
 #include "cranelift_const.cpp"
+#include "cranelift_rtti.cpp"
 #include "cranelift_sroa_inline.cpp"
 #include "cranelift_expr.cpp"
 #include "cranelift_stmt.cpp"
@@ -39,6 +40,10 @@ gb_internal bool cb_init_generator(cbGenerator *gen, Checker *c) {
 	map_init(&gen->data_ids);
 	map_init(&gen->proc_sigs);
 	map_init(&gen->entity_names);
+	map_init(&gen->map_cell_info_ids);
+	map_init(&gen->map_info_ids);
+	map_init(&gen->equal_proc_ids);
+	map_init(&gen->hasher_proc_ids);
 	string_map_init(&gen->string_literals);
 	ptr_set_init(&gen->queued_procs, 1024);
 	array_init(&gen->proc_queue, heap_allocator());
@@ -94,13 +99,22 @@ gb_internal bool cb_emit_startup_and_main(cbGenerator *gen, ClFuncId *out_startu
 		cb_emit_memset_zero(&p, ctx_ptr, ctx_sz, 8);
 		p.has_context = true;
 		p.context_ptr = ctx_ptr;
+		p.in_global_init = true;
 
 		for (Entity *ge : gen->nonconst_globals) {
 			DeclInfo *decl = decl_info_of_entity(ge);
 			if (decl == nullptr || decl->init_expr == nullptr) continue;
+			if (gb_get_env("ODIN_CB_TRACE", temporary_allocator()) != nullptr) {
+				gb_printf_err("[cb] startup global: %.*s\n", LIT(ge->token.string));
+			}
 			cbValue v = cb_emit_convert(&p, cb_emit_expr(&p, decl->init_expr, ge->type), ge->type);
 			ClGlobalValue gv = cb_import_global(&p, ge);
 			cb_store_to_ptr(&p, cl_symbol_value(p.b, CL_I64, gv), v, ge->type);
+		}
+		Entity *init_ctx_proc = cb_find_runtime_proc(gen, "__init_context");
+		if (init_ctx_proc != nullptr) {
+			ClFuncRef iref = cb_import_proc(&p, init_ctx_proc);
+			cl_call(p.b, iref, &ctx_ptr, 1, nullptr, 0);
 		}
 		for (Entity *ie : gen->info->init_procedures) {
 			if (ie == nullptr || ie->kind != Entity_Procedure) continue;
@@ -128,6 +142,11 @@ gb_internal bool cb_emit_startup_and_main(cbGenerator *gen, ClFuncId *out_startu
 		p.has_context = true;
 		p.context_ptr = ctx_ptr;
 
+		Entity *init_ctx_proc = cb_find_runtime_proc(gen, "__init_context");
+		if (init_ctx_proc != nullptr) {
+			ClFuncRef iref = cb_import_proc(&p, init_ctx_proc);
+			cl_call(p.b, iref, &ctx_ptr, 1, nullptr, 0);
+		}
 		for (Entity *fe : gen->info->fini_procedures) {
 			if (fe == nullptr || fe->kind != Entity_Procedure) continue;
 			ClFuncRef fref = cb_import_proc(&p, fe);
@@ -160,6 +179,26 @@ gb_internal bool cb_emit_startup_and_main(cbGenerator *gen, ClFuncId *out_startu
 		cl_switch_to_block(b, entry_blk);
 		cl_seal_block(b, entry_blk);
 
+		ClValue argc_val = cl_block_param(b, entry_blk, 0);
+		ClValue argv_val = cl_block_param(b, entry_blk, 1);
+
+		// Populate runtime.args__ = []cstring(argv[:argc]) (union #no_nil { []cstring, []cstring16 })
+		if (gen->args_entity != nullptr) {
+			ClDataId args_did = cb_declare_global(gen, gen->args_entity);
+			ClGlobalValue args_gv = cl_import_data(gen->mod, main_func, args_did);
+			ClValue args_ptr = cl_symbol_value(b, CL_I64, args_gv);
+			cl_store(b, argv_val, args_ptr, 0, CL_MEM_NORMAL);
+			cl_store(b, cl_sextend(b, CL_I64, argc_val), args_ptr, 8, CL_MEM_NORMAL);
+			Type *args_bt = base_type(gen->args_entity->type);
+			if (args_bt != nullptr && args_bt->kind == Type_Union && !is_type_union_maybe_pointer(args_bt)) {
+				i64 ts = union_tag_size(args_bt);
+				if (ts > 0) {
+					i64 toff = align_formula(args_bt->Union.variant_block_size, ts);
+					cl_store(b, cl_iconst(b, cb_int_cl_type(ts), 0), args_ptr, cast(i32)toff, CL_MEM_NORMAL);
+				}
+			}
+		}
+
 		ClFuncRef startup_ref = cl_import_func(gen->mod, main_func, startup_id);
 		cl_call(b, startup_ref, nullptr, 0, nullptr, 0);
 
@@ -172,7 +211,17 @@ gb_internal bool cb_emit_startup_and_main(cbGenerator *gen, ClFuncId *out_startu
 				i64 ctx_sz = t_context != nullptr ? gb_max(1, type_size_of(t_context)) : 128;
 				ClStackSlot ctx_slot = cl_create_stack_slot(b, cast(u32)ctx_sz, 3);
 				ClValue ctx_ptr = cl_stack_addr(b, CL_I64, ctx_slot, 0);
-				cl_emit_small_memset(b, ctx_ptr, 0, cast(u64)gb_min(ctx_sz, 64), 8);
+				if (ctx_sz <= 64) {
+					cl_emit_small_memset(b, ctx_ptr, 0, cast(u64)ctx_sz, 8);
+				} else {
+					cl_call_memset(b, gen->mod, ctx_ptr, cl_iconst(b, CL_I8, 0), cl_iconst(b, CL_I64, ctx_sz), 8);
+				}
+				Entity *init_ctx_proc = cb_find_runtime_proc(gen, "__init_context");
+				if (init_ctx_proc != nullptr) {
+					ClFuncId ic_fid = cb_declare_proc(gen, init_ctx_proc);
+					ClFuncRef ic_ref = cl_import_func(gen->mod, main_func, ic_fid);
+					cl_call(b, ic_ref, &ctx_ptr, 1, nullptr, 0);
+				}
 				cl_call(b, entry_ref, &ctx_ptr, 1, nullptr, 0);
 			} else {
 				cl_call(b, entry_ref, nullptr, 0, nullptr, 0);
@@ -229,11 +278,22 @@ gb_internal bool cb_generate_code(cbGenerator *gen, CodeGenGlobalPlan const &pla
 		cb_add_foreign_library(gen, lib);
 	}
 
+	// Track runtime.type_table & runtime.args__
+	gen->type_table_entity = cb_find_runtime_entity(gen, str_lit("type_table"));
+	gen->args_entity = cb_find_runtime_entity(gen, str_lit("args__"));
+	if (!build_context.no_rtti && gen->type_table_entity != nullptr) {
+		cb_declare_global(gen, gen->type_table_entity);
+	}
+	if (gen->args_entity != nullptr) {
+		cb_define_zero_global(gen, gen->args_entity);
+	}
+
 	// Declare & define globals in deterministic variable_init_order
 	for (DeclInfo *d : gen->info->variable_init_order) {
 		if (d == nullptr) continue;
 		Entity *e = d->entity;
 		if (e == nullptr || e->kind != Entity_Variable) continue;
+		if (e == gen->type_table_entity || e == gen->args_entity) continue;
 		if (e->min_dep_count.load(std::memory_order_relaxed) == 0 && !e->Variable.is_export) {
 			continue;
 		}
@@ -247,6 +307,7 @@ gb_internal bool cb_generate_code(cbGenerator *gen, CodeGenGlobalPlan const &pla
 	// Also emit any other used global variables not in variable_init_order (e.g. uninitialized globals)
 	for (Entity *e : gen->info->entities) {
 		if (e == nullptr || e->kind != Entity_Variable) continue;
+		if (e == gen->type_table_entity || e == gen->args_entity) continue;
 		if (!e->Variable.is_global) continue;
 		if (e->min_dep_count.load(std::memory_order_relaxed) == 0 && !e->Variable.is_export) continue;
 		if (cb_is_zero_sized(e->type)) continue;
@@ -276,15 +337,22 @@ gb_internal bool cb_generate_code(cbGenerator *gen, CodeGenGlobalPlan const &pla
 	// Drain reachable procedure and anonymous proc-literal worklists
 	isize proc_idx = 0;
 	isize anon_idx = 0;
-	while (!gen->had_error && (proc_idx < gen->proc_queue.count || anon_idx < gen->anon_procs.count)) {
-		while (!gen->had_error && proc_idx < gen->proc_queue.count) {
-			Entity *pe = gen->proc_queue[proc_idx++];
-			cb_emit_proc_body(gen, pe);
+	auto drain_queues = [&]() {
+		while (!gen->had_error && (proc_idx < gen->proc_queue.count || anon_idx < gen->anon_procs.count)) {
+			while (!gen->had_error && proc_idx < gen->proc_queue.count) {
+				Entity *pe = gen->proc_queue[proc_idx++];
+				cb_emit_proc_body(gen, pe);
+			}
+			while (!gen->had_error && anon_idx < gen->anon_procs.count) {
+				cbAnonProc ap = gen->anon_procs[anon_idx++];
+				cb_emit_anon_proc_body(gen, ap);
+			}
 		}
-		while (!gen->had_error && anon_idx < gen->anon_procs.count) {
-			cbAnonProc ap = gen->anon_procs[anon_idx++];
-			cb_emit_anon_proc_body(gen, ap);
-		}
+	};
+	drain_queues();
+	if (!gen->had_error) {
+		cb_emit_type_info_data(gen);
+		drain_queues();
 	}
 
 	if (gen->had_error) {

@@ -67,6 +67,8 @@ enum cbAddrKind : u8 {
 	cbAddr_LocalVars,
 	cbAddr_Mem,
 	cbAddr_Swizzle,
+	cbAddr_BitField,
+	cbAddr_SoaElem,
 };
 
 struct cbAddr {
@@ -76,10 +78,16 @@ struct cbAddr {
 	isize      leaf_start;
 	isize      leaf_count;
 	ClValue    ptr;
-	// For cbAddr_Swizzle
+	// For cbAddr_Swizzle & cbAddr_BitField
 	cbAddr    *base;
 	u8         swizzle_count;
 	u8         swizzle_indices[4];
+	i64        bf_bit_offset;
+	i64        bf_bit_size;
+	Type      *bf_backing_type;
+	// For cbAddr_SoaElem
+	ClValue    soa_idx;
+	Type      *soa_struct_type;
 };
 
 enum cbAbiArgKind : u8 {
@@ -110,9 +118,12 @@ struct cbProcSig {
 };
 
 struct cbDefer {
-	Ast   *stmt;
-	isize  scope_depth;
-	isize  inline_depth;
+	Ast    *stmt;
+	isize   scope_depth;
+	isize   inline_depth;
+	Entity *deferred_proc;
+	ClVar   deferred_arg_vars[CB_MAX_ODIN_DIRECT_LEAVES];
+	isize   deferred_arg_count;
 };
 
 struct cbLoopTarget {
@@ -158,6 +169,7 @@ struct cbProcedure {
 
 	bool    has_context;
 	ClValue context_ptr;
+	bool    mutates_context;
 	bool    has_sret;
 	ClValue sret_ptr;
 
@@ -172,6 +184,8 @@ struct cbProcedure {
 	Array<cbInlineFrame> inline_frames;
 	Array<Entity *>      inline_stack;
 	isize                scope_depth;
+	isize                inlined_stmts;
+	bool                 in_global_init;
 
 	// Per-function imported refs cache
 	PtrMap<Entity *, ClFuncRef>     func_refs;
@@ -213,9 +227,18 @@ struct cbGenerator : LinkerData {
 	Array<Entity *>   emitted_globals;
 	Array<Entity *>   nonconst_globals;
 
-	// Well-known data
-	ClDataId type_table_id;
-	bool     has_type_table;
+	// Well-known data & RTTI caches
+	ClDataId                  type_table_id;
+	bool                      has_type_table;
+	Entity                   *type_table_entity;
+	Entity                   *args_entity;
+	ClDataId                 *type_info_ids;
+	isize                     type_info_count;
+	u64                       rodata_counter;
+	PtrMap<Type *, ClDataId>  map_cell_info_ids;
+	PtrMap<Type *, ClDataId>  map_info_ids;
+	PtrMap<Type *, ClFuncId>  equal_proc_ids;
+	PtrMap<Type *, ClFuncId>  hasher_proc_ids;
 };
 
 // Error reporting
@@ -241,6 +264,7 @@ gb_internal cbValue cb_scalar_value(ClValue v, Type *t);
 gb_internal cbValue cb_zero_value(cbProcedure *p, Type *t);
 gb_internal ClValue cb_as_scalar(cbProcedure *p, cbValue v);
 gb_internal ClValue cb_value_to_ptr(cbProcedure *p, cbValue v);
+gb_internal ClValue cb_alloc_temp_ptr(cbProcedure *p, i64 sz, i64 al);
 gb_internal cbValue cb_load_from_ptr(cbProcedure *p, ClValue ptr, Type *t);
 gb_internal void    cb_store_to_ptr(cbProcedure *p, ClValue ptr, cbValue v, Type *dst_type);
 gb_internal cbValue cb_load_addr(cbProcedure *p, cbAddr addr);
@@ -268,9 +292,22 @@ gb_internal cbValue  cb_emit_const_value(cbProcedure *p, ExactValue const &ev, T
 gb_internal bool     cb_try_define_static_global(cbGenerator *gen, Entity *e, Ast *init_expr);
 gb_internal bool     cb_define_zero_global(cbGenerator *gen, Entity *e);
 
+// RTTI, Map_Info, Equal/Hasher & Source_Code_Location (cranelift_rtti.cpp)
+gb_internal Entity  *cb_find_runtime_entity(cbGenerator *gen, String name);
+gb_internal Entity  *cb_find_runtime_proc(cbGenerator *gen, char const *name);
+gb_internal ClDataId cb_intern_rodata_blob(cbGenerator *gen, void const *bytes, i64 len, i64 align, ClDataReloc const *relocs, isize reloc_count, char const *prefix);
+gb_internal ClDataId cb_emit_source_code_location_data(cbGenerator *gen, String proc_name, TokenPos pos);
+gb_internal cbValue  cb_emit_source_code_location(cbProcedure *p, String proc_name, TokenPos pos);
+gb_internal ClFuncId cb_get_equal_proc_id(cbGenerator *gen, Type *type);
+gb_internal ClFuncId cb_get_hasher_proc_id(cbGenerator *gen, Type *type);
+gb_internal ClDataId cb_get_map_cell_info_data(cbGenerator *gen, Type *type);
+gb_internal ClDataId cb_get_map_info_data(cbGenerator *gen, Type *map_type);
+gb_internal void     cb_emit_type_info_data(cbGenerator *gen);
+
 // SROA & Inliner (cranelift_sroa_inline.cpp)
 gb_internal void     cb_collect_addr_taken(cbProcedure *p, Ast *node);
-gb_internal cbLocal *cb_create_local(cbProcedure *p, Entity *e, Type *t, bool force_slot = false);
+gb_internal cbLocal *cb_create_local(cbProcedure *p, Entity *e, Type *t, bool force_slot = false, bool zero_init = true);
+gb_internal cbValue  cb_pack_named_results(cbProcedure *p, Type *ret_type, Array<cbLocal *> const *nres);
 gb_internal cbLocal *cb_lookup_local(cbProcedure *p, Entity *e);
 gb_internal isize    cb_count_stmts(Ast *node, isize limit);
 gb_internal bool     cb_try_inline_call(cbProcedure *p, Ast *call_node, Entity *callee, cbValue *out_val);
@@ -292,6 +329,7 @@ gb_internal void cb_start_block(cbProcedure *p, ClBlock blk);
 gb_internal void cb_emit_jump(cbProcedure *p, ClBlock target);
 gb_internal void cb_emit_brif(cbProcedure *p, ClValue cond, ClBlock then_blk, ClBlock else_blk);
 gb_internal bool cb_curr_block_terminated(cbProcedure *p);
+gb_internal cbLoopTarget *cb_find_loop_target(cbProcedure *p, Ast *label, bool is_continue = false);
 
 // Procedures (cranelift_proc.cpp)
 gb_internal void cb_init_proc(cbProcedure *p, cbGenerator *gen, Entity *e, Type *type, String name, cbProcSig *sig, ClFuncId fid);

@@ -20,11 +20,32 @@ gb_internal void cb_emit_brif(cbProcedure *p, ClValue cond, ClBlock then_blk, Cl
 	p->block_terminated = true;
 }
 
+gb_internal void cb_emit_defer_item(cbProcedure *p, cbDefer const &d) {
+	if (d.deferred_proc != nullptr) {
+		ClFuncRef dref = cb_import_proc(p, d.deferred_proc);
+		cbProcSig *dsig = *map_get(&p->gen->proc_sigs, d.deferred_proc);
+		Array<ClValue> args = {};
+		array_init(&args, temporary_allocator());
+		for (isize k = 0; k < d.deferred_arg_count; k++) {
+			array_add(&args, cl_use_var(p->b, d.deferred_arg_vars[k]));
+		}
+		if (dsig->has_context) {
+			array_add(&args, p->has_context ? p->context_ptr : cl_iconst(p->b, CL_I64, 0));
+		}
+		ClValue raw_res[CB_MAX_ODIN_DIRECT_LEAVES] = {};
+		cl_call(p->b, dref, args.data, cast(size_t)args.count, raw_res, CB_MAX_ODIN_DIRECT_LEAVES);
+		return;
+	}
+	if (d.stmt != nullptr) {
+		cb_emit_stmt(p, d.stmt);
+	}
+}
+
 gb_internal void cb_emit_defers(cbProcedure *p, isize to_defer_depth) {
 	isize saved_count = p->defers.count;
 	for (isize i = saved_count - 1; i >= to_defer_depth; i--) {
 		cbDefer d = p->defers[i];
-		cb_emit_stmt(p, d.stmt);
+		cb_emit_defer_item(p, d);
 	}
 }
 
@@ -32,9 +53,63 @@ gb_internal void cb_pop_defers_to_scope(cbProcedure *p, isize scope_depth) {
 	while (p->defers.count > 0 && p->defers[p->defers.count - 1].scope_depth >= scope_depth) {
 		cbDefer d = array_pop(&p->defers);
 		if (!p->block_terminated) {
-			cb_emit_stmt(p, d.stmt);
+			cb_emit_defer_item(p, d);
 		}
 	}
+}
+
+gb_internal cbValue cb_pack_named_results(cbProcedure *p, Type *ret_type, Array<cbLocal *> const *nres) {
+	if (nres->count == 0 || ret_type == nullptr || cb_is_zero_sized(ret_type)) {
+		return cb_empty_value(ret_type);
+	}
+	if (nres->count == 1) {
+		return cb_load_addr(p, cb_local_to_addr(p, (*nres)[0]));
+	}
+	cbFlatType ft = cb_flatten_type(ret_type);
+	if (ft.ok) {
+		cbValue rv = {};
+		rv.kind = cbVal_Scalars;
+		rv.type = ret_type;
+		rv.scalars.count = ft.count;
+		isize li = 0;
+		for (cbLocal *nl : *nres) {
+			cbValue lv = cb_load_addr(p, cb_local_to_addr(p, nl));
+			if (lv.kind == cbVal_Scalar) {
+				rv.scalars.vals[li++] = lv.scalar;
+			} else if (lv.kind == cbVal_Scalars) {
+				for (isize j = 0; j < lv.scalars.count; j++) rv.scalars.vals[li++] = lv.scalars.vals[j];
+			} else if (lv.kind == cbVal_Addr) {
+				cbFlatType nft = cb_flatten_type(nl->type);
+				for (isize j = 0; j < nft.count; j++) {
+					rv.scalars.vals[li++] = cl_load(p->b, nft.leaves[j].cl_type, lv.addr, cast(i32)nft.leaves[j].byte_offset, CL_MEM_NORMAL);
+				}
+			}
+		}
+		return rv;
+	}
+	// Stack-backed (non-flattened) tuple return, e.g. `(n: i64, err: os.Error)`
+	Type *bt = base_type(ret_type);
+	i64 sz = gb_max(1, type_size_of(ret_type));
+	i64 al = gb_max(1, type_align_of(ret_type));
+	ClStackSlot slot = cl_create_stack_slot(p->b, cast(u32)sz, cb_align_shift(al));
+	ClValue ptr = cl_stack_addr(p->b, CL_I64, slot, 0);
+	cb_emit_memset_zero(p, ptr, sz, al);
+	if (bt != nullptr && bt->kind == Type_Tuple) {
+		i64 off = 0;
+		for (isize i = 0; i < nres->count && i < bt->Tuple.variables.count; i++) {
+			Type *vt = bt->Tuple.variables[i]->type;
+			i64 va = gb_max(1, type_align_of(vt));
+			off = align_formula_isize(off, va);
+			cbValue lv = cb_load_addr(p, cb_local_to_addr(p, (*nres)[i]));
+			cb_store_to_ptr(p, off == 0 ? ptr : cl_iadd(p->b, ptr, cl_iconst(p->b, CL_I64, off)), lv, vt);
+			off += type_size_of(vt);
+		}
+	}
+	cbValue out = {};
+	out.kind = cbVal_Addr;
+	out.type = ret_type;
+	out.addr = ptr;
+	return out;
 }
 
 gb_internal void cb_emit_return_values(cbProcedure *p, cbValue val) {
@@ -146,11 +221,12 @@ gb_internal void cb_unpack_multi_assign_rhs(cbProcedure *p, Slice<Ast *> rhs, Ar
 	}
 }
 
-gb_internal cbLoopTarget *cb_find_loop_target(cbProcedure *p, Ast *label) {
+gb_internal cbLoopTarget *cb_find_loop_target(cbProcedure *p, Ast *label, bool is_continue) {
 	isize min_idx = p->inline_frames.count > 0 ? p->inline_frames[p->inline_frames.count - 1].loop_depth : 0;
 	if (label == nullptr) {
-		if (p->loops.count > min_idx) {
-			return &p->loops[p->loops.count - 1];
+		for (isize i = p->loops.count - 1; i >= min_idx; i--) {
+			if (is_continue && p->loops[i].continue_block == 0) continue;
+			return &p->loops[i];
 		}
 		return nullptr;
 	}
@@ -182,12 +258,34 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 	case Ast_BlockStmt: {
 		p->scope_depth++;
 		isize my_depth = p->scope_depth;
+		bool block_mut_ctx = false;
+		for (Ast *s : stmt->BlockStmt.stmts) {
+			if (s != nullptr && s->kind == Ast_AssignStmt) {
+				for (Ast *l : s->AssignStmt.lhs) {
+					if (cb_is_context_root(l)) { block_mut_ctx = true; break; }
+				}
+			}
+			if (block_mut_ctx) break;
+		}
+		bool has_prev_ctx = p->has_context;
+		ClValue prev_ctx = p->context_ptr;
+		if (block_mut_ctx) {
+			i64 ctx_sz = t_context != nullptr ? gb_max(1, type_size_of(t_context)) : 128;
+			ClStackSlot ctx_slot = cl_create_stack_slot(p->b, cast(u32)ctx_sz, 3);
+			ClValue local_ctx = cl_stack_addr(p->b, CL_I64, ctx_slot, 0);
+			if (p->has_context) cb_emit_memcpy(p, local_ctx, p->context_ptr, ctx_sz, 8, 8);
+			else cb_emit_memset_zero(p, local_ctx, ctx_sz, 8);
+			p->has_context = true;
+			p->context_ptr = local_ctx;
+		}
 		for (Ast *s : stmt->BlockStmt.stmts) {
 			cb_emit_stmt(p, s);
 			if (p->block_terminated) break;
 		}
 		cb_pop_defers_to_scope(p, my_depth);
 		p->scope_depth--;
+		p->has_context = has_prev_ctx;
+		p->context_ptr = prev_ctx;
 		break;
 	}
 
@@ -205,6 +303,29 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 		if (!stmt->ValueDecl.is_mutable) break;
 		Slice<Ast *> names = stmt->ValueDecl.names;
 		Slice<Ast *> vals = stmt->ValueDecl.values;
+		bool is_static_decl = false;
+		for (isize i = 0; i < names.count; i++) {
+			Entity *e = entity_of_node(names[i]);
+			if (e != nullptr && e->kind == Entity_Variable && (e->flags & EntityFlag_Static) != 0) {
+				is_static_decl = true;
+				break;
+			}
+		}
+		if (is_static_decl) {
+			for (isize i = 0; i < names.count; i++) {
+				Ast *nm = names[i];
+				if (nm->kind == Ast_Ident && nm->Ident.token.string == "_") continue;
+				Entity *e = entity_of_node(nm);
+				if (e == nullptr || e->kind != Entity_Variable) continue;
+				if (map_get(&p->gen->data_ids, e) == nullptr) {
+					Ast *v = (i < vals.count) ? vals[i] : nullptr;
+					if (v == nullptr || !cb_try_define_static_global(p->gen, e, v)) {
+						cb_define_zero_global(p->gen, e);
+					}
+				}
+			}
+			break;
+		}
 		Type **lhs_types = gb_alloc_array(temporary_allocator(), Type *, gb_max(1, names.count));
 		for (isize i = 0; i < names.count; i++) {
 			Entity *e = entity_of_node(names[i]);
@@ -226,8 +347,9 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 			if (nm->kind == Ast_Ident && nm->Ident.token.string == "_") continue;
 			Entity *e = entity_of_node(nm);
 			if (e == nullptr || e->kind != Entity_Variable) continue;
-			cbLocal *loc = cb_create_local(p, e, e->type);
-			if (i < rhs_vals.count) {
+			bool is_uninit = (i < vals.count && vals[i] != nullptr && vals[i]->kind == Ast_Uninit);
+			cbLocal *loc = cb_create_local(p, e, e->type, false, !is_uninit);
+			if (i < rhs_vals.count && !is_uninit) {
 				cbValue rv = cb_emit_convert(p, rhs_vals[i], e->type);
 				cb_store_addr(p, cb_local_to_addr(p, loc), rv);
 			}
@@ -240,6 +362,27 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 		Slice<Ast *> lhs = stmt->AssignStmt.lhs;
 		Slice<Ast *> rhs = stmt->AssignStmt.rhs;
 
+		// Special case: map element assignment `m[k] = v` (with ^map auto-deref)
+		if (op == Token_Eq && lhs.count == 1 && lhs[0]->kind == Ast_IndexExpr) {
+			Ast *base_expr = lhs[0]->IndexExpr.expr;
+			Type *bt = base_expr->tav.type != nullptr ? base_type(base_expr->tav.type) : nullptr;
+			bool map_is_ptr = false;
+			if (bt != nullptr && bt->kind == Type_Pointer) {
+				Type *pe = base_type(bt->Pointer.elem);
+				if (pe != nullptr && pe->kind == Type_Map) {
+					bt = pe;
+					map_is_ptr = true;
+				}
+			}
+			if (bt != nullptr && bt->kind == Type_Map) {
+				ClValue mptr = map_is_ptr ? cb_as_scalar(p, cb_emit_expr(p, base_expr)) : cb_addr_to_ptr(p, cb_emit_addr(p, base_expr));
+				cbValue key = cb_emit_expr(p, lhs[0]->IndexExpr.index, bt->Map.key);
+				cbValue val = cb_emit_expr(p, rhs[0], bt->Map.value);
+				cb_emit_map_set(p, mptr, bt, key, val, lhs[0]);
+				break;
+			}
+		}
+
 		if (op == Token_Eq) {
 			// Evaluate ALL RHS values before writing any LHS (handles swaps: a, b = b, a!).
 			Type **lhs_types = gb_alloc_array(temporary_allocator(), Type *, gb_max(1, lhs.count));
@@ -247,6 +390,23 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 			Array<cbValue> rhs_vals = {};
 			array_init(&rhs_vals, temporary_allocator());
 			cb_unpack_multi_assign_rhs(p, rhs, &rhs_vals, lhs.count, lhs_types);
+
+			// Snapshot any address-backed RHS values when assigning multiple destinations
+			// so earlier stores cannot clobber a later RHS (e.g. a.digit, b.digit = b.digit, a.digit).
+			if (lhs.count > 1) {
+				for (isize i = 0; i < rhs_vals.count; i++) {
+					if (rhs_vals[i].kind == cbVal_Addr && rhs_vals[i].type != nullptr) {
+						i64 sz = type_size_of(rhs_vals[i].type);
+						i64 al = gb_max(1, type_align_of(rhs_vals[i].type));
+						if (sz > 0) {
+							ClStackSlot tmp = cl_create_stack_slot(p->b, cast(u32)sz, cb_align_shift(al));
+							ClValue tmp_ptr = cl_stack_addr(p->b, CL_I64, tmp, 0);
+							cb_emit_memcpy(p, tmp_ptr, rhs_vals[i].addr, sz, al, al);
+							rhs_vals[i].addr = tmp_ptr;
+						}
+					}
+				}
+			}
 
 			// Compute all non-blank LHS addresses before storing so aliasing doesn't interfere.
 			Array<cbAddr> lhs_addrs = {};
@@ -264,6 +424,22 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 				cbValue rv = cb_emit_convert(p, rhs_vals[i], lhs_addrs[i].type);
 				cb_store_addr(p, lhs_addrs[i], rv);
 			}
+		} else if (op == Token_CmpAndEq || op == Token_CmpOrEq) {
+			// Short-circuiting compound boolean assignment.
+			cbAddr dst = cb_emit_addr(p, lhs[0]);
+			ClValue lv = cb_ensure_i1_bool(p, cb_as_scalar(p, cb_load_addr(p, dst)), dst.type);
+			ClBlock eval_blk = cl_block_new(p->b);
+			ClBlock done_blk = cl_block_new(p->b);
+			if (op == Token_CmpAndEq) {
+				cb_emit_brif(p, lv, eval_blk, done_blk);
+			} else {
+				cb_emit_brif(p, lv, done_blk, eval_blk);
+			}
+			cb_start_block(p, eval_blk);
+			cbValue rv = cb_emit_convert(p, cb_emit_expr(p, rhs[0], dst.type), dst.type);
+			cb_store_addr(p, dst, rv);
+			cb_emit_jump(p, done_blk);
+			cb_start_block(p, done_blk);
 		} else {
 			// Compound assignment: +=, -=, *=, /=, etc.
 			cbAddr dst = cb_emit_addr(p, lhs[0]);
@@ -396,26 +572,299 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 			cl_def_var(p->b, iv, next_i);
 			cl_def_var(p->b, cnt, cl_iadd(p->b, cl_use_var(p->b, cnt), cl_iconst(p->b, CL_I64, 1)));
 			cb_emit_jump(p, cond_blk);
+		} else if (rexpr->tav.mode == Addressing_Type && is_type_enum(type_deref(rexpr->tav.type))) {
+			Type *et = type_deref(rexpr->tav.type);
+			Type *bet = base_type(et);
+			Entity *v0_ent = (val0 != nullptr && !(val0->kind == Ast_Ident && val0->Ident.token.string == "_")) ? entity_of_node(val0) : nullptr;
+			Entity *v1_ent = (val1 != nullptr && !(val1->kind == Ast_Ident && val1->Ident.token.string == "_")) ? entity_of_node(val1) : nullptr;
+			cbLocal *v0_loc = v0_ent != nullptr ? cb_create_local(p, v0_ent, et) : nullptr;
+			cbLocal *v1_loc = v1_ent != nullptr ? cb_create_local(p, v1_ent, t_int) : nullptr;
+			isize nfields = bet->Enum.fields.count;
+			for (isize i = 0; i < nfields; i++) {
+				isize fi = reverse ? (nfields - 1 - i) : i;
+				Entity *field = bet->Enum.fields[fi];
+				ClBlock iter_next = cl_block_new(p->b);
+				lt.continue_block = iter_next;
+				p->loops[p->loops.count - 1].continue_block = iter_next;
+				if (v0_loc != nullptr) cb_store_addr(p, cb_local_to_addr(p, v0_loc), cb_emit_const_value(p, field->Constant.value, et));
+				if (v1_loc != nullptr) cb_store_addr(p, cb_local_to_addr(p, v1_loc), cb_scalar_value(cl_iconst(p->b, CL_I64, fi), t_int));
+				cb_emit_stmt(p, stmt->RangeStmt.body);
+				if (!p->block_terminated) cb_emit_jump(p, iter_next);
+				cb_start_block(p, iter_next);
+			}
+			cb_emit_jump(p, exit_blk);
 		} else {
-			// Array, slice, or string iteration
+			// Array, slice, dynamic array, fixed-cap dynamic array, bit_set, map, or UTF-8 string iteration
 			Type *bt = base_type(rexpr->tav.type);
-			ClValue data_ptr = 0;
-			ClValue count_val = 0;
+			bool rexpr_is_ptr = (bt != nullptr && bt->kind == Type_Pointer);
+			if (rexpr_is_ptr) {
+				bt = base_type(bt->Pointer.elem);
+			}
+			if (bt != nullptr && bt->kind == Type_Map) {
+				auto map_cell_ptr = [&](ClValue base, Type *elem_t, ClValue idx) -> ClValue {
+					i64 cell_sz = 0, cell_len = 0;
+					i64 elem_sz = type_size_of(elem_t);
+					map_cell_size_and_len(elem_t, &cell_sz, &cell_len);
+					if (cell_sz == cell_len * elem_sz) {
+						return cl_iadd(p->b, base, cl_imul(p->b, idx, cl_iconst(p->b, CL_I64, elem_sz)));
+					}
+					ClValue ci = 0, di = 0;
+					if (is_power_of_two(cell_len)) {
+						u64 log2_len = floor_log2(cast(u64)cell_len);
+						ci = log2_len == 0 ? idx : cl_ushr(p->b, idx, cl_iconst(p->b, CL_I32, cast(i64)log2_len));
+						di = cl_band(p->b, idx, cl_iconst(p->b, CL_I64, cell_len - 1));
+					} else {
+						ci = cl_udiv(p->b, idx, cl_iconst(p->b, CL_I64, cell_len));
+						di = cl_urem(p->b, idx, cl_iconst(p->b, CL_I64, cell_len));
+					}
+					ClValue off = cl_iadd(p->b, cl_imul(p->b, ci, cl_iconst(p->b, CL_I64, cell_sz)),
+					                            cl_imul(p->b, di, cl_iconst(p->b, CL_I64, elem_sz)));
+					return cl_iadd(p->b, base, off);
+				};
+				ClValue mptr = rexpr_is_ptr ? cb_as_scalar(p, cb_emit_expr(p, rexpr)) : cb_addr_to_ptr(p, cb_emit_addr(p, rexpr));
+				ClVar iv = cl_declare_var(p->b, CL_I64);
+				cl_def_var(p->b, iv, cl_iconst(p->b, CL_I64, 0));
+				bool v1_by_ref = false;
+				Entity *k_ent = (val0 != nullptr && !(val0->kind == Ast_Ident && val0->Ident.token.string == "_")) ? entity_of_node(val0) : nullptr;
+				Entity *v_ent = nullptr;
+				if (val1 != nullptr) {
+					if (val1->kind == Ast_UnaryExpr && val1->UnaryExpr.op.kind == Token_And) {
+						v1_by_ref = true;
+						v_ent = entity_of_node(val1->UnaryExpr.expr);
+					} else if (!(val1->kind == Ast_Ident && val1->Ident.token.string == "_")) {
+						v_ent = entity_of_node(val1);
+					}
+				}
+				cbLocal *k_loc = k_ent != nullptr ? cb_create_local(p, k_ent, k_ent->type) : nullptr;
+				cbLocal *v_loc = nullptr;
+				if (v_ent != nullptr) {
+					if (v1_by_ref) {
+						v_loc = permanent_alloc_item<cbLocal>();
+						v_loc->kind = cbLocal_Ref;
+						v_loc->type = v_ent->type;
+						v_loc->vars[0] = cl_declare_var(p->b, CL_I64);
+						cl_def_var(p->b, v_loc->vars[0], cl_iconst(p->b, CL_I64, 0));
+						map_set(&p->locals, v_ent, v_loc);
+					} else {
+						v_loc = cb_create_local(p, v_ent, v_ent->type);
+					}
+				}
+				ClBlock hash_blk = cl_block_new(p->b);
+				cb_emit_jump(p, cond_blk);
+				cb_start_block(p, cond_blk);
+				ClValue cur = cl_use_var(p->b, iv);
+				ClValue raw_data = cl_load(p->b, CL_I64, mptr, 0, CL_MEM_NORMAL);
+				ClValue nz = cl_icmp(p->b, CL_ICC_NE, raw_data, cl_iconst(p->b, CL_I64, 0));
+				ClValue log2_cap = cl_band(p->b, raw_data, cl_iconst(p->b, CL_I64, 63));
+				ClValue cap_val = cl_select(p->b, nz, cl_ishl(p->b, cl_iconst(p->b, CL_I64, 1), log2_cap), cl_iconst(p->b, CL_I64, 0));
+				cb_emit_brif(p, cl_icmp(p->b, CL_ICC_SLT, cur, cap_val), hash_blk, exit_blk);
+
+				cb_start_block(p, hash_blk);
+				ClValue ks = cl_band(p->b, raw_data, cl_iconst(p->b, CL_I64, ~63LL));
+				ClValue vs = map_cell_ptr(ks, bt->Map.key, cap_val);
+				ClValue hs = map_cell_ptr(vs, bt->Map.value, cap_val);
+				ClValue h = cl_load(p->b, CL_I64, cl_iadd(p->b, hs, cl_imul(p->b, cur, cl_iconst(p->b, CL_I64, 8))), 0, CL_MEM_NORMAL);
+				cb_emit_brif(p, cl_icmp(p->b, CL_ICC_UGE, h, cl_iconst(p->b, CL_I64, 2)), body_blk, step_blk);
+
+				cb_start_block(p, body_blk);
+				if (k_loc != nullptr) {
+					ClValue kp = map_cell_ptr(ks, bt->Map.key, cur);
+					cb_store_addr(p, cb_local_to_addr(p, k_loc), cb_load_from_ptr(p, kp, bt->Map.key));
+				}
+				if (v_loc != nullptr) {
+					ClValue vp = map_cell_ptr(vs, bt->Map.value, cur);
+					if (v1_by_ref) cl_def_var(p->b, v_loc->vars[0], vp);
+					else cb_store_addr(p, cb_local_to_addr(p, v_loc), cb_load_from_ptr(p, vp, bt->Map.value));
+				}
+				cb_emit_stmt(p, stmt->RangeStmt.body);
+				if (!p->block_terminated) cb_emit_jump(p, step_blk);
+
+				cb_start_block(p, step_blk);
+				cl_def_var(p->b, iv, cl_iadd(p->b, cur, cl_iconst(p->b, CL_I64, 1)));
+				cb_emit_jump(p, cond_blk);
+			} else if (bt != nullptr && bt->kind == Type_BitSet) {
+				u32 bcl = cb_scalar_cl_type(bt);
+				ClValue sv = cb_as_scalar(p, cb_emit_expr(p, rexpr));
+				ClVar bv = cl_declare_var(p->b, bcl);
+				cl_def_var(p->b, bv, sv);
+				Type *elem_t = bt->BitSet.elem;
+				cbLocal *v0_loc = (val0 != nullptr && entity_of_node(val0) != nullptr) ? cb_create_local(p, entity_of_node(val0), elem_t) : nullptr;
+				cbLocal *v1_loc = (val1 != nullptr && entity_of_node(val1) != nullptr) ? cb_create_local(p, entity_of_node(val1), t_int) : nullptr;
+				ClVar cnt = cl_declare_var(p->b, CL_I64);
+				cl_def_var(p->b, cnt, cl_iconst(p->b, CL_I64, 0));
+				cb_emit_jump(p, cond_blk);
+				cb_start_block(p, cond_blk);
+				ClValue cur = cl_use_var(p->b, bv);
+				cb_emit_brif(p, cl_icmp(p->b, CL_ICC_NE, cur, cl_iconst(p->b, bcl, 0)), body_blk, exit_blk);
+				cb_start_block(p, body_blk);
+				ClValue bit = cl_ctz(p->b, cur);
+				ClValue bit64 = cb_coerce_int(p, bit, cl_value_type(p->b, bit), CL_I64, false);
+				ClValue elem_v = cl_iadd(p->b, bit64, cl_iconst(p->b, CL_I64, bt->BitSet.lower));
+				u32 ecl = cb_scalar_cl_type(elem_t);
+				if (v0_loc != nullptr) cb_store_addr(p, cb_local_to_addr(p, v0_loc), cb_scalar_value(cb_coerce_int(p, elem_v, CL_I64, ecl, cb_is_signed_type(elem_t)), elem_t));
+				if (v1_loc != nullptr) cb_store_addr(p, cb_local_to_addr(p, v1_loc), cb_scalar_value(cl_use_var(p->b, cnt), t_int));
+				cb_emit_stmt(p, stmt->RangeStmt.body);
+				if (!p->block_terminated) cb_emit_jump(p, step_blk);
+				cb_start_block(p, step_blk);
+				cl_def_var(p->b, bv, cl_band(p->b, cur, cl_isub(p->b, cur, cl_iconst(p->b, bcl, 1))));
+				cl_def_var(p->b, cnt, cl_iadd(p->b, cl_use_var(p->b, cnt), cl_iconst(p->b, CL_I64, 1)));
+				cb_emit_jump(p, cond_blk);
+			} else if (rexpr->kind == Ast_CallExpr && rexpr->tav.type != nullptr &&
+			           base_type(rexpr->tav.type)->kind == Type_Tuple &&
+			           base_type(rexpr->tav.type)->Tuple.variables.count >= 2 &&
+			           cb_is_bool_type(base_type(rexpr->tav.type)->Tuple.variables[base_type(rexpr->tav.type)->Tuple.variables.count - 1]->type)) {
+				// Iterator `for a, b in iter_call(...)` where iter_call returns (a, b, ..., ok: bool)
+				Type *tt = base_type(rexpr->tav.type);
+				isize nout = tt->Tuple.variables.count - 1;
+				Array<cbLocal *> out_locs = {};
+				array_init(&out_locs, temporary_allocator());
+				for (isize i = 0; i < nout && i < vals.count; i++) {
+					Ast *vnode = vals[i];
+					Entity *ve = (vnode != nullptr && !(vnode->kind == Ast_Ident && vnode->Ident.token.string == "_")) ? entity_of_node(vnode) : nullptr;
+					array_add(&out_locs, ve != nullptr ? cb_create_local(p, ve, ve->type) : cast(cbLocal *)nullptr);
+				}
+				// step_blk loops straight back to cond_blk so iter_call is invoked each iteration
+				lt.continue_block = cond_blk;
+				p->loops[p->loops.count - 1].continue_block = cond_blk;
+				cb_emit_jump(p, cond_blk);
+				cb_start_block(p, cond_blk);
+				cbValue rv = cb_emit_expr(p, rexpr);
+				Array<cbValue> parts = {};
+				array_init(&parts, temporary_allocator());
+				if (rv.kind == cbVal_Scalars) {
+					isize li = 0;
+					for (isize i = 0; i < tt->Tuple.variables.count; i++) {
+						Type *et = tt->Tuple.variables[i]->type;
+						cbFlatType eft = cb_flatten_type(et);
+						if (eft.count == 0) array_add(&parts, cb_empty_value(et));
+						else if (eft.count == 1) array_add(&parts, cb_scalar_value(rv.scalars.vals[li++], et));
+						else {
+							cbValue sv = {};
+							sv.kind = cbVal_Scalars;
+							sv.type = et;
+							sv.scalars.count = eft.count;
+							for (isize j = 0; j < eft.count; j++) sv.scalars.vals[j] = rv.scalars.vals[li++];
+							array_add(&parts, sv);
+						}
+					}
+				} else if (rv.kind == cbVal_Addr) {
+					i64 off = 0;
+					for (isize i = 0; i < tt->Tuple.variables.count; i++) {
+						Type *et = tt->Tuple.variables[i]->type;
+						i64 ea = gb_max(1, type_align_of(et));
+						off = align_formula_isize(off, ea);
+						array_add(&parts, cb_load_from_ptr(p, off == 0 ? rv.addr : cl_iadd(p->b, rv.addr, cl_iconst(p->b, CL_I64, off)), et));
+						off += type_size_of(et);
+					}
+				}
+				ClValue ok_flag = parts.count > nout ? cb_ensure_i1_bool(p, cb_as_scalar(p, parts[nout]), t_bool) : cl_iconst(p->b, CL_I8, 0);
+				cb_emit_brif(p, ok_flag, body_blk, exit_blk);
+				cb_start_block(p, body_blk);
+				for (isize i = 0; i < out_locs.count && i < parts.count; i++) {
+					if (out_locs[i] != nullptr) cb_store_addr(p, cb_local_to_addr(p, out_locs[i]), parts[i]);
+				}
+				cb_emit_stmt(p, stmt->RangeStmt.body);
+				if (!p->block_terminated) cb_emit_jump(p, cond_blk);
+			} else if (bt != nullptr && bt->kind == Type_Struct && bt->Struct.soa_kind != StructSoa_None) {
+				Type *elem_t = base_type(bt->Struct.soa_elem);
+				isize nf = elem_t->kind == Type_Struct ? elem_t->Struct.fields.count : elem_t->Array.count;
+				ClValue sp = rexpr_is_ptr ? cb_as_scalar(p, cb_emit_expr(p, rexpr)) : cb_addr_to_ptr(p, cb_emit_addr(p, rexpr));
+				ClValue count_val = (bt->Struct.soa_kind == StructSoa_Fixed)
+					? cl_iconst(p->b, CL_I64, bt->Struct.soa_count)
+					: cl_load(p->b, CL_I64, cl_iadd(p->b, sp, cl_iconst(p->b, CL_I64, type_offset_of(bt, nf))), 0, CL_MEM_NORMAL);
+				ClVar iv = cl_declare_var(p->b, CL_I64);
+				cl_def_var(p->b, iv, reverse ? cl_isub(p->b, count_val, cl_iconst(p->b, CL_I64, 1)) : cl_iconst(p->b, CL_I64, 0));
+				Entity *v0_ent = (val0 != nullptr && !(val0->kind == Ast_Ident && val0->Ident.token.string == "_")) ? entity_of_node(val0) : nullptr;
+				Entity *v1_ent = (val1 != nullptr && !(val1->kind == Ast_Ident && val1->Ident.token.string == "_")) ? entity_of_node(val1) : nullptr;
+				cbLocal *v0_loc = v0_ent != nullptr ? cb_create_local(p, v0_ent, v0_ent->type) : nullptr;
+				cbLocal *v1_loc = v1_ent != nullptr ? cb_create_local(p, v1_ent, t_int) : nullptr;
+				cb_emit_jump(p, cond_blk);
+				cb_start_block(p, cond_blk);
+				ClValue cur = cl_use_var(p->b, iv);
+				ClValue cmp = reverse ? cl_icmp(p->b, CL_ICC_SGE, cur, cl_iconst(p->b, CL_I64, 0)) : cl_icmp(p->b, CL_ICC_SLT, cur, count_val);
+				cb_emit_brif(p, cmp, body_blk, exit_blk);
+				cb_start_block(p, body_blk);
+				if (v0_loc != nullptr) {
+					cbAddr ea = {};
+					ea.kind = cbAddr_SoaElem;
+					ea.type = bt->Struct.soa_elem;
+					ea.ptr = sp;
+					ea.soa_idx = cur;
+					ea.soa_struct_type = bt;
+					cb_store_addr(p, cb_local_to_addr(p, v0_loc), cb_load_addr(p, ea));
+				}
+				if (v1_loc != nullptr) cb_store_addr(p, cb_local_to_addr(p, v1_loc), cb_scalar_value(cur, t_int));
+				cb_emit_stmt(p, stmt->RangeStmt.body);
+				if (!p->block_terminated) cb_emit_jump(p, step_blk);
+				cb_start_block(p, step_blk);
+				cl_def_var(p->b, iv, reverse ? cl_isub(p->b, cur, cl_iconst(p->b, CL_I64, 1)) : cl_iadd(p->b, cur, cl_iconst(p->b, CL_I64, 1)));
+				cb_emit_jump(p, cond_blk);
+			} else if (bt != nullptr && bt->kind == Type_Basic && is_type_string(bt) && !is_type_cstring(bt) && !is_type_cstring16(bt)) {
+				cbValue sv = cb_emit_expr(p, rexpr);
+				if (sv.kind == cbVal_Addr) {
+					sv = cb_load_from_ptr(p, sv.addr, default_type(bt));
+				}
+				ClValue sptr = sv.scalars.vals[0];
+				ClValue slen = sv.scalars.vals[1];
+				ClVar offv = cl_declare_var(p->b, CL_I64);
+				cl_def_var(p->b, offv, reverse ? slen : cl_iconst(p->b, CL_I64, 0));
+				cbLocal *v0_loc = (val0 != nullptr && entity_of_node(val0) != nullptr) ? cb_create_local(p, entity_of_node(val0), t_rune) : nullptr;
+				cbLocal *v1_loc = (val1 != nullptr && entity_of_node(val1) != nullptr) ? cb_create_local(p, entity_of_node(val1), t_int) : nullptr;
+				Entity *dec_proc = cb_find_runtime_proc(p->gen, reverse ? "string_decode_last_rune" : "string_decode_rune");
+				ClVar next_off = cl_declare_var(p->b, CL_I64);
+				cl_def_var(p->b, next_off, cl_iconst(p->b, CL_I64, 0));
+				cb_emit_jump(p, cond_blk);
+				cb_start_block(p, cond_blk);
+				ClValue off = cl_use_var(p->b, offv);
+				ClValue has_more = reverse ? cl_icmp(p->b, CL_ICC_SGT, off, cl_iconst(p->b, CL_I64, 0)) : cl_icmp(p->b, CL_ICC_SLT, off, slen);
+				cb_emit_brif(p, has_more, body_blk, exit_blk);
+				cb_start_block(p, body_blk);
+				ClValue r_val = cl_iconst(p->b, CL_I32, 0);
+				ClValue w_val = cl_iconst(p->b, CL_I64, 1);
+				if (dec_proc != nullptr) {
+					ClFuncRef dref = cb_import_proc(p, dec_proc);
+					ClValue sub_ptr = reverse ? sptr : cl_iadd(p->b, sptr, off);
+					ClValue sub_len = reverse ? off : cl_isub(p->b, slen, off);
+					ClValue dargs[2] = {sub_ptr, sub_len};
+					ClValue dres[2] = {};
+					cl_call(p->b, dref, dargs, 2, dres, 2);
+					r_val = dres[0];
+					w_val = dres[1];
+				}
+				ClValue cur_idx = reverse ? cl_isub(p->b, off, w_val) : off;
+				cl_def_var(p->b, next_off, reverse ? cur_idx : cl_iadd(p->b, off, w_val));
+				if (v0_loc != nullptr) cb_store_addr(p, cb_local_to_addr(p, v0_loc), cb_scalar_value(r_val, t_rune));
+				if (v1_loc != nullptr) cb_store_addr(p, cb_local_to_addr(p, v1_loc), cb_scalar_value(cur_idx, t_int));
+				cb_emit_stmt(p, stmt->RangeStmt.body);
+				if (!p->block_terminated) cb_emit_jump(p, step_blk);
+				cb_start_block(p, step_blk);
+				cl_def_var(p->b, offv, cl_use_var(p->b, next_off));
+				cb_emit_jump(p, cond_blk);
+			} else {
+			ClValue data_ptr = cl_iconst(p->b, CL_I64, 0);
+			ClValue count_val = cl_iconst(p->b, CL_I64, 0);
 			Type *elem_t = t_u8;
-			if (bt->kind == Type_Array) {
+			if (bt != nullptr && bt->kind == Type_Array) {
 				elem_t = bt->Array.elem;
-				data_ptr = cb_addr_to_ptr(p, cb_emit_addr(p, rexpr));
+				data_ptr = rexpr_is_ptr ? cb_as_scalar(p, cb_emit_expr(p, rexpr)) : cb_addr_to_ptr(p, cb_emit_addr(p, rexpr));
 				count_val = cl_iconst(p->b, CL_I64, bt->Array.count);
-			} else if (bt->kind == Type_Slice) {
+			} else if (bt != nullptr && bt->kind == Type_Slice) {
 				elem_t = bt->Slice.elem;
 				cbValue sv = cb_emit_expr(p, rexpr);
 				data_ptr = sv.scalars.vals[0];
 				count_val = sv.scalars.vals[1];
-			} else if (bt->kind == Type_Basic && bt->Basic.kind == Basic_string) {
-				elem_t = t_u8;
-				cbValue sv = cb_emit_expr(p, rexpr);
-				data_ptr = sv.scalars.vals[0];
-				count_val = sv.scalars.vals[1];
+			} else if (bt != nullptr && bt->kind == Type_DynamicArray) {
+				elem_t = bt->DynamicArray.elem;
+				ClValue ap = rexpr_is_ptr ? cb_as_scalar(p, cb_emit_expr(p, rexpr)) : cb_addr_to_ptr(p, cb_emit_addr(p, rexpr));
+				data_ptr = cl_load(p->b, CL_I64, ap, 0, CL_MEM_NORMAL);
+				count_val = cl_load(p->b, CL_I64, ap, 8, CL_MEM_NORMAL);
+			} else if (bt != nullptr && bt->kind == Type_FixedCapacityDynamicArray) {
+				elem_t = bt->FixedCapacityDynamicArray.elem;
+				ClValue ap = rexpr_is_ptr ? cb_as_scalar(p, cb_emit_expr(p, rexpr)) : cb_addr_to_ptr(p, cb_emit_addr(p, rexpr));
+				data_ptr = ap;
+				count_val = cl_load(p->b, CL_I64, ap, cast(i32)type_offset_of(bt, 1), CL_MEM_NORMAL);
+			} else {
+				cb_errorf(p->gen, "cranelift: unsupported range expression type kind %d", bt != nullptr ? cast(int)bt->kind : -1);
 			}
 			i64 esz = type_size_of(elem_t);
 			ClVar iv = cl_declare_var(p->b, CL_I64);
@@ -472,6 +921,7 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 			cb_start_block(p, step_blk);
 			cl_def_var(p->b, iv, reverse ? cl_isub(p->b, cur, cl_iconst(p->b, CL_I64, 1)) : cl_iadd(p->b, cur, cl_iconst(p->b, CL_I64, 1)));
 			cb_emit_jump(p, cond_blk);
+			}
 		}
 
 		cb_start_block(p, exit_blk);
@@ -579,10 +1029,13 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 
 		for (isize i = 0; i < nclauses; i++) {
 			cb_start_block(p, case_blks[i]);
+			p->scope_depth++;
+			isize case_depth = p->scope_depth;
 			Slice<Ast *> cstmts = clauses[i]->CaseClause.stmts;
 			bool fell_through = false;
 			for (Ast *cs : cstmts) {
 				if (cs->kind == Ast_BranchStmt && cs->BranchStmt.token.kind == Token_fallthrough) {
+					cb_pop_defers_to_scope(p, case_depth);
 					if (i + 1 < nclauses) {
 						cb_emit_jump(p, case_blks[i + 1]);
 						fell_through = true;
@@ -592,6 +1045,8 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 				cb_emit_stmt(p, cs);
 				if (p->block_terminated) break;
 			}
+			cb_pop_defers_to_scope(p, case_depth);
+			p->scope_depth--;
 			if (!fell_through && !p->block_terminated) {
 				cb_emit_jump(p, exit_blk);
 			}
@@ -604,9 +1059,137 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 		break;
 	}
 
+	case Ast_TypeSwitchStmt: {
+		p->scope_depth++;
+		isize my_depth = p->scope_depth;
+		Ast *tag_stmt = stmt->TypeSwitchStmt.tag;
+		Ast *lhs_node = unparen_expr(tag_stmt->AssignStmt.lhs[0]);
+		Ast *rhs_node = tag_stmt->AssignStmt.rhs[0];
+		bool is_addr = (lhs_node->kind == Ast_UnaryExpr && lhs_node->UnaryExpr.op.kind == Token_And);
+
+		cbValue parent = {};
+		ClValue parent_ptr = 0;
+		if (is_addr && !is_type_pointer(rhs_node->tav.type)) {
+			cbAddr addr = cb_emit_addr(p, rhs_node);
+			parent = cb_load_addr(p, addr);
+			parent_ptr = (addr.kind == cbAddr_Mem) ? addr.ptr : cb_value_to_ptr(p, parent);
+		} else {
+			parent = cb_emit_expr(p, rhs_node);
+			parent_ptr = is_type_pointer(parent.type) ? cb_as_scalar(p, parent) : cb_value_to_ptr(p, parent);
+		}
+		Type *parent_deref = type_deref(parent.type);
+		Type *pbt = base_type(parent_deref);
+		bool is_any = (pbt != nullptr && pbt->kind == Type_Basic && pbt->Basic.kind == Basic_any);
+
+		ClValue tag_val = 0;
+		ClValue data_ptr = parent_ptr;
+		if (is_any) {
+			data_ptr = cl_load(p->b, CL_I64, parent_ptr, 0, CL_MEM_NORMAL);
+			tag_val  = cl_load(p->b, CL_I64, parent_ptr, 8, CL_MEM_NORMAL);
+		} else if (pbt != nullptr && pbt->kind == Type_Union) {
+			cbValue loaded_u = cb_load_from_ptr(p, parent_ptr, parent_deref);
+			tag_val = cb_emit_union_tag_load(p, loaded_u, pbt);
+		}
+
+		Ast *body = stmt->TypeSwitchStmt.body;
+		Slice<Ast *> clauses = body->BlockStmt.stmts;
+		ClBlock exit_blk = cl_block_new(p->b);
+		cbLoopTarget lt = {};
+		lt.label_node = stmt->TypeSwitchStmt.label;
+		lt.label_name = stmt->TypeSwitchStmt.label != nullptr ? stmt->TypeSwitchStmt.label->Ident.token.string : str_lit("");
+		lt.break_block = exit_blk;
+		lt.defer_depth = p->defers.count;
+		lt.inline_depth = p->inline_frames.count;
+		array_add(&p->loops, lt);
+
+		isize nclauses = clauses.count;
+		ClBlock *case_blks = gb_alloc_array(temporary_allocator(), ClBlock, gb_max(1, nclauses));
+		isize default_idx = -1;
+		for (isize i = 0; i < nclauses; i++) {
+			case_blks[i] = cl_block_new(p->b);
+			if (clauses[i]->CaseClause.list.count == 0) default_idx = i;
+		}
+		ClBlock default_blk = default_idx >= 0 ? case_blks[default_idx] : exit_blk;
+
+		for (isize i = 0; i < nclauses; i++) {
+			Ast *cc = clauses[i];
+			if (cc->CaseClause.list.count == 0) continue;
+			for (Ast *te : cc->CaseClause.list) {
+				ClValue match = cl_iconst(p->b, CL_I8, 0);
+				if (te->tav.mode == Addressing_Value && is_type_untyped_nil(te->tav.type)) {
+					match = cl_icmp(p->b, CL_ICC_EQ, tag_val, cl_iconst(p->b, CL_I64, 0));
+				} else {
+					Type *case_t = te->tav.type;
+					if (is_any) {
+						u64 h = type_hash_canonical_type(default_type(case_t));
+						match = cl_icmp(p->b, CL_ICC_EQ, tag_val, cl_iconst(p->b, CL_I64, cast(i64)h));
+					} else if (pbt != nullptr && pbt->kind == Type_Union) {
+						if (is_type_union_maybe_pointer(pbt)) {
+							match = cl_icmp(p->b, CL_ICC_NE, tag_val, cl_iconst(p->b, CL_I64, 0));
+						} else {
+							i64 tidx = union_variant_index_checked(pbt, case_t);
+							match = cl_icmp(p->b, CL_ICC_EQ, tag_val, cl_iconst(p->b, CL_I64, tidx));
+						}
+					}
+				}
+				ClBlock next_chk = cl_block_new(p->b);
+				cb_emit_brif(p, match, case_blks[i], next_chk);
+				cb_start_block(p, next_chk);
+			}
+		}
+		cb_emit_jump(p, default_blk);
+
+		for (isize i = 0; i < nclauses; i++) {
+			cb_start_block(p, case_blks[i]);
+			Ast *cc = clauses[i];
+			Entity *ce = implicit_entity_of_node(cc);
+			if (ce == nullptr) ce = cc->CaseClause.implicit_entity;
+			if (ce != nullptr && ce->kind == Entity_Variable) {
+				bool single_type = (cc->CaseClause.list.count == 1);
+				bool by_ref = (is_addr || (ce->flags & EntityFlag_Value) == 0);
+				if (by_ref && single_type && !is_type_untyped_nil(cc->CaseClause.list[0]->tav.type)) {
+					cbLocal *loc = permanent_alloc_item<cbLocal>();
+					loc->kind = cbLocal_Ref;
+					loc->type = ce->type;
+					loc->vars[0] = cl_declare_var(p->b, CL_I64);
+					cl_def_var(p->b, loc->vars[0], data_ptr);
+					map_set(&p->locals, ce, loc);
+				} else if (by_ref) {
+					cbLocal *loc = permanent_alloc_item<cbLocal>();
+					loc->kind = cbLocal_Ref;
+					loc->type = ce->type;
+					loc->vars[0] = cl_declare_var(p->b, CL_I64);
+					cl_def_var(p->b, loc->vars[0], parent_ptr);
+					map_set(&p->locals, ce, loc);
+				} else if (single_type && !is_type_untyped_nil(cc->CaseClause.list[0]->tav.type)) {
+					cbLocal *loc = cb_create_local(p, ce, ce->type);
+					cb_store_addr(p, cb_local_to_addr(p, loc), cb_load_from_ptr(p, data_ptr, ce->type));
+				} else {
+					cbLocal *loc = cb_create_local(p, ce, ce->type);
+					cb_store_addr(p, cb_local_to_addr(p, loc), cb_load_from_ptr(p, parent_ptr, ce->type));
+				}
+			}
+			p->scope_depth++;
+			isize case_depth = p->scope_depth;
+			for (Ast *cs : cc->CaseClause.stmts) {
+				cb_emit_stmt(p, cs);
+				if (p->block_terminated) break;
+			}
+			cb_pop_defers_to_scope(p, case_depth);
+			p->scope_depth--;
+			if (!p->block_terminated) cb_emit_jump(p, exit_blk);
+		}
+
+		cb_start_block(p, exit_blk);
+		array_pop(&p->loops);
+		cb_pop_defers_to_scope(p, my_depth);
+		p->scope_depth--;
+		break;
+	}
+
 	case Ast_BranchStmt: {
 		TokenKind tk = stmt->BranchStmt.token.kind;
-		cbLoopTarget *lt = cb_find_loop_target(p, stmt->BranchStmt.label);
+		cbLoopTarget *lt = cb_find_loop_target(p, stmt->BranchStmt.label, tk == Token_continue);
 		if (lt == nullptr) {
 			cb_errorf(p->gen, "cranelift: unresolved branch target");
 			return;
@@ -627,23 +1210,7 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 		if (stmt->ReturnStmt.results.count > 0) {
 			ret_val = cb_build_tuple_value(p, stmt->ReturnStmt.results, ret_type);
 		} else if (nres->count > 0) {
-			// Naked return: pack named result locals
-			cbFlatType ft = cb_flatten_type(ret_type);
-			if (nres->count == 1) {
-				ret_val = cb_load_addr(p, cb_local_to_addr(p, (*nres)[0]));
-			} else if (ft.ok) {
-				ret_val.kind = cbVal_Scalars;
-				ret_val.type = ret_type;
-				ret_val.scalars.count = ft.count;
-				isize li = 0;
-				for (cbLocal *nl : *nres) {
-					cbValue lv = cb_load_addr(p, cb_local_to_addr(p, nl));
-					if (lv.kind == cbVal_Scalar) ret_val.scalars.vals[li++] = lv.scalar;
-					else if (lv.kind == cbVal_Scalars) {
-						for (isize j = 0; j < lv.scalars.count; j++) ret_val.scalars.vals[li++] = lv.scalars.vals[j];
-					}
-				}
-			}
+			ret_val = cb_pack_named_results(p, ret_type, nres);
 		}
 
 		if (in_inline) {

@@ -104,6 +104,7 @@ gb_internal u32 cb_scalar_cl_type(Type *t) {
 		case Basic_uintptr:
 		case Basic_rawptr:
 		case Basic_cstring:
+		case Basic_cstring16:
 		case Basic_typeid:
 		case Basic_UntypedRune:
 		case Basic_UntypedInteger:
@@ -178,6 +179,11 @@ gb_internal bool cb_try_flatten_type_rec(Type *t, i64 base_off, cbFlatLeaf *leav
 		case Basic_string:
 			if (*count + 2 > max_leaves) return false;
 			leaves[*count] = {base_off + 0, CL_I64, t_u8_multi_ptr}; (*count)++;
+			leaves[*count] = {base_off + 8, CL_I64, t_int}; (*count)++;
+			return true;
+		case Basic_string16:
+			if (*count + 2 > max_leaves) return false;
+			leaves[*count] = {base_off + 0, CL_I64, t_rawptr}; (*count)++;
 			leaves[*count] = {base_off + 8, CL_I64, t_int}; (*count)++;
 			return true;
 		case Basic_any:
@@ -343,7 +349,7 @@ gb_internal bool cb_is_ptr_like_type(Type *t) {
 	return t->kind == Type_Pointer ||
 	       t->kind == Type_MultiPointer ||
 	       t->kind == Type_Proc ||
-	       (t->kind == Type_Basic && (t->Basic.kind == Basic_rawptr || t->Basic.kind == Basic_cstring || t->Basic.kind == Basic_typeid));
+	       (t->kind == Type_Basic && (t->Basic.kind == Basic_rawptr || t->Basic.kind == Basic_cstring || t->Basic.kind == Basic_cstring16 || t->Basic.kind == Basic_typeid));
 }
 
 gb_internal cbValue cb_empty_value(Type *t) {
@@ -432,9 +438,8 @@ gb_internal cbValue cb_zero_value(cbProcedure *p, Type *t) {
 	}
 	i64 sz = type_size_of(t);
 	i64 al = gb_max(1, type_align_of(t));
-	ClStackSlot slot = cl_create_stack_slot(p->b, cast(u32)sz, cb_align_shift(al));
-	ClValue ptr = cl_stack_addr(p->b, CL_I64, slot, 0);
-	cb_emit_memset_zero(p, ptr, sz, al);
+	ClValue ptr = cb_alloc_temp_ptr(p, sz, al);
+	if (!p->in_global_init) cb_emit_memset_zero(p, ptr, sz, al);
 	cbValue v = {};
 	v.kind = cbVal_Addr;
 	v.type = t;
@@ -481,7 +486,35 @@ gb_internal void cb_store_to_ptr(cbProcedure *p, ClValue ptr, cbValue v, Type *d
 		cb_emit_memcpy(p, ptr, v.addr, sz, al, al);
 		return;
 	}
-	cb_errorf(p->gen, "cranelift: cannot store value kind %d", cast(int)v.kind);
+	gbString ts1 = v.type ? type_to_string(v.type) : gb_string_make(temporary_allocator(), "<null>");
+	gbString ts2 = t ? type_to_string(t) : gb_string_make(temporary_allocator(), "<null>");
+	cb_errorf(p->gen, "cranelift: cannot store value kind %d in %.*s (val_count=%td, src=%s, dst=%s)", cast(int)v.kind, LIT(p->name), v.kind == cbVal_Scalars ? v.scalars.count : -1, ts1, ts2);
+	gb_string_free(ts1);
+	gb_string_free(ts2);
+}
+
+gb_internal ClValue cb_alloc_temp_ptr(cbProcedure *p, i64 sz, i64 al) {
+	if (sz <= 0) sz = 1;
+	if (al <= 0) al = 1;
+	if (p->in_global_init) {
+		gbString name_buf = gb_string_make(temporary_allocator(), ".ginit.");
+		name_buf = gb_string_append_fmt(name_buf, "%llu", cast(unsigned long long)(++p->gen->rodata_counter));
+		char *err = nullptr;
+		ClDataId did = cl_declare_data(p->gen->mod, name_buf, CL_LINKAGE_LOCAL, true, false, &err);
+		if (did == CL_INVALID_ID) {
+			cb_report_error("cl_declare_data(ginit) failed", err);
+			p->gen->had_error = true;
+			return cl_iconst(p->b, CL_I64, 0);
+		}
+		if (!cl_define_data(p->gen->mod, did, nullptr, cast(size_t)sz, true, cast(u64)al, nullptr, nullptr, 0, &err)) {
+			cb_report_error("cl_define_data(ginit) failed", err);
+			p->gen->had_error = true;
+		}
+		ClGlobalValue gv = cl_import_data(p->gen->mod, p->func, did);
+		return cl_symbol_value(p->b, CL_I64, gv);
+	}
+	ClStackSlot slot = cl_create_stack_slot(p->b, cast(u32)sz, cb_align_shift(al));
+	return cl_stack_addr(p->b, CL_I64, slot, 0);
 }
 
 gb_internal ClValue cb_value_to_ptr(cbProcedure *p, cbValue v) {
@@ -489,8 +522,7 @@ gb_internal ClValue cb_value_to_ptr(cbProcedure *p, cbValue v) {
 	i64 sz = v.type != nullptr ? type_size_of(v.type) : 8;
 	i64 al = v.type != nullptr ? gb_max(1, type_align_of(v.type)) : 8;
 	if (sz <= 0) sz = 1;
-	ClStackSlot slot = cl_create_stack_slot(p->b, cast(u32)sz, cb_align_shift(al));
-	ClValue ptr = cl_stack_addr(p->b, CL_I64, slot, 0);
+	ClValue ptr = cb_alloc_temp_ptr(p, sz, al);
 	cb_store_to_ptr(p, ptr, v, v.type);
 	return ptr;
 }
@@ -540,6 +572,42 @@ gb_internal cbValue cb_load_addr(cbProcedure *p, cbAddr addr) {
 	}
 	case cbAddr_Mem:
 		return cb_load_from_ptr(p, addr.ptr, addr.type);
+	case cbAddr_SoaElem: {
+		Type *soa_t = base_type(addr.soa_struct_type);
+		Type *elem_t = base_type(addr.type);
+		i64 sz = gb_max(1, type_size_of(elem_t)), al = gb_max(1, type_align_of(elem_t));
+		ClStackSlot slot = cl_create_stack_slot(p->b, cast(u32)sz, cb_align_shift(al));
+		ClValue tmp_ptr = cl_stack_addr(p->b, CL_I64, slot, 0);
+		cb_emit_memset_zero(p, tmp_ptr, sz, al);
+		isize nfields = (elem_t->kind == Type_Struct) ? elem_t->Struct.fields.count : (elem_t->kind == Type_Array ? elem_t->Array.count : 0);
+		for (isize k = 0; k < nfields; k++) {
+			Type *ft = (elem_t->kind == Type_Struct) ? elem_t->Struct.fields[k]->type : elem_t->Array.elem;
+			i64 eoff = (elem_t->kind == Type_Struct) ? type_offset_of(elem_t, k) : (k * type_size_of(ft));
+			i64 soff = type_offset_of(soa_t, k);
+			ClValue fbase = (soa_t->Struct.soa_kind == StructSoa_Fixed)
+				? (soff == 0 ? addr.ptr : cl_iadd(p->b, addr.ptr, cl_iconst(p->b, CL_I64, soff)))
+				: cl_load(p->b, CL_I64, soff == 0 ? addr.ptr : cl_iadd(p->b, addr.ptr, cl_iconst(p->b, CL_I64, soff)), 0, CL_MEM_NORMAL);
+			ClValue fptr = cl_iadd(p->b, fbase, cl_imul(p->b, addr.soa_idx, cl_iconst(p->b, CL_I64, type_size_of(ft))));
+			cbValue fv = cb_load_from_ptr(p, fptr, ft);
+			cb_store_to_ptr(p, eoff == 0 ? tmp_ptr : cl_iadd(p->b, tmp_ptr, cl_iconst(p->b, CL_I64, eoff)), fv, ft);
+		}
+		return cb_load_from_ptr(p, tmp_ptr, addr.type);
+	}
+	case cbAddr_BitField: {
+		cbValue bv = cb_load_addr(p, *addr.base);
+		u32 back_cl = cb_scalar_cl_type(addr.bf_backing_type);
+		ClValue raw = cb_as_scalar(p, bv);
+		if (addr.bf_bit_offset > 0) raw = cl_ushr(p->b, raw, cl_iconst(p->b, back_cl, addr.bf_bit_offset));
+		u64 mask = (addr.bf_bit_size >= 64) ? ~0ull : ((1ull << addr.bf_bit_size) - 1ull);
+		if (addr.bf_bit_size < 64) raw = cl_band(p->b, raw, cl_iconst(p->b, back_cl, cast(i64)mask));
+		if (cb_is_signed_type(addr.type) && addr.bf_bit_size > 0 && addr.bf_bit_size < 64) {
+			i64 sh = cb_cl_type_size(back_cl) * 8 - addr.bf_bit_size;
+			if (sh > 0) raw = cl_sshr(p->b, cl_ishl(p->b, raw, cl_iconst(p->b, back_cl, sh)), cl_iconst(p->b, back_cl, sh));
+		}
+		u32 fcl = cb_scalar_cl_type(addr.type);
+		if (fcl != CL_VOID) raw = cb_coerce_int(p, raw, back_cl, fcl, cb_is_signed_type(addr.type));
+		return cb_scalar_value(raw, addr.type);
+	}
 	case cbAddr_Swizzle: {
 		cbValue base = cb_load_addr(p, *addr.base);
 		cbValue v = {};
@@ -581,18 +649,23 @@ gb_internal void cb_store_addr(cbProcedure *p, cbAddr addr, cbValue v) {
 			ClValue sv = cb_as_scalar(p, v);
 			if (v.kind == cbVal_Addr && src_cl == CL_VOID) {
 				sv = cl_load(p->b, dst_cl, v.addr, 0, CL_MEM_NORMAL);
-			} else if (src_cl != CL_VOID && src_cl != dst_cl) {
-				if (cb_is_int_type(v.type) && dst_cl != CL_F32 && dst_cl != CL_F64) {
-					sv = cb_coerce_int(p, sv, src_cl, dst_cl, cb_is_signed_type(v.type));
-				} else if (cb_cl_type_size(src_cl) == cb_cl_type_size(dst_cl)) {
-					sv = cl_bitcast(p->b, dst_cl, sv);
-				} else {
-					gbString ts1 = v.type ? type_to_string(v.type) : gb_string_make(temporary_allocator(), "<null>");
-					gbString ts2 = addr.type ? type_to_string(addr.type) : gb_string_make(temporary_allocator(), "<null>");
-					cb_errorf(p->gen, "cranelift: SROA store type mismatch in %.*s: src=%s(cl=%u) dst=%s(cl=%u)", LIT(p->name), ts1, src_cl, ts2, dst_cl);
-					gb_string_free(ts1);
-					gb_string_free(ts2);
-					return;
+			} else {
+				u32 actual_cl = cl_value_type(p->b, sv);
+				if (actual_cl != CL_VOID && actual_cl != dst_cl) {
+					bool s_int = (actual_cl >= CL_I8 && actual_cl <= CL_I128);
+					bool d_int = (dst_cl >= CL_I8 && dst_cl <= CL_I128);
+					if (s_int && d_int) {
+						sv = cb_coerce_int(p, sv, actual_cl, dst_cl, cb_is_signed_type(v.type));
+					} else if (cb_cl_type_size(actual_cl) == cb_cl_type_size(dst_cl)) {
+						sv = cl_raw_bitcast(p->b, dst_cl, sv);
+					} else {
+						gbString ts1 = v.type ? type_to_string(v.type) : gb_string_make(temporary_allocator(), "<null>");
+						gbString ts2 = addr.type ? type_to_string(addr.type) : gb_string_make(temporary_allocator(), "<null>");
+						cb_errorf(p->gen, "cranelift: SROA store type mismatch in %.*s: src=%s(cl=%u) dst=%s(cl=%u)", LIT(p->name), ts1, actual_cl, ts2, dst_cl);
+						gb_string_free(ts1);
+						gb_string_free(ts2);
+						return;
+					}
 				}
 			}
 			cl_def_var(p->b, addr.local->vars[addr.leaf_start], sv);
@@ -600,7 +673,26 @@ gb_internal void cb_store_addr(cbProcedure *p, cbAddr addr, cbValue v) {
 		}
 		if (v.kind == cbVal_Scalars && v.scalars.count == addr.leaf_count) {
 			for (isize i = 0; i < addr.leaf_count; i++) {
-				cl_def_var(p->b, addr.local->vars[addr.leaf_start + i], v.scalars.vals[i]);
+				u32 dst_cl = addr.local->flat.leaves[addr.leaf_start + i].cl_type;
+				ClValue sv = v.scalars.vals[i];
+				u32 actual_cl = cl_value_type(p->b, sv);
+				if (actual_cl != CL_VOID && actual_cl != dst_cl) {
+					bool s_int = (actual_cl >= CL_I8 && actual_cl <= CL_I128);
+					bool d_int = (dst_cl >= CL_I8 && dst_cl <= CL_I128);
+					if (s_int && d_int) {
+						sv = cb_coerce_int(p, sv, actual_cl, dst_cl, false);
+					} else if (cb_cl_type_size(actual_cl) == cb_cl_type_size(dst_cl)) {
+						sv = cl_raw_bitcast(p->b, dst_cl, sv);
+					} else {
+						gbString ts1 = v.type ? type_to_string(v.type) : gb_string_make(temporary_allocator(), "<null>");
+						gbString ts2 = addr.type ? type_to_string(addr.type) : gb_string_make(temporary_allocator(), "<null>");
+						cb_errorf(p->gen, "cranelift: SROA leaf type mismatch in %.*s leaf[%td]: actual_cl=%u dst_cl=%u src=%s dst=%s", LIT(p->name), i, actual_cl, dst_cl, ts1, ts2);
+						gb_string_free(ts1);
+						gb_string_free(ts2);
+						continue;
+					}
+				}
+				cl_def_var(p->b, addr.local->vars[addr.leaf_start + i], sv);
 			}
 			return;
 		}
@@ -620,12 +712,53 @@ gb_internal void cb_store_addr(cbProcedure *p, cbAddr addr, cbValue v) {
 			}
 			return;
 		}
-		cb_errorf(p->gen, "cranelift: mismatched store into SROA local (leaf_count=%td, val_kind=%d)", addr.leaf_count, cast(int)v.kind);
+		gbString ts1 = v.type ? type_to_string(v.type) : gb_string_make(temporary_allocator(), "<null>");
+		gbString ts2 = addr.type ? type_to_string(addr.type) : gb_string_make(temporary_allocator(), "<null>");
+		String inl_name = p->inline_frames.count > 0 && p->inline_frames[p->inline_frames.count - 1].callee ? p->inline_frames[p->inline_frames.count - 1].callee->token.string : str_lit("");
+		cb_errorf(p->gen, "cranelift: mismatched store into SROA local in %.*s [inl=%.*s] (leaf_count=%td, val_kind=%d, val_count=%td, src=%s, dst=%s)", LIT(p->name), LIT(inl_name), addr.leaf_count, cast(int)v.kind, v.kind == cbVal_Scalars ? v.scalars.count : -1, ts1, ts2);
+		gb_string_free(ts1);
+		gb_string_free(ts2);
 		return;
 	}
 	case cbAddr_Mem:
 		cb_store_to_ptr(p, addr.ptr, v, addr.type);
 		return;
+	case cbAddr_SoaElem: {
+		Type *soa_t = base_type(addr.soa_struct_type);
+		Type *elem_t = base_type(addr.type);
+		ClValue src_ptr = cb_value_to_ptr(p, v);
+		isize nfields = (elem_t->kind == Type_Struct) ? elem_t->Struct.fields.count : (elem_t->kind == Type_Array ? elem_t->Array.count : 0);
+		for (isize k = 0; k < nfields; k++) {
+			Type *ft = (elem_t->kind == Type_Struct) ? elem_t->Struct.fields[k]->type : elem_t->Array.elem;
+			i64 eoff = (elem_t->kind == Type_Struct) ? type_offset_of(elem_t, k) : (k * type_size_of(ft));
+			i64 soff = type_offset_of(soa_t, k);
+			ClValue fbase = (soa_t->Struct.soa_kind == StructSoa_Fixed)
+				? (soff == 0 ? addr.ptr : cl_iadd(p->b, addr.ptr, cl_iconst(p->b, CL_I64, soff)))
+				: cl_load(p->b, CL_I64, soff == 0 ? addr.ptr : cl_iadd(p->b, addr.ptr, cl_iconst(p->b, CL_I64, soff)), 0, CL_MEM_NORMAL);
+			ClValue fptr = cl_iadd(p->b, fbase, cl_imul(p->b, addr.soa_idx, cl_iconst(p->b, CL_I64, type_size_of(ft))));
+			cbValue fv = cb_load_from_ptr(p, eoff == 0 ? src_ptr : cl_iadd(p->b, src_ptr, cl_iconst(p->b, CL_I64, eoff)), ft);
+			cb_store_to_ptr(p, fptr, fv, ft);
+		}
+		return;
+	}
+	case cbAddr_BitField: {
+		cbValue bv = cb_load_addr(p, *addr.base);
+		u32 back_cl = cb_scalar_cl_type(addr.bf_backing_type);
+		ClValue old_raw = cb_as_scalar(p, bv);
+		ClValue new_val = cb_as_scalar(p, v);
+		u32 fcl = cl_value_type(p->b, new_val);
+		if (fcl != CL_VOID && fcl != back_cl) {
+			new_val = cb_coerce_int(p, new_val, fcl, back_cl, false);
+		}
+		u64 mask = (addr.bf_bit_size >= 64) ? ~0ull : ((1ull << addr.bf_bit_size) - 1ull);
+		u64 shifted_mask = mask << addr.bf_bit_offset;
+		ClValue cleared = cl_band(p->b, old_raw, cl_iconst(p->b, back_cl, cast(i64)(~shifted_mask)));
+		ClValue masked = (addr.bf_bit_size < 64) ? cl_band(p->b, new_val, cl_iconst(p->b, back_cl, cast(i64)mask)) : new_val;
+		ClValue placed = addr.bf_bit_offset > 0 ? cl_ishl(p->b, masked, cl_iconst(p->b, back_cl, addr.bf_bit_offset)) : masked;
+		ClValue updated = cl_bor(p->b, cleared, placed);
+		cb_store_addr(p, *addr.base, cb_scalar_value(updated, addr.bf_backing_type));
+		return;
+	}
 	case cbAddr_Swizzle: {
 		if (v.kind == cbVal_Scalars && v.scalars.count == addr.swizzle_count) {
 			if (addr.base->kind == cbAddr_LocalVars) {
@@ -657,7 +790,10 @@ gb_internal void cb_store_addr(cbProcedure *p, cbAddr addr, cbValue v) {
 gb_internal ClValue cb_addr_to_ptr(cbProcedure *p, cbAddr addr) {
 	if (addr.kind == cbAddr_Mem) return addr.ptr;
 	if (addr.kind == cbAddr_LocalVars) {
-		cb_errorf(p->gen, "cranelift: internal error: took address of non-address-taken SROA local");
+		gbString ts = addr.type ? type_to_string(addr.type) : gb_string_make(temporary_allocator(), "<null>");
+		String inl_name = p->inline_frames.count > 0 && p->inline_frames[p->inline_frames.count - 1].callee ? p->inline_frames[p->inline_frames.count - 1].callee->token.string : str_lit("");
+		cb_errorf(p->gen, "cranelift: internal error: took address of non-address-taken SROA local in %.*s [inl=%.*s] type=%s", LIT(p->name), LIT(inl_name), ts);
+		gb_string_free(ts);
 		return cl_iconst(p->b, CL_I64, 0);
 	}
 	return cb_value_to_ptr(p, cb_load_addr(p, addr));
@@ -665,6 +801,15 @@ gb_internal ClValue cb_addr_to_ptr(cbProcedure *p, cbAddr addr) {
 
 gb_internal ClValue cb_coerce_int(cbProcedure *p, ClValue v, u32 src_cl, u32 dst_cl, bool is_signed) {
 	if (src_cl == dst_cl) return v;
+	bool s_int = (src_cl >= CL_I8 && src_cl <= CL_I128);
+	bool d_int = (dst_cl >= CL_I8 && dst_cl <= CL_I128);
+	if (!s_int || !d_int) {
+		if (cb_cl_type_size(src_cl) == cb_cl_type_size(dst_cl)) {
+			return cl_raw_bitcast(p->b, dst_cl, v);
+		}
+		cb_errorf(p->gen, "cranelift: invalid int coerce src_cl=%u dst_cl=%u in %.*s", src_cl, dst_cl, LIT(p->name));
+		return v;
+	}
 	i64 ssz = cb_cl_type_size(src_cl);
 	i64 dsz = cb_cl_type_size(dst_cl);
 	if (dsz > ssz) {
