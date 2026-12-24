@@ -300,7 +300,8 @@ struct EscapeAnalysis {
 	EscapeGraph *        graph;
 	i32                  group;       // of the procedures being analysed together, see `EscapeGraph`
 	Array<EscapeReport> *reports;     // kept rather than reported until it is done, see `escape_analyse`
-	bool                 muted;       // the entry point of an executable, which only returns as the program ends
+	bool                 muted;          // escape analysis disabled for this file
+	bool                 is_entry_point; // the entry point of an executable, which only returns as the program ends
 	isize                stmt_visits;
 	bool                 too_large;   // see `escape_too_large` and `escape_analyse`
 	bool                 calls_unknown; // what the calls do, after growing too large with it
@@ -4510,6 +4511,17 @@ gb_internal void escape_report(EscapeAnalysis *ea, Ast *node, String expr_str, E
 	if (ea->muted || (kind != EscapeReport_Return && global_ignore_warnings())) {
 		return;
 	}
+	if (ea->is_entry_point) {
+		switch (kind) {
+		case EscapeReport_Return:
+		case EscapeReport_MayReturn:
+		case EscapeReport_Store:
+		case EscapeReport_CallStore:
+			return;
+		default:
+			break;
+		}
+	}
 	if (!escape_add_unique(&ea->reported, node)) {
 		return;
 	}
@@ -5873,7 +5885,7 @@ gb_internal Slice<EscapeFlow> escape_analyse(EscapeGraph *g, i32 v, Array<Escape
 	    !build_context.no_entry_point &&
 	    build_context.command_kind != Command_test) {
 		Entity *e = pi->decl->entity.load();
-		ea.muted |= e != nullptr && e == global_checker_ptr.load(std::memory_order_relaxed)->info.entry_point;
+		ea.is_entry_point = e != nullptr && e == global_checker_ptr.load(std::memory_order_relaxed)->info.entry_point;
 	}
 
 	ErrorInstantiations prev_instantiations = global_error_context.instantiations;
