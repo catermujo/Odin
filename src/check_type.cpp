@@ -4460,10 +4460,12 @@ gb_internal bool check_procedure_type(CheckerContext *ctx, Type *type, Ast *proc
 		type->Proc.has_named_results = first->token.string != "";
 	}
 
-	bool optional_ok = (pt->tags & ProcTag_optional_ok) != 0;
-	if (optional_ok) {
+	bool has_optional_ok = (pt->tags & ProcTag_optional_ok) != 0;
+	bool optional_ok = has_optional_ok;
+	if (has_optional_ok) {
 		if (result_count < 2) {
 			error(proc_type_node, "A procedure type with the #optional_ok tag requires at least 2 return values, got %td", result_count);
+			optional_ok = false;
 		} else {
 			Entity *last = results->Tuple.variables[result_count-1];
 			if (is_type_polymorphic(last->type)) {
@@ -4476,13 +4478,14 @@ gb_internal bool check_procedure_type(CheckerContext *ctx, Type *type, Ast *proc
 		}
 	}
 	if (pt->tags & ProcTag_optional_allocator_error) {
-		if (optional_ok) {
+		if (has_optional_ok) {
 			error(proc_type_node, "A procedure type cannot have both an #optional_ok tag and #optional_allocator_error");
 		}
-		optional_ok = true;
 		if (result_count < 2) {
 			error(proc_type_node, "A procedure type with the #optional_allocator_error tag requires at least 2 return values, got %td", result_count);
+			optional_ok = false;
 		} else {
+			optional_ok = true;
 			init_mem_allocator(c->checker);
 
 			Type *type = results->Tuple.variables[result_count-1]->type;
