@@ -39,6 +39,9 @@ On macOS, run:
 ./odin test tests/core/normal.odin -file -all-packages -define:ODIN_TEST_SLIM=true
 ```
 
+With `-use-separate-modules`, workers declare types and procedures in parallel across LLVM modules.
+The linker receives objects in stable module order regardless of worker completion order.
+
 Set `ODIN_OBJECT_CACHE=1` to reuse object files in separate-module builds on supported hosts.
 Odin checks the cache after cross-module analysis so an edit to a callee can invalidate its callers.
 A hit skips LLVM optimization and object emission for that module.

@@ -228,6 +228,7 @@ struct lbModule {
 	MPSCQueue<lbProcedure *> procedures_to_generate;
 	Array<Entity *> global_procedures_to_create;
 	Array<Entity *> global_types_to_create;
+	Array<Entity *> procedures_to_import;
 	Array<lbGlobalVariable *> global_variables;
 
 	BlockingMutex generated_procedures_mutex;

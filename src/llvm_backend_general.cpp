@@ -171,6 +171,7 @@ gb_internal WORKER_TASK_PROC(lb_init_module_worker_proc) {
 
 	array_init(&m->global_procedures_to_create, a, 0, 1024);
 	array_init(&m->global_types_to_create, a, 0, 1024);
+	array_init(&m->procedures_to_import, a);
 	array_init(&m->global_variables, a);
 	map_init(&m->debug_values);
 	array_init(&m->debug_type_frames, a);

@@ -2804,7 +2804,25 @@ gb_internal GB_COMPARE_PROC(llvm_global_entity_cmp) {
 
 gb_internal Array<lbModule *> lb_modules_by_cost(lbGenerator *gen);
 
-gb_internal void lb_create_global_procedures_and_types(lbGenerator *gen, CodeGenGlobalPlan const &plan) {
+gb_internal WORKER_TASK_PROC(lb_declare_module_entities) {
+	lbModule *m = cast(lbModule *)data;
+	for (Entity *e : m->global_types_to_create) {
+		(void)lb_type(m, e->type);
+	}
+	for (Entity *e : m->global_procedures_to_create) {
+		(void)lb_create_procedure(m, e);
+	}
+	// Several callers in this module can request the same external procedure.
+	for (Entity *e : m->procedures_to_import) {
+		if (map_get(&m->values, e) == nullptr) {
+			(void)lb_create_procedure(m, e, true);
+		}
+	}
+	array_free(&m->procedures_to_import);
+	return 0;
+}
+
+gb_internal void lb_create_global_procedures_and_types(lbGenerator *gen, CodeGenGlobalPlan const &plan, bool do_threading) {
 	lb_procedure_import_preflight_finished.store(false, std::memory_order_relaxed);
 
 	for (Entity *library : plan.foreign_libraries) {
@@ -2872,23 +2890,27 @@ gb_internal void lb_create_global_procedures_and_types(lbGenerator *gen, CodeGen
 		}
 	}
 
-	gen->modules_in_parallel = true;
-	for (auto const &entry : gen->modules) {
-		lbModule *m = entry.value;
-		for (Entity *e : m->global_types_to_create) {
-			(void)lb_type(m, e->type);
-		}
-
-		for (Entity *e : m->global_procedures_to_create) {
-			(void)lb_create_procedure(m, e);
-		}
-	}
-
+	// One worker owns each LLVM context. Keep the plan's import order within
+	// each module and finish all declarations before any body can use them.
 	for (CodeGenProcedureImport const &import : plan.procedure_imports) {
 		lbModule *requester_module = lb_module_of_entity(gen, import.requester, &gen->default_module);
 		lbModule *procedure_module = lb_module_of_entity(gen, import.procedure, &gen->default_module);
 		if (requester_module != procedure_module) {
-			(void)lb_create_procedure(requester_module, import.procedure, true);
+			array_add(&requester_module->procedures_to_import, import.procedure);
+			requester_module->estimated_cost++;
+		}
+	}
+
+	gen->modules_in_parallel = true;
+	if (do_threading) {
+		for (lbModule *m : lb_modules_by_cost(gen)) {
+			thread_pool_add_task(lb_declare_module_entities, m);
+		}
+		thread_pool_wait();
+		lb_exit_if_worker_failed();
+	} else {
+		for (auto const &entry : gen->modules) {
+			lb_declare_module_entities(entry.value);
 		}
 	}
 
@@ -5548,7 +5570,7 @@ gb_internal bool lb_generate_code(lbGenerator *gen, CodeGenGlobalPlan const &pla
 	}
 
 	TIME_SECTION("LLVM Global Procedures and Types");
-	lb_create_global_procedures_and_types(gen, plan);
+	lb_create_global_procedures_and_types(gen, plan, do_threading);
 
 	TIME_SECTION("LLVM Procedure Generation");
 	lb_generate_procedures(gen, do_threading);
