@@ -764,7 +764,7 @@ gb_internal void write_canonical_parent_prefix(TypeWriter *w, Entity *e) {
 			type_writer_append_fmt(w, CANONICAL_NAME_SEPARATOR "%.*s" CANONICAL_NAME_SEPARATOR, LIT(file_name));
 		}
 	} else {
-		GB_PANIC("TODO(bill): handle entity kind: %d", e->kind);
+		GB_PANIC("TODO(bill): handle entity kind: %d", e->kind.load());
 	}
 
 	type_writer_append(w, e->token.string.text, e->token.string.len);
@@ -915,7 +915,7 @@ write_base_name:
 		break;
 
 	default:
-		GB_PANIC("TODO(bill): entity kind %d", e->kind);
+		GB_PANIC("TODO(bill): entity kind %d", e->kind.load());
 		break;
 	}
 

@@ -8895,7 +8895,7 @@ gb_internal bool check_builtin_procedure(CheckerContext *c, Operand *operand, As
 				operand->type = param->type;
 				break;
 			default:
-				GB_PANIC("Unhandled procedure entity type %d", param->kind);
+				GB_PANIC("Unhandled procedure entity type %d", param->kind.load());
 				break;
 			}
 
@@ -8959,7 +8959,7 @@ gb_internal bool check_builtin_procedure(CheckerContext *c, Operand *operand, As
 				operand->type = param->type;
 				break;
 			default:
-				GB_PANIC("Unhandled procedure entity type %d", param->kind);
+				GB_PANIC("Unhandled procedure entity type %d", param->kind.load());
 				break;
 			}
 

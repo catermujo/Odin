@@ -342,9 +342,10 @@ enum { DEFAULT_SCOPE_CAPACITY = 32 };
 
 
 struct ScopeMapSlot {
-	u32     hash;
-	u32     _pad;
-	Entity *value;
+	u32 hash;
+	u32 _pad;
+	// Read-only scopes have stable keys, but resolving an alias can still replace its value.
+	std::atomic<Entity *> value;
 };
 
 enum { SCOPE_MAP_MIN_CAP = 4 };
@@ -374,7 +375,7 @@ gb_internal Entity *scope_map_insert_for_rehash(
 		if (s->hash == 0) {
 			keys[pos] = key;
 			s->hash   = hash;
-			s->value  = value;
+			s->value.store(value, std::memory_order_release);
 			return nullptr;
 		}
 
@@ -387,7 +388,7 @@ gb_internal Entity *scope_map_insert_for_rehash(
 
 			keys[pos] = key;
 			s->hash   = hash;
-			s->value  = value;
+			s->value.store(value, std::memory_order_release);
 
 			hash  = tmp_hash;
 			value = tmp_value;
@@ -463,14 +464,14 @@ gb_internal Entity *scope_map_insert(ScopeMap *m, InternedString key, u32 hash, 
 		if (s->hash == 0) {
 			m->keys[pos] = key;
 			s->hash  = hash;
-			s->value = value;
+			s->value.store(value, std::memory_order_release);
 			m->count += 1;
 			return nullptr;
 		}
 
 		if (s->hash == hash && m->keys[pos] == key) {
 			Entity *old = s->value;
-			s->value = value;
+			s->value.store(value, std::memory_order_release);
 			return old;
 		}
 
@@ -483,7 +484,7 @@ gb_internal Entity *scope_map_insert(ScopeMap *m, InternedString key, u32 hash, 
 
 			m->keys[pos] = key;
 			s->hash      = hash;
-			s->value     = value;
+			s->value.store(value, std::memory_order_release);
 
 			key   = tmp_key;
 			hash  = tmp_hash;
@@ -515,7 +516,7 @@ gb_internal Entity *scope_map_get(ScopeMap *m, InternedString key, u32 hash) {
 			return nullptr;
 		}
 		if (curr_hash == hash && m->keys[pos] == key) {
-			return s->value;
+			return s->value.load(std::memory_order_acquire);
 		}
 
 		dist += 1;
@@ -530,7 +531,7 @@ gb_internal void scope_map_replace(ScopeMap *m, InternedString key, u32 hash, En
 		ScopeMapSlot *s = &m->slots[pos];
 		GB_ASSERT(s->hash != 0);
 		if (s->hash == hash && m->keys[pos] == key) {
-			s->value = value;
+			s->value.store(value, std::memory_order_release);
 			return;
 		}
 	}
