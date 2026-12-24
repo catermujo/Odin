@@ -910,6 +910,50 @@ gb_internal cbValue cb_emit_convert(cbProcedure *p, cbValue val, Type *dst_type)
 		}
 	}
 
+	// SIMD vector -> SIMD vector numeric conversion (cast)
+	if (dst_t->kind == Type_SimdVector && src_t != nullptr && src_t->kind == Type_SimdVector) {
+		Type *se = src_t->SimdVector.elem;
+		Type *de = dst_t->SimdVector.elem;
+		i64 scount = src_t->SimdVector.count;
+		i64 dcount = dst_t->SimdVector.count;
+		u32 svcl = cb_scalar_cl_type(src_t);
+		u32 dvcl = cb_scalar_cl_type(dst_t);
+		bool s_is_f = cb_is_float_type(se);
+		bool d_is_f = cb_is_float_type(de);
+		bool s_sig = cb_is_signed_type(se);
+		bool d_sig = cb_is_signed_type(de);
+		i64 s_esz = type_size_of(se);
+		i64 d_esz = type_size_of(de);
+		if (svcl != CL_VOID && dvcl != CL_VOID && scount == dcount && s_esz == d_esz) {
+			ClValue sv = cb_as_scalar(p, val);
+			if (svcl == dvcl) return cb_scalar_value(sv, dst_type);
+			if (!s_is_f && !d_is_f) {
+				// Same-width int <-> int vector (e.g. i32x4 <-> u32x4): bitcast
+				return cb_scalar_value(cl_raw_bitcast(p->b, dvcl, sv), dst_type);
+			}
+			if (s_is_f && !d_is_f && (s_esz == 4 || s_esz == 8)) {
+				ClValue out = d_sig ? cl_fcvt_to_sint_sat(p->b, dvcl, sv) : cl_fcvt_to_uint_sat(p->b, dvcl, sv);
+				return cb_scalar_value(out, dst_type);
+			}
+			if (!s_is_f && d_is_f && (s_esz == 4 || s_esz == 8)) {
+				ClValue out = s_sig ? cl_fcvt_from_sint(p->b, dvcl, sv) : cl_fcvt_from_uint(p->b, dvcl, sv);
+				return cb_scalar_value(out, dst_type);
+			}
+		}
+		// General lane-wise conversion fallback (handles widening/narrowing & >128-bit)
+		ClValue sptr = cb_value_to_ptr(p, val);
+		i64 dsz = gb_max(1, type_size_of(dst_t));
+		i64 dal = gb_max(1, type_align_of(dst_t));
+		ClValue dptr = cb_alloc_temp_ptr(p, dsz, dal);
+		i64 n = scount < dcount ? scount : dcount;
+		for (i64 i = 0; i < n; i++) {
+			cbValue lv = cb_load_from_ptr(p, i == 0 ? sptr : cl_iadd(p->b, sptr, cl_iconst(p->b, CL_I64, i * s_esz)), se);
+			cbValue cv = cb_emit_convert(p, lv, de);
+			cb_store_to_ptr(p, i == 0 ? dptr : cl_iadd(p->b, dptr, cl_iconst(p->b, CL_I64, i * d_esz)), cv, de);
+		}
+		return cb_load_from_ptr(p, dptr, dst_type);
+	}
+
 	u32 s_cl = cb_scalar_cl_type(src_t);
 	u32 d_cl = cb_scalar_cl_type(dst_t);
 
@@ -1090,7 +1134,23 @@ gb_internal void cb_emit_bounds_check(cbProcedure *p, ClValue idx, ClValue len, 
 	cb_start_block(p, ok_blk);
 }
 
+gb_internal cbAddr cb_emit_addr_inner(cbProcedure *p, Ast *expr);
+
 gb_internal cbAddr cb_emit_addr(cbProcedure *p, Ast *expr) {
+	if (expr != nullptr && (expr->state_flags & StateFlag_SelectorCallExpr)) {
+		if (cbAddr *cached = map_get(&p->selector_addr_cache, expr)) {
+			cbAddr out = *cached;
+			map_remove(&p->selector_addr_cache, expr);
+			return out;
+		}
+		cbAddr out = cb_emit_addr_inner(p, expr);
+		map_set(&p->selector_addr_cache, expr, out);
+		return out;
+	}
+	return cb_emit_addr_inner(p, expr);
+}
+
+gb_internal cbAddr cb_emit_addr_inner(cbProcedure *p, Ast *expr) {
 	cbAddr bad = {};
 	if (expr == nullptr) return bad;
 	switch (expr->kind) {
@@ -1190,10 +1250,15 @@ gb_internal cbAddr cb_emit_addr(cbProcedure *p, Ast *expr) {
 		cbAddr base_addr = {};
 		if (bt->kind == Type_Pointer) {
 			cbValue pv = cb_emit_expr(p, base_expr);
+			Type *deref_t = bt->Pointer.elem;
+			if (deref_t != nullptr && deref_t->kind == Type_Named && deref_t->Named.type_name->TypeName.objc_ivar != nullptr) {
+				pv = cb_handle_objc_ivar_for_ptr(p, pv);
+				deref_t = type_deref(pv.type);
+			}
 			base_addr.kind = cbAddr_Mem;
-			base_addr.type = bt->Pointer.elem;
+			base_addr.type = deref_t;
 			base_addr.ptr = cb_as_scalar(p, pv);
-			bt = base_type(bt->Pointer.elem);
+			bt = base_type(deref_t);
 		} else {
 			base_addr = cb_emit_addr(p, base_expr);
 		}
@@ -2683,12 +2748,108 @@ gb_internal cbValue cb_emit_builtin_call(cbProcedure *p, Ast *call_node, Builtin
 			return cb_scalar_value(cl_icmp(p->b, icc, a, b), res_t);
 		}
 		break;
+	case BuiltinProc___entry_point: {
+		Entity *ep = p->gen->info->entry_point;
+		if (ep != nullptr && ep->kind == Entity_Procedure) {
+			ClFuncRef ep_ref = cb_import_proc(p, ep);
+			cbProcSig *esig = *map_get(&p->gen->proc_sigs, ep);
+			if (esig->has_context) {
+				ClValue cptr = p->has_context ? p->context_ptr : cl_iconst(p->b, CL_I64, 0);
+				cl_call(p->b, ep_ref, &cptr, 1, nullptr, 0);
+			} else {
+				cl_call(p->b, ep_ref, nullptr, 0, nullptr, 0);
+			}
+		}
+		return cb_empty_value(res_t);
+	}
 	case BuiltinProc_simd_select:
 		if (args.count == 3) {
 			ClValue cond = cb_as_scalar(p, cb_emit_expr(p, args[0]));
 			ClValue tval = cb_as_scalar(p, cb_emit_convert(p, cb_emit_expr(p, args[1], res_t), res_t));
 			ClValue fval = cb_as_scalar(p, cb_emit_convert(p, cb_emit_expr(p, args[2], res_t), res_t));
+			u32 t_cl = cl_value_type(p->b, tval);
+			u32 c_cl = cl_value_type(p->b, cond);
+			if (c_cl != t_cl) {
+				cond = cl_raw_bitcast(p->b, t_cl, cond);
+			}
 			return cb_scalar_value(cl_bitselect(p->b, cond, tval, fval), res_t);
+		}
+		break;
+	case BuiltinProc_simd_interleave:
+		if (args.count >= 1) {
+			Type *out_t = base_type(res_t);
+			Type *in_t = base_type(args[0]->tav.type);
+			if (out_t != nullptr && out_t->kind == Type_SimdVector && in_t != nullptr && in_t->kind == Type_SimdVector) {
+				i64 n_vecs = args.count;
+				i64 in_lanes = in_t->SimdVector.count;
+				Type *elem_t = out_t->SimdVector.elem;
+				i64 esz = gb_max(1, type_size_of(elem_t));
+				i64 out_sz = gb_max(1, type_size_of(out_t));
+				i64 out_al = gb_max(1, type_align_of(out_t));
+				ClValue out_ptr = cb_alloc_temp_ptr(p, out_sz, out_al);
+				for (i64 k = 0; k < n_vecs; k++) {
+					cbValue kv = cb_emit_expr(p, args[k], in_t);
+					ClValue kptr = cb_value_to_ptr(p, kv);
+					for (i64 i = 0; i < in_lanes; i++) {
+						cbValue lv = cb_load_from_ptr(p, i == 0 ? kptr : cl_iadd(p->b, kptr, cl_iconst(p->b, CL_I64, i * esz)), elem_t);
+						i64 dst_lane = i * n_vecs + k;
+						cb_store_to_ptr(p, dst_lane == 0 ? out_ptr : cl_iadd(p->b, out_ptr, cl_iconst(p->b, CL_I64, dst_lane * esz)), lv, elem_t);
+					}
+				}
+				return cb_load_from_ptr(p, out_ptr, res_t);
+			}
+		}
+		break;
+	case BuiltinProc_simd_deinterleave:
+		if (args.count == 2) {
+			Type *in_t = base_type(args[0]->tav.type);
+			Type *rt = base_type(res_t);
+			i64 n_vecs = exact_value_to_i64(args[1]->tav.value());
+			if (in_t != nullptr && in_t->kind == Type_SimdVector && rt != nullptr && rt->kind == Type_Tuple && n_vecs >= 1) {
+				i64 out_lanes = in_t->SimdVector.count / n_vecs;
+				Type *elem_t = in_t->SimdVector.elem;
+				i64 esz = gb_max(1, type_size_of(elem_t));
+				cbValue inv = cb_emit_expr(p, args[0], in_t);
+				ClValue in_ptr = cb_value_to_ptr(p, inv);
+				cbValue tuple_out = {};
+				tuple_out.kind = cbVal_Scalars;
+				tuple_out.type = res_t;
+				tuple_out.scalars.count = 0;
+				bool all_scalar = (n_vecs <= CB_MAX_SROA_LEAVES);
+				for (i64 k = 0; k < n_vecs; k++) {
+					Type *ot = rt->Tuple.variables[k]->type;
+					if (cb_scalar_cl_type(ot) == CL_VOID) {
+						all_scalar = false;
+						break;
+					}
+				}
+				if (all_scalar) {
+					for (i64 k = 0; k < n_vecs; k++) {
+						Type *ot = rt->Tuple.variables[k]->type;
+						ClValue vec = cb_zero_cl_value(p, cb_scalar_cl_type(ot));
+						for (i64 i = 0; i < out_lanes; i++) {
+							i64 src_lane = i * n_vecs + k;
+							cbValue lv = cb_load_from_ptr(p, src_lane == 0 ? in_ptr : cl_iadd(p->b, in_ptr, cl_iconst(p->b, CL_I64, src_lane * esz)), elem_t);
+							vec = cl_insertlane(p->b, vec, cb_as_scalar(p, lv), cast(u8)i);
+						}
+						tuple_out.scalars.vals[tuple_out.scalars.count++] = vec;
+					}
+					return tuple_out;
+				}
+				i64 rsz = gb_max(1, type_size_of(res_t));
+				i64 ral = gb_max(1, type_align_of(res_t));
+				ClValue rptr = cb_alloc_temp_ptr(p, rsz, ral);
+				for (i64 k = 0; k < n_vecs; k++) {
+					i64 foff = type_offset_of(rt, k);
+					ClValue optr = foff == 0 ? rptr : cl_iadd(p->b, rptr, cl_iconst(p->b, CL_I64, foff));
+					for (i64 i = 0; i < out_lanes; i++) {
+						i64 src_lane = i * n_vecs + k;
+						cbValue lv = cb_load_from_ptr(p, src_lane == 0 ? in_ptr : cl_iadd(p->b, in_ptr, cl_iconst(p->b, CL_I64, src_lane * esz)), elem_t);
+						cb_store_to_ptr(p, i == 0 ? optr : cl_iadd(p->b, optr, cl_iconst(p->b, CL_I64, i * esz)), lv, elem_t);
+					}
+				}
+				return cbValue{cbVal_Addr, res_t, {rptr}};
+			}
 		}
 		break;
 	case BuiltinProc_simd_extract_msbs:
@@ -2779,6 +2940,137 @@ gb_internal cbValue cb_emit_builtin_call(cbProcedure *p, Ast *call_node, Builtin
 			}
 		}
 		break;
+	case BuiltinProc_simd_clamp:
+		if (args.count == 3) {
+			Type *vt = res_t != nullptr ? res_t : args[0]->tav.type;
+			Type *bt = base_type(vt);
+			Type *et = bt->kind == Type_SimdVector ? bt->SimdVector.elem : vt;
+			ClValue v  = cb_as_scalar(p, cb_emit_convert(p, cb_emit_expr(p, args[0], vt), vt));
+			ClValue lo = cb_as_scalar(p, cb_emit_convert(p, cb_emit_expr(p, args[1], vt), vt));
+			ClValue hi = cb_as_scalar(p, cb_emit_convert(p, cb_emit_expr(p, args[2], vt), vt));
+			if (cb_is_float_type(et)) {
+				return cb_scalar_value(cl_fmin(p->b, cl_fmax(p->b, v, lo), hi), vt);
+			}
+			if (cb_is_signed_type(et)) {
+				return cb_scalar_value(cl_smin(p->b, cl_smax(p->b, v, lo), hi), vt);
+			}
+			return cb_scalar_value(cl_umin(p->b, cl_umax(p->b, v, lo), hi), vt);
+		}
+		break;
+	case BuiltinProc_simd_ceil:
+	case BuiltinProc_simd_floor:
+	case BuiltinProc_simd_trunc:
+	case BuiltinProc_simd_nearest:
+		if (args.count == 1) {
+			Type *vt = res_t != nullptr ? res_t : args[0]->tav.type;
+			ClValue a = cb_as_scalar(p, cb_emit_convert(p, cb_emit_expr(p, args[0], vt), vt));
+			ClValue r = a;
+			switch (id) {
+			case BuiltinProc_simd_ceil:    r = cl_ceil(p->b, a); break;
+			case BuiltinProc_simd_floor:   r = cl_floor(p->b, a); break;
+			case BuiltinProc_simd_trunc:   r = cl_trunc(p->b, a); break;
+			case BuiltinProc_simd_nearest: r = cl_nearest(p->b, a); break;
+			}
+			return cb_scalar_value(r, vt);
+		}
+		break;
+	case BuiltinProc_simd_reduce_any:
+		if (args.count == 1) {
+			ClValue v = cb_as_scalar(p, cb_emit_expr(p, args[0]));
+			return cb_scalar_value(cl_vany_true(p->b, v), res_t);
+		}
+		break;
+	case BuiltinProc_simd_reduce_all:
+		if (args.count == 1) {
+			Type *vt = args[0]->tav.type;
+			Type *bt = base_type(vt);
+			i64 lanes = bt->kind == Type_SimdVector ? bt->SimdVector.count : 1;
+			ClValue v = cb_as_scalar(p, cb_emit_expr(p, args[0], vt));
+			ClValue acc = cl_iconst(p->b, CL_I8, 1);
+			for (i64 i = 0; i < lanes; i++) {
+				ClValue cur = cl_extractlane(p->b, v, cast(u8)i);
+				u32 ecl = cl_value_type(p->b, cur);
+				ClValue nz = cl_icmp(p->b, CL_ICC_NE, cur, cl_iconst(p->b, ecl, 0));
+				acc = cl_band(p->b, acc, nz);
+			}
+			return cb_scalar_value(acc, res_t);
+		}
+		break;
+	case BuiltinProc_simd_reduce_add_ordered:
+	case BuiltinProc_simd_reduce_add_bisect:
+	case BuiltinProc_simd_reduce_add_pairs:
+	case BuiltinProc_simd_reduce_mul_ordered:
+	case BuiltinProc_simd_reduce_mul_bisect:
+	case BuiltinProc_simd_reduce_mul_pairs:
+		if (args.count == 1) {
+			Type *vt = args[0]->tav.type;
+			Type *bt = base_type(vt);
+			Type *et = bt->kind == Type_SimdVector ? bt->SimdVector.elem : res_t;
+			i64 lanes = bt->kind == Type_SimdVector ? bt->SimdVector.count : 1;
+			ClValue v = cb_as_scalar(p, cb_emit_expr(p, args[0], vt));
+			bool is_flt = cb_is_float_type(et);
+			bool is_add = (id == BuiltinProc_simd_reduce_add_ordered ||
+			               id == BuiltinProc_simd_reduce_add_bisect ||
+			               id == BuiltinProc_simd_reduce_add_pairs);
+			ClValue acc = cl_extractlane(p->b, v, 0);
+			for (i64 i = 1; i < lanes; i++) {
+				ClValue cur = cl_extractlane(p->b, v, cast(u8)i);
+				if (is_add) acc = is_flt ? cl_fadd(p->b, acc, cur) : cl_iadd(p->b, acc, cur);
+				else        acc = is_flt ? cl_fmul(p->b, acc, cur) : cl_imul(p->b, acc, cur);
+			}
+			return cb_scalar_value(acc, res_t);
+		}
+		break;
+	case BuiltinProc_simd_extract_lsbs:
+		if (args.count == 1) {
+			Type *vt = args[0]->tav.type;
+			Type *bt = base_type(vt);
+			i64 lanes = bt->kind == Type_SimdVector ? bt->SimdVector.count : 1;
+			u32 dst_cl = cb_scalar_cl_type(res_t);
+			if (dst_cl == CL_VOID) dst_cl = CL_I32;
+			ClValue v = cb_as_scalar(p, cb_emit_expr(p, args[0], vt));
+			ClValue out = cl_iconst(p->b, dst_cl, 0);
+			for (i64 i = 0; i < lanes; i++) {
+				ClValue lane = cl_extractlane(p->b, v, cast(u8)i);
+				u32 lcl = cl_value_type(p->b, lane);
+				ClValue bit = cb_coerce_int(p, cl_band(p->b, lane, cl_iconst(p->b, lcl, 1)), lcl, dst_cl, false);
+				if (i > 0) bit = cl_ishl(p->b, bit, cl_iconst(p->b, dst_cl, i));
+				out = cl_bor(p->b, out, bit);
+			}
+			return cb_scalar_value(out, res_t);
+		}
+		break;
+	case BuiltinProc_simd_lanes_reverse:
+		if (args.count == 1) {
+			Type *vt = res_t != nullptr ? res_t : args[0]->tav.type;
+			Type *bt = base_type(vt);
+			i64 lanes = bt->kind == Type_SimdVector ? bt->SimdVector.count : 1;
+			ClValue v = cb_as_scalar(p, cb_emit_expr(p, args[0], vt));
+			ClValue out = cb_zero_cl_value(p, cb_scalar_cl_type(vt));
+			for (i64 i = 0; i < lanes; i++) {
+				out = cl_insertlane(p->b, out, cl_extractlane(p->b, v, cast(u8)(lanes - 1 - i)), cast(u8)i);
+			}
+			return cb_scalar_value(out, vt);
+		}
+		break;
+	case BuiltinProc_simd_lanes_rotate_left:
+	case BuiltinProc_simd_lanes_rotate_right:
+		if (args.count == 2) {
+			Type *vt = res_t != nullptr ? res_t : args[0]->tav.type;
+			Type *bt = base_type(vt);
+			i64 lanes = bt->kind == Type_SimdVector ? bt->SimdVector.count : 1;
+			i64 rot = exact_value_to_i64(args[1]->tav.value());
+			ClValue v = cb_as_scalar(p, cb_emit_expr(p, args[0], vt));
+			ClValue out = cb_zero_cl_value(p, cb_scalar_cl_type(vt));
+			for (i64 i = 0; i < lanes; i++) {
+				i64 src = (id == BuiltinProc_simd_lanes_rotate_left)
+					? ((i - rot) % lanes + lanes) % lanes
+					: ((i + rot) % lanes + lanes) % lanes;
+				out = cl_insertlane(p->b, out, cl_extractlane(p->b, v, cast(u8)src), cast(u8)i);
+			}
+			return cb_scalar_value(out, vt);
+		}
+		break;
 	case BuiltinProc_simd_reduce_min:
 	case BuiltinProc_simd_reduce_max:
 	case BuiltinProc_simd_reduce_and:
@@ -2806,6 +3098,22 @@ gb_internal cbValue cb_emit_builtin_call(cbProcedure *p, Ast *call_node, Builtin
 			return cb_scalar_value(acc, res_t);
 		}
 		break;
+	case BuiltinProc_objc_find_selector:
+		return cb_handle_objc_find_selector(p, call_node);
+	case BuiltinProc_objc_register_selector:
+		return cb_handle_objc_register_selector(p, call_node);
+	case BuiltinProc_objc_find_class:
+		return cb_handle_objc_find_class(p, call_node);
+	case BuiltinProc_objc_register_class:
+		return cb_handle_objc_register_class(p, call_node);
+	case BuiltinProc_objc_super:
+		return cb_handle_objc_super(p, call_node);
+	case BuiltinProc_objc_ivar_get:
+		return cb_handle_objc_ivar_get(p, call_node);
+	case BuiltinProc_objc_send:
+		return cb_handle_objc_send(p, call_node);
+	case BuiltinProc_objc_block:
+		return cb_handle_objc_block(p, call_node);
 	default:
 		cb_errorf(p->gen, "cranelift: unsupported builtin proc id %d (%.*s)", cast(int)id, LIT(builtin_procs[id].name));
 		return cb_empty_value(res_t);
@@ -2991,6 +3299,13 @@ gb_internal cbValue cb_emit_call(cbProcedure *p, Ast *call_node, Type *type_hint
 	// Builtin procedures
 	if (callee != nullptr && callee->kind == Entity_Builtin) {
 		return cb_emit_builtin_call(p, call_node, cast(BuiltinProcId)callee->Builtin.id);
+	}
+
+	// Darwin Objective-C auto-send for imported/implemented ObjC methods
+	if (callee != nullptr && callee->kind == Entity_Procedure) {
+		if (ObjcMsgData *msg = map_get(&p->gen->info->objc_msgSend_types, call_node)) {
+			return cb_handle_objc_auto_send(p, call_node, callee, *msg);
+		}
 	}
 
 	// Math/runtime helpers that are easy to lower directly when calling foreign C math or intrinsics
@@ -4030,7 +4345,23 @@ gb_internal cbValue cb_emit_comp_lit(cbProcedure *p, Ast *expr, Type *type_hint)
 	return out;
 }
 
+gb_internal cbValue cb_emit_expr_inner(cbProcedure *p, Ast *expr, Type *type_hint);
+
 gb_internal cbValue cb_emit_expr(cbProcedure *p, Ast *expr, Type *type_hint) {
+	if (expr != nullptr && (expr->state_flags & StateFlag_SelectorCallExpr)) {
+		if (cbValue *cached = map_get(&p->selector_val_cache, expr)) {
+			cbValue out = *cached;
+			map_remove(&p->selector_val_cache, expr);
+			return out;
+		}
+		cbValue out = cb_emit_expr_inner(p, expr, type_hint);
+		map_set(&p->selector_val_cache, expr, out);
+		return out;
+	}
+	return cb_emit_expr_inner(p, expr, type_hint);
+}
+
+gb_internal cbValue cb_emit_expr_inner(cbProcedure *p, Ast *expr, Type *type_hint) {
 	if (expr == nullptr) return cb_empty_value(type_hint);
 	Type *t = expr->tav.type != nullptr ? expr->tav.type : type_hint;
 	if (t != nullptr && is_type_untyped(t) && type_hint != nullptr) {
@@ -4061,6 +4392,10 @@ gb_internal cbValue cb_emit_expr(cbProcedure *p, Ast *expr, Type *type_hint) {
 
 	case Ast_BasicLit:
 		return cb_emit_const_value(p, expr->tav.value(), t);
+
+	case Ast_SelectorCallExpr:
+		GB_ASSERT(expr->SelectorCallExpr.modified_call);
+		return cb_emit_call(p, expr->SelectorCallExpr.call, type_hint);
 
 	case Ast_ImplicitSelectorExpr:
 		return cb_zero_value(p, t);

@@ -1,12 +1,16 @@
 use std::ffi::{CStr, CString};
+use std::fmt::{self, Write as FmtWrite};
 use std::fs;
 use std::os::raw::c_char;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::slice;
 use std::str::FromStr;
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use cranelift_codegen::Context;
+use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::{
     self, AbiParam, ArgumentPurpose, AtomicRmwOp, Block, BlockArg, Function, GlobalValue,
     InstBuilder, JumpTableData, MachMemFlags, SigRef, Signature, SourceLoc, StackSlot,
@@ -16,7 +20,7 @@ use cranelift_codegen::isa::{self, CallConv, TargetFrontendConfig};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
-use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
+use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module, ModuleReloc};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use target_lexicon::Triple;
 
@@ -215,11 +219,69 @@ pub struct ClDataReloc {
 /* Opaque Handle Structs                                                      */
 /* -------------------------------------------------------------------------- */
 
+struct FnvHasher {
+    state: u64,
+}
+
+impl FnvHasher {
+    fn new(seed: u64) -> Self {
+        Self { state: 0xcbf29ce484222325 ^ seed }
+    }
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.state ^= b as u64;
+            self.state = self.state.wrapping_mul(0x100000001b3);
+        }
+    }
+    fn write_u32(&mut self, v: u32) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+    fn write_u64(&mut self, v: u64) {
+        self.write_bytes(&v.to_le_bytes());
+    }
+    fn write_str(&mut self, s: &str) {
+        self.write_u64(s.len() as u64);
+        self.write_bytes(s.as_bytes());
+    }
+    fn finish(&self) -> u64 {
+        self.state
+    }
+}
+
+impl FmtWrite for FnvHasher {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        self.write_bytes(s.as_bytes());
+        Ok(())
+    }
+}
+
+struct CompiledSrcLoc {
+    start: u32,
+    file_id: u32,
+    line: u32,
+}
+
+struct CompiledFunc {
+    func_id: FuncId,
+    alignment: u64,
+    bytes: Vec<u8>,
+    relocs: Vec<ModuleReloc>,
+    code_len: u32,
+    srclocs: Vec<CompiledSrcLoc>,
+}
+
 pub struct ClModule {
     module: ObjectModule,
-    ctx: Context,
+    isa: Arc<dyn isa::TargetIsa>,
     ptr_type: Type,
     default_cc: CallConv,
+    pending_funcs: Vec<(FuncId, Function)>,
+    debug_files: Vec<String>,
+    debug_file_map: std::collections::HashMap<String, u32>,
+    is_macho: bool,
+    cache_dir: Option<PathBuf>,
+    cache_config_hash: u64,
+    decl_hash: FnvHasher,
 }
 
 pub struct ClSig {
@@ -340,8 +402,9 @@ pub unsafe extern "C" fn cl_module_new(
     let ptr_type = isa.pointer_type();
     let default_cc = isa.default_call_conv();
 
+    let is_macho = triple.binary_format == target_lexicon::BinaryFormat::Macho;
     let obj_builder = match ObjectBuilder::new(
-        isa,
+        isa.clone(),
         mod_name,
         cranelift_module::default_libcall_names(),
     ) {
@@ -353,14 +416,56 @@ pub unsafe extern "C" fn cl_module_new(
     };
 
     let module = ObjectModule::new(obj_builder);
-    let ctx = module.make_context();
 
     Box::into_raw(Box::new(ClModule {
         module,
-        ctx,
+        isa,
         ptr_type,
         default_cc,
+        pending_funcs: Vec::new(),
+        debug_files: Vec::new(),
+        debug_file_map: std::collections::HashMap::new(),
+        is_macho,
+        cache_dir: None,
+        cache_config_hash: 0,
+        decl_hash: FnvHasher::new(0),
     }))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cl_module_set_object_cache(
+    mod_ptr: *mut ClModule,
+    cache_dir_c: *const c_char,
+    config_hash: u64,
+) {
+    let m = unsafe { &mut *mod_ptr };
+    let dir = unsafe { cstr_to_str(cache_dir_c) };
+    if dir.is_empty() {
+        m.cache_dir = None;
+    } else {
+        m.cache_dir = Some(PathBuf::from(dir));
+        m.cache_config_hash = config_hash;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cl_module_register_debug_file(
+    mod_ptr: *mut ClModule,
+    path_c: *const c_char,
+) -> u32 {
+    let m = unsafe { &mut *mod_ptr };
+    let path = unsafe { cstr_to_str(path_c) };
+    if path.is_empty() {
+        return 0;
+    }
+    if let Some(&id) = m.debug_file_map.get(path) {
+        return id;
+    }
+    let id = (m.debug_files.len() as u32) + 1;
+    let s = path.to_string();
+    m.debug_files.push(s.clone());
+    m.debug_file_map.insert(s, id);
+    id
 }
 
 #[unsafe(no_mangle)]
@@ -385,6 +490,360 @@ fn panic_payload_to_string(payload: Box<dyn std::any::Any + Send>) -> String {
     }
 }
 
+struct ObjectRelocWriter {
+    bytes: Vec<u8>,
+    symbols: Vec<object::write::SymbolId>,
+    relocs: Vec<(u64, object::write::SymbolId, i64)>,
+}
+
+impl ObjectRelocWriter {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            symbols: Vec::new(),
+            relocs: Vec::new(),
+        }
+    }
+
+    fn intern_symbol(&mut self, sym: object::write::SymbolId) -> usize {
+        let idx = self.symbols.len();
+        self.symbols.push(sym);
+        idx
+    }
+}
+
+impl gimli::write::Writer for ObjectRelocWriter {
+    type Endian = gimli::LittleEndian;
+
+    fn endian(&self) -> Self::Endian {
+        gimli::LittleEndian
+    }
+
+    fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> gimli::write::Result<()> {
+        self.bytes.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn write_at(&mut self, offset: usize, bytes: &[u8]) -> gimli::write::Result<()> {
+        self.bytes[offset..offset + bytes.len()].copy_from_slice(bytes);
+        Ok(())
+    }
+
+    fn write_address(&mut self, address: gimli::write::Address, size: u8) -> gimli::write::Result<()> {
+        let offset = self.bytes.len() as u64;
+        match address {
+            gimli::write::Address::Constant(val) => self.write_udata(val, size),
+            gimli::write::Address::Symbol { symbol, addend } => {
+                let sym = self.symbols[symbol];
+                self.relocs.push((offset, sym, addend));
+                self.write_udata(0, size)
+            }
+        }
+    }
+}
+
+fn emit_dwarf_debug_line(
+    product: &mut cranelift_object::ObjectProduct,
+    is_macho: bool,
+    debug_files: &[String],
+    compiled_funcs: &[CompiledFunc],
+) -> Result<(), String> {
+    use gimli::write::{
+        Address, DebugLine, LineProgram, LineString, LineStringTable, StringTable,
+    };
+    use gimli::{Encoding, Format, LineEncoding};
+    use object::write::{Relocation, SectionKind};
+    use object::{RelocationEncoding, RelocationFlags, RelocationKind};
+
+    let has_any_loc = compiled_funcs.iter().any(|cf| !cf.srclocs.is_empty());
+    if debug_files.is_empty() || !has_any_loc {
+        return Ok(());
+    }
+
+    let encoding = Encoding {
+        format: Format::Dwarf32,
+        version: 4,
+        address_size: 8,
+    };
+    let line_encoding = LineEncoding {
+        minimum_instruction_length: 4,
+        maximum_operations_per_instruction: 1,
+        default_is_stmt: true,
+        line_base: -5,
+        line_range: 14,
+    };
+
+    let mut program = LineProgram::new(
+        encoding,
+        line_encoding,
+        LineString::String(b".".to_vec()),
+        None,
+        LineString::String(b"<unknown>".to_vec()),
+        None,
+    );
+    let mut writer = ObjectRelocWriter::new();
+
+    let mut dir_map: std::collections::HashMap<String, gimli::write::DirectoryId> =
+        std::collections::HashMap::new();
+    let mut file_ids: Vec<gimli::write::FileId> = Vec::with_capacity(debug_files.len());
+    for full_path in debug_files {
+        let p = Path::new(full_path);
+        let dir_str = p
+            .parent()
+            .and_then(|d| d.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(".");
+        let file_name = p
+            .file_name()
+            .and_then(|f| f.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(full_path.as_str());
+        let dir_id = if let Some(&id) = dir_map.get(dir_str) {
+            id
+        } else {
+            let id = program.add_directory(LineString::String(dir_str.as_bytes().to_vec()));
+            dir_map.insert(dir_str.to_string(), id);
+            id
+        };
+        let fid = program.add_file(LineString::String(file_name.as_bytes().to_vec()), dir_id, None);
+        file_ids.push(fid);
+    }
+
+    for cf in compiled_funcs {
+        if cf.srclocs.is_empty() {
+            continue;
+        }
+        let sym = product.function_symbol(cf.func_id);
+        let sym_idx = writer.intern_symbol(sym);
+        program.begin_sequence(Some(Address::Symbol {
+            symbol: sym_idx,
+            addend: 0,
+        }));
+        let mut last_file = 0u32;
+        let mut last_line = 0u32;
+        for loc in &cf.srclocs {
+            if loc.file_id == 0 || loc.file_id as usize > file_ids.len() || loc.line == 0 {
+                continue;
+            }
+            if loc.file_id == last_file && loc.line == last_line {
+                continue;
+            }
+            last_file = loc.file_id;
+            last_line = loc.line;
+            let row = program.row();
+            row.address_offset = loc.start as u64;
+            row.file = file_ids[(loc.file_id - 1) as usize];
+            row.line = loc.line as u64;
+            row.is_statement = true;
+            program.generate_row();
+        }
+        program.end_sequence(cf.code_len as u64);
+    }
+
+    let mut debug_line = DebugLine::from(writer);
+    let mut line_strings = LineStringTable::default();
+    let mut strings = StringTable::default();
+    program
+        .write(&mut debug_line, encoding, &mut line_strings, &mut strings)
+        .map_err(|e| format!("gimli debug_line write failed: {e}"))?;
+
+    let writer = debug_line.0;
+    let (seg, name) = if is_macho {
+        (b"__DWARF".to_vec(), b"__debug_line".to_vec())
+    } else {
+        (Vec::new(), b".debug_line".to_vec())
+    };
+    let sec_id = product.object.add_section(seg, name, SectionKind::Debug);
+    product.object.set_section_data(sec_id, writer.bytes, 1);
+    for (offset, symbol, addend) in writer.relocs {
+        product
+            .object
+            .add_relocation(
+                sec_id,
+                Relocation {
+                    offset,
+                    symbol,
+                    addend,
+                    flags: RelocationFlags::Generic {
+                        kind: RelocationKind::Absolute,
+                        encoding: RelocationEncoding::Generic,
+                        size: 64,
+                    },
+                },
+            )
+            .map_err(|e| format!("debug_line relocation failed: {e}"))?;
+    }
+    Ok(())
+}
+
+fn compute_module_cache_key(m: &ClModule) -> u64 {
+    let mut h = FnvHasher::new(m.cache_config_hash ^ m.decl_hash.finish());
+    h.write_u64(m.pending_funcs.len() as u64);
+    for (fid, func) in &m.pending_funcs {
+        h.write_u32(fid.as_u32());
+        let _ = write!(&mut h, "{func}");
+    }
+    h.finish()
+}
+
+fn compile_pending_functions(
+    isa: &Arc<dyn isa::TargetIsa>,
+    pending: Vec<(FuncId, Function)>,
+    collect_srclocs: bool,
+) -> Result<Vec<CompiledFunc>, String> {
+    let total = pending.len();
+    if total == 0 {
+        return Ok(Vec::new());
+    }
+    let compile_one = |ctx: &mut Context, ctrl_plane: &mut ControlPlane, func_id: FuncId, func: Function| -> Result<CompiledFunc, String> {
+        ctx.clear();
+        ctx.func = func;
+        let res = ctx
+            .compile(&**isa, ctrl_plane)
+            .map_err(|e| format!("define_function({}) failed: {e:?}", func_id.as_u32()))?;
+        let alignment = res.buffer.min_alignment as u64;
+        let compiled = ctx.compiled_code().unwrap();
+        let buffer = &compiled.buffer;
+        let bytes = buffer.data().to_vec();
+        let code_len = bytes.len() as u32;
+        let relocs = buffer
+            .relocs()
+            .iter()
+            .map(|r| ModuleReloc::from_mach_reloc(r, &ctx.func, func_id))
+            .collect();
+        let srclocs = if collect_srclocs {
+            buffer
+                .get_srclocs_sorted()
+                .iter()
+                .filter_map(|sl| {
+                    let abs = if sl.loc.is_rel() {
+                        sl.loc.relocate(SourceLoc::default())
+                    } else {
+                        sl.loc.as_abs()
+                    };
+                    let bits = abs.bits();
+                    if abs.is_default() || bits == 0 {
+                        return None;
+                    }
+                    let file_id = bits >> 20;
+                    let line = bits & 0xFFFFF;
+                    if file_id == 0 || line == 0 {
+                        return None;
+                    }
+                    Some(CompiledSrcLoc {
+                        start: sl.start,
+                        file_id,
+                        line,
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        ctx.clear();
+        Ok(CompiledFunc {
+            func_id,
+            alignment,
+            bytes,
+            relocs,
+            code_len,
+            srclocs,
+        })
+    };
+
+    if total <= 4 {
+        let mut ctx = Context::new();
+        let mut ctrl_plane = ControlPlane::default();
+        let mut out = Vec::with_capacity(total);
+        for (fid, func) in pending {
+            out.push(compile_one(&mut ctx, &mut ctrl_plane, fid, func)?);
+        }
+        return Ok(out);
+    }
+
+    let n_workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(total);
+
+    let slots: Vec<Mutex<Option<(FuncId, Function)>>> = pending
+        .into_iter()
+        .map(|item| Mutex::new(Some(item)))
+        .collect();
+    let results: Vec<Mutex<Option<CompiledFunc>>> = (0..total).map(|_| Mutex::new(None)).collect();
+    let next_idx = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let first_err: Mutex<Option<String>> = Mutex::new(None);
+    const BATCH: usize = 4;
+
+    std::thread::scope(|scope| {
+        for _ in 0..n_workers {
+            scope.spawn(|| {
+                let mut ctx = Context::new();
+                let mut ctrl_plane = ControlPlane::default();
+                loop {
+                    if failed.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let start = next_idx.fetch_add(BATCH, Ordering::Relaxed);
+                    if start >= total {
+                        break;
+                    }
+                    let end = (start + BATCH).min(total);
+                    for i in start..end {
+                        if failed.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let item = slots[i].lock().unwrap().take();
+                        let Some((fid, func)) = item else { continue };
+                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            compile_one(&mut ctx, &mut ctrl_plane, fid, func)
+                        }));
+                        match r {
+                            Ok(Ok(cf)) => {
+                                *results[i].lock().unwrap() = Some(cf);
+                            }
+                            Ok(Err(e)) => {
+                                failed.store(true, Ordering::Relaxed);
+                                let mut g = first_err.lock().unwrap();
+                                if g.is_none() {
+                                    *g = Some(e);
+                                }
+                                break;
+                            }
+                            Err(p) => {
+                                failed.store(true, Ordering::Relaxed);
+                                let mut g = first_err.lock().unwrap();
+                                if g.is_none() {
+                                    *g = Some(format!(
+                                        "cranelift panic in parallel compile({}): {}",
+                                        fid.as_u32(),
+                                        panic_payload_to_string(p)
+                                    ));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    if let Some(err) = first_err.into_inner().unwrap() {
+        return Err(err);
+    }
+    let mut out = Vec::with_capacity(total);
+    for slot in results {
+        out.push(slot.into_inner().unwrap().expect("missing compiled function"));
+    }
+    Ok(out)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cl_module_finish_to_file(
     mod_ptr: *mut ClModule,
@@ -395,14 +854,52 @@ pub unsafe extern "C" fn cl_module_finish_to_file(
         return false;
     }
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let m = unsafe { Box::from_raw(mod_ptr) };
+        let mut m = unsafe { Box::from_raw(mod_ptr) };
         let obj_path = unsafe { cstr_to_str(obj_path_c) };
-        let product = m.module.finish();
+        let obj_p = Path::new(obj_path);
+
+        let cache_entry = m.cache_dir.as_ref().map(|dir| {
+            let key = compute_module_cache_key(&m);
+            dir.join(format!("cl_{key:016x}.o"))
+        });
+
+        if let Some(ref cached_path) = cache_entry {
+            if cached_path.exists() {
+                if fs::copy(cached_path, obj_p).is_ok() {
+                    return Ok::<(), String>(());
+                }
+            }
+        }
+
+        let pending = std::mem::take(&mut m.pending_funcs);
+        let collect_srclocs = !m.debug_files.is_empty();
+        let compiled = compile_pending_functions(&m.isa, pending, collect_srclocs)?;
+
+        for cf in &compiled {
+            m.module
+                .define_function_bytes(cf.func_id, cf.alignment, &cf.bytes, &cf.relocs)
+                .map_err(|e| format!("define_function_bytes({}) failed: {e}", cf.func_id.as_u32()))?;
+        }
+
+        let mut product = m.module.finish();
+        if collect_srclocs {
+            emit_dwarf_debug_line(&mut product, m.is_macho, &m.debug_files, &compiled)?;
+        }
         let bytes = product
             .emit()
             .map_err(|e| format!("failed to emit object file: {e}"))?;
-        fs::write(Path::new(obj_path), bytes)
+        fs::write(obj_p, &bytes)
             .map_err(|e| format!("failed to write object file '{obj_path}': {e}"))?;
+
+        if let Some(ref cached_path) = cache_entry {
+            if let Some(parent) = cached_path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let tmp_path = cached_path.with_extension(format!("tmp.{}", std::process::id()));
+            if fs::write(&tmp_path, &bytes).is_ok() {
+                let _ = fs::rename(&tmp_path, cached_path);
+            }
+        }
         Ok::<(), String>(())
     }));
     match res {
@@ -478,7 +975,15 @@ pub unsafe extern "C" fn cl_declare_func(
     let name = unsafe { cstr_to_str(name_c) };
     let s = unsafe { &*sig };
     match m.module.declare_function(name, map_linkage(linkage), &s.sig) {
-        Ok(id) => id.as_u32(),
+        Ok(id) => {
+            if m.cache_dir.is_some() {
+                m.decl_hash.write_u32(1);
+                m.decl_hash.write_u32(id.as_u32());
+                m.decl_hash.write_str(name);
+                m.decl_hash.write_u32(linkage);
+            }
+            id.as_u32()
+        }
         Err(e) => {
             unsafe { set_err(out_err, format!("declare_function('{name}') failed: {e}")) };
             u32::MAX
@@ -498,7 +1003,16 @@ pub unsafe extern "C" fn cl_declare_data(
     let m = unsafe { &mut *mod_ptr };
     let name = unsafe { cstr_to_str(name_c) };
     match m.module.declare_data(name, map_linkage(linkage), writable, tls) {
-        Ok(id) => id.as_u32(),
+        Ok(id) => {
+            if m.cache_dir.is_some() {
+                m.decl_hash.write_u32(2);
+                m.decl_hash.write_u32(id.as_u32());
+                m.decl_hash.write_str(name);
+                m.decl_hash.write_u32(linkage);
+                m.decl_hash.write_u32((writable as u32) | ((tls as u32) << 1));
+            }
+            id.as_u32()
+        }
         Err(e) => {
             unsafe { set_err(out_err, format!("declare_data('{name}') failed: {e}")) };
             u32::MAX
@@ -529,6 +1043,26 @@ pub unsafe extern "C" fn cl_define_data(
             desc.define(slice.to_vec().into_boxed_slice());
         } else {
             desc.define(Box::new([]));
+        }
+        if m.cache_dir.is_some() {
+            m.decl_hash.write_u32(3);
+            m.decl_hash.write_u32(data_id);
+            m.decl_hash.write_u64(len as u64);
+            m.decl_hash.write_u32(zero_init as u32);
+            m.decl_hash.write_u64(align);
+            if !zero_init && len > 0 {
+                let slice = unsafe { slice::from_raw_parts(bytes, len) };
+                m.decl_hash.write_bytes(slice);
+            }
+            if !relocs.is_null() && reloc_count > 0 {
+                let rslice = unsafe { slice::from_raw_parts(relocs, reloc_count) };
+                for r in rslice {
+                    m.decl_hash.write_u32(r.offset);
+                    m.decl_hash.write_u32(r.kind);
+                    m.decl_hash.write_u32(r.target);
+                    m.decl_hash.write_u64(r.addend as u64);
+                }
+            }
         }
         if align > 0 {
             desc.set_align(align);
@@ -577,15 +1111,9 @@ pub unsafe extern "C" fn cl_define_func(
 ) -> bool {
     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let m = unsafe { &mut *mod_ptr };
-        let mut f = unsafe { Box::from_raw(func_ptr) };
-        m.ctx.clear();
-        m.ctx.func = std::mem::replace(&mut f.func, Function::new());
-        let r = m
-            .module
-            .define_function(FuncId::from_u32(func_id), &mut m.ctx)
-            .map_err(|e| format!("define_function({func_id}) failed: {e:?}"));
-        m.ctx.clear();
-        r
+        let f = unsafe { Box::from_raw(func_ptr) };
+        m.pending_funcs.push((FuncId::from_u32(func_id), f.func));
+        Ok::<(), String>(())
     }));
     match res {
         Ok(Ok(())) => true,
@@ -685,6 +1213,15 @@ pub unsafe extern "C" fn cl_import_sig(func_ptr: *mut ClFunc, sig: *const ClSig)
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cl_set_srcloc(b: *mut ClBuilder, srcloc_id: u32) {
     unsafe { (*b).as_mut() }.set_srcloc(SourceLoc::new(srcloc_id));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cl_builder_set_srcloc(b: *mut ClBuilder, file_id: u32, line: u32) {
+    if file_id == 0 || line == 0 {
+        return;
+    }
+    let packed = (file_id << 20) | (line & 0xFFFFF);
+    unsafe { (*b).as_mut() }.set_srcloc(SourceLoc::new(packed));
 }
 
 /* -------------------------------------------------------------------------- */
