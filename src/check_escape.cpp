@@ -5442,6 +5442,8 @@ gb_internal void escape_stmt(EscapeAnalysis *ea, Ast *node) {
 				if (name == "assert" || name == "ensure" || name == "assert_contextless" || name == "ensure_contextless") {
 					guard = expr->CallExpr.args[0];
 				}
+			} else if (escape_builtin_of(expr) == BuiltinProc_assume && expr->CallExpr.args.count == 1) {
+				guard = expr->CallExpr.args[0];
 			}
 			break;
 		}
@@ -6251,6 +6253,7 @@ gb_internal bool escape_range_snapshot_builtin(BuiltinProcId id) {
 	case BuiltinProc_fixed_point_mul_sat:
 	case BuiltinProc_fixed_point_div_sat:
 	case BuiltinProc_expect:
+	case BuiltinProc_assume:
 	case BuiltinProc_likely:
 	case BuiltinProc_unlikely:
 		return true;
