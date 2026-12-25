@@ -92,7 +92,8 @@ gb_internal ClDataId cb_objc_get_or_create_class_global(cbGenerator *gen, String
 
 gb_internal ClDataId cb_objc_get_or_create_ivar_global(cbGenerator *gen, Type *self_type) {
 	gen->has_objc_usage = true;
-	if (ClDataId *found = map_get(&gen->objc_ivar_globals, self_type)) {
+	u64 key = type_hash_canonical_type(default_type(self_type));
+	if (ClDataId *found = map_get(&gen->objc_ivar_globals, key)) {
 		return *found;
 	}
 	GB_ASSERT(self_type != nullptr && self_type->kind == Type_Named);
@@ -105,7 +106,7 @@ gb_internal ClDataId cb_objc_get_or_create_ivar_global(cbGenerator *gen, Type *s
 		cb_report_error("objc ivar global failed", err);
 		gen->had_error = true;
 	}
-	map_set(&gen->objc_ivar_globals, self_type, did);
+	map_set(&gen->objc_ivar_globals, key, did);
 	array_add(&gen->objc_ivar_types, self_type);
 	return did;
 }
@@ -853,7 +854,7 @@ gb_internal void cb_finalize_objc_names(cbGenerator *gen) {
 
 		// Populate ivar offsets for any `objc_ivar_get` references.
 		for (Type *st : gen->objc_ivar_types) {
-			ClDataId ivar_did = *map_get(&gen->objc_ivar_globals, st);
+			ClDataId ivar_did = *map_get(&gen->objc_ivar_globals, type_hash_canonical_type(default_type(st)));
 			String cname = st->Named.type_name->TypeName.objc_class_name;
 			ClDataId cls_did = cb_objc_get_or_create_class_global(gen, cname, nullptr);
 			ClValue cls_val = cb_objc_load_data_ptr(&p, cls_did);

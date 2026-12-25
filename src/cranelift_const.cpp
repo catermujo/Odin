@@ -81,6 +81,11 @@ gb_internal cbValue cb_emit_const_value(cbProcedure *p, ExactValue const &ev, Ty
 	}
 	switch (ev.kind) {
 	case ExactValue_Bool: {
+		Type *bt = base_type(t);
+		if (bt != nullptr && bt->kind == Type_Array) {
+			cbValue ev_elem = cb_emit_const_value(p, ev, bt->Array.elem);
+			return cb_broadcast_elem_to_array(p, ev_elem, t);
+		}
 		u32 cl = cb_scalar_cl_type(t);
 		if (cl == CL_VOID) cl = CL_I8;
 		return cb_scalar_value(cl_iconst(p->b, cl, ev.value_bool ? 1 : 0), t);
@@ -88,16 +93,8 @@ gb_internal cbValue cb_emit_const_value(cbProcedure *p, ExactValue const &ev, Ty
 	case ExactValue_Integer: {
 		Type *bt = base_type(t);
 		if (bt != nullptr && bt->kind == Type_Array) {
-			cbFlatType ft = cb_flatten_type(t);
-			if (ft.ok && ft.count == bt->Array.count) {
-				cbValue ev_elem = cb_emit_const_value(p, ev, bt->Array.elem);
-				cbValue out = {};
-				out.kind = cbVal_Scalars;
-				out.type = t;
-				out.scalars.count = ft.count;
-				for (isize i = 0; i < ft.count; i++) out.scalars.vals[i] = cb_as_scalar(p, ev_elem);
-				return out;
-			}
+			cbValue ev_elem = cb_emit_const_value(p, ev, bt->Array.elem);
+			return cb_broadcast_elem_to_array(p, ev_elem, t);
 		}
 		if (bt != nullptr && bt->kind == Type_Matrix) {
 			cbValue ev_elem = cb_emit_const_value(p, ev, bt->Matrix.elem);
@@ -117,36 +114,64 @@ gb_internal cbValue cb_emit_const_value(cbProcedure *p, ExactValue const &ev, Ty
 			}
 			return cbValue{cbVal_Addr, t, {ptr}};
 		}
+		bool be = is_type_endian_big(t) && build_context.endian_kind == TargetEndian_Little;
+		auto bswap_u = [](u64 v, i64 sz) -> u64 {
+			if (sz == 2) return cast(u64)(((v & 0x00FFu) << 8) | ((v & 0xFF00u) >> 8));
+			if (sz == 4) {
+				u32 x = cast(u32)v;
+				x = ((x & 0x000000FFu) << 24) | ((x & 0x0000FF00u) << 8) | ((x & 0x00FF0000u) >> 8) | ((x & 0xFF000000u) >> 24);
+				return cast(u64)x;
+			}
+			if (sz == 8) {
+				v = ((v & 0x00000000FFFFFFFFull) << 32) | ((v & 0xFFFFFFFF00000000ull) >> 32);
+				v = ((v & 0x0000FFFF0000FFFFull) << 16) | ((v & 0xFFFF0000FFFF0000ull) >> 16);
+				v = ((v & 0x00FF00FF00FF00FFull) << 8)  | ((v & 0xFF00FF00FF00FF00ull) >> 8);
+				return v;
+			}
+			return v;
+		};
 		u32 cl = cb_scalar_cl_type(t);
 		if (cl == CL_F32) {
-			return cb_scalar_value(cl_f32const(p->b, cast(f32)exact_value_to_i64(ev)), t);
+			f32 fv = cast(f32)exact_value_to_i64(ev);
+			if (be) {
+				u32 bits = 0;
+				gb_memmove(&bits, &fv, 4);
+				bits = cast(u32)bswap_u(bits, 4);
+				return cb_scalar_value(cl_raw_bitcast(p->b, CL_F32, cl_iconst(p->b, CL_I32, cast(i64)bits)), t);
+			}
+			return cb_scalar_value(cl_f32const(p->b, fv), t);
 		}
 		if (cl == CL_F64) {
-			return cb_scalar_value(cl_f64const(p->b, cast(f64)exact_value_to_i64(ev)), t);
+			f64 dv = cast(f64)exact_value_to_i64(ev);
+			if (be) {
+				u64 bits = 0;
+				gb_memmove(&bits, &dv, 8);
+				bits = bswap_u(bits, 8);
+				return cb_scalar_value(cl_raw_bitcast(p->b, CL_F64, cl_iconst(p->b, CL_I64, cast(i64)bits)), t);
+			}
+			return cb_scalar_value(cl_f64const(p->b, dv), t);
 		}
 		if (cl == CL_I128) {
 			u64 lo = 0, hi = 0;
 			cb_exact_to_u128(ev, &lo, &hi);
+			if (be) {
+				u64 nlo = bswap_u(hi, 8);
+				u64 nhi = bswap_u(lo, 8);
+				lo = nlo; hi = nhi;
+			}
 			return cb_scalar_value(cl_iconst128(p->b, lo, hi), t);
 		}
 		if (cl == CL_VOID) cl = CL_I64;
 		i64 iv = exact_value_to_i64(ev);
+		if (be) iv = cast(i64)bswap_u(cast(u64)iv, cb_cl_type_size(cl));
 		return cb_scalar_value(cl_iconst(p->b, cl, iv), t);
 	}
 	case ExactValue_Float:
 	case ExactValue_Rational: {
 		Type *bt = base_type(t);
 		if (bt != nullptr && bt->kind == Type_Array) {
-			cbFlatType ft = cb_flatten_type(t);
-			if (ft.ok && ft.count == bt->Array.count) {
-				cbValue ev_elem = cb_emit_const_value(p, ev, bt->Array.elem);
-				cbValue out = {};
-				out.kind = cbVal_Scalars;
-				out.type = t;
-				out.scalars.count = ft.count;
-				for (isize i = 0; i < ft.count; i++) out.scalars.vals[i] = cb_as_scalar(p, ev_elem);
-				return out;
-			}
+			cbValue ev_elem = cb_emit_const_value(p, ev, bt->Array.elem);
+			return cb_broadcast_elem_to_array(p, ev_elem, t);
 		}
 		if (bt != nullptr && bt->kind == Type_Matrix) {
 			cbValue ev_elem = cb_emit_const_value(p, ev, bt->Matrix.elem);
@@ -174,8 +199,24 @@ gb_internal cbValue cb_emit_const_value(cbProcedure *p, ExactValue const &ev, Ty
 			if (bt->Basic.kind == Basic_f16be) bits = cast(u16)((bits >> 8) | (bits << 8));
 			return cb_scalar_value(cl_iconst(p->b, CL_I16, cast(i64)bits), t);
 		}
+		bool be = is_type_endian_big(t) && build_context.endian_kind == TargetEndian_Little;
 		if (cl == CL_F32) {
-			return cb_scalar_value(cl_f32const(p->b, cast(f32)fv), t);
+			f32 f32v = cast(f32)fv;
+			if (be) {
+				u32 bits = 0;
+				gb_memmove(&bits, &f32v, 4);
+				bits = ((bits & 0x000000FFu) << 24) | ((bits & 0x0000FF00u) << 8) | ((bits & 0x00FF0000u) >> 8) | ((bits & 0xFF000000u) >> 24);
+				return cb_scalar_value(cl_raw_bitcast(p->b, CL_F32, cl_iconst(p->b, CL_I32, cast(i64)bits)), t);
+			}
+			return cb_scalar_value(cl_f32const(p->b, f32v), t);
+		}
+		if (be) {
+			u64 bits = 0;
+			gb_memmove(&bits, &fv, 8);
+			bits = ((bits & 0x00000000FFFFFFFFull) << 32) | ((bits & 0xFFFFFFFF00000000ull) >> 32);
+			bits = ((bits & 0x0000FFFF0000FFFFull) << 16) | ((bits & 0xFFFF0000FFFF0000ull) >> 16);
+			bits = ((bits & 0x00FF00FF00FF00FFull) << 8)  | ((bits & 0xFF00FF00FF00FF00ull) >> 8);
+			return cb_scalar_value(cl_raw_bitcast(p->b, CL_F64, cl_iconst(p->b, CL_I64, cast(i64)bits)), t);
 		}
 		return cb_scalar_value(cl_f64const(p->b, fv), t);
 	}
@@ -222,7 +263,12 @@ gb_internal cbValue cb_emit_const_value(cbProcedure *p, ExactValue const &ev, Ty
 		v.kind = cbVal_Scalars;
 		v.type = t;
 		v.scalars.count = 2;
-		if (bt->kind == Type_Basic && bt->Basic.kind == Basic_complex64) {
+		if (bt->kind == Type_Basic && bt->Basic.kind == Basic_complex32) {
+			u16 r = f32_to_f16(cast(f32)exact_value_to_f64(ev.value_complex->real));
+			u16 i = f32_to_f16(cast(f32)exact_value_to_f64(ev.value_complex->imag));
+			v.scalars.vals[0] = cl_iconst(p->b, CL_I16, cast(i64)r);
+			v.scalars.vals[1] = cl_iconst(p->b, CL_I16, cast(i64)i);
+		} else if (bt->kind == Type_Basic && bt->Basic.kind == Basic_complex64) {
 			v.scalars.vals[0] = cl_f32const(p->b, cast(f32)exact_value_to_f64(ev.value_complex->real));
 			v.scalars.vals[1] = cl_f32const(p->b, cast(f32)exact_value_to_f64(ev.value_complex->imag));
 		} else {
@@ -237,7 +283,12 @@ gb_internal cbValue cb_emit_const_value(cbProcedure *p, ExactValue const &ev, Ty
 		v.kind = cbVal_Scalars;
 		v.type = t;
 		v.scalars.count = 4;
-		if (bt->kind == Type_Basic && bt->Basic.kind == Basic_quaternion128) {
+		if (bt->kind == Type_Basic && bt->Basic.kind == Basic_quaternion64) {
+			v.scalars.vals[0] = cl_iconst(p->b, CL_I16, cast(i64)f32_to_f16(cast(f32)exact_value_to_f64(ev.value_quaternion->imag)));
+			v.scalars.vals[1] = cl_iconst(p->b, CL_I16, cast(i64)f32_to_f16(cast(f32)exact_value_to_f64(ev.value_quaternion->jmag)));
+			v.scalars.vals[2] = cl_iconst(p->b, CL_I16, cast(i64)f32_to_f16(cast(f32)exact_value_to_f64(ev.value_quaternion->kmag)));
+			v.scalars.vals[3] = cl_iconst(p->b, CL_I16, cast(i64)f32_to_f16(cast(f32)exact_value_to_f64(ev.value_quaternion->real)));
+		} else if (bt->kind == Type_Basic && bt->Basic.kind == Basic_quaternion128) {
 			v.scalars.vals[0] = cl_f32const(p->b, cast(f32)exact_value_to_f64(ev.value_quaternion->imag));
 			v.scalars.vals[1] = cl_f32const(p->b, cast(f32)exact_value_to_f64(ev.value_quaternion->jmag));
 			v.scalars.vals[2] = cl_f32const(p->b, cast(f32)exact_value_to_f64(ev.value_quaternion->kmag));
@@ -260,6 +311,13 @@ gb_internal cbValue cb_emit_const_value(cbProcedure *p, ExactValue const &ev, Ty
 		return cb_scalar_value(cl_iconst(p->b, CL_I64, cast(i64)id), t);
 	}
 	case ExactValue_Procedure: {
+		if (ev.value_procedure != nullptr && ev.value_procedure->kind == Ast_ProcLit) {
+			Type *pt = t != nullptr ? t : ev.value_procedure->tav.type;
+			ClFuncId fid = cb_declare_anon_proc(p->gen, ev.value_procedure, pt);
+			if (fid == CL_INVALID_ID) return cb_zero_value(p, t);
+			ClFuncRef fref = cl_import_func(p->gen->mod, p->func, fid);
+			return cb_scalar_value(cl_func_addr(p->b, CL_I64, fref), t);
+		}
 		Entity *pe = entity_of_node(ev.value_procedure);
 		if (pe != nullptr && pe->kind == Entity_Procedure) {
 			ClFuncRef fref = cb_import_proc(p, pe);
@@ -294,12 +352,24 @@ gb_internal bool cb_encode_const_bytes(
 	Type *bt = base_type(type);
 	if (expr->tav.mode == Addressing_Constant) {
 		ExactValue ev = expr->tav.value();
+		if (bt->kind == Type_Array &&
+		    (ev.kind == ExactValue_Bool || ev.kind == ExactValue_Integer || ev.kind == ExactValue_Float || ev.kind == ExactValue_Rational)) {
+			i64 esz = type_size_of(bt->Array.elem);
+			for (i64 k = 0; k < bt->Array.count; k++) {
+				if (!cb_encode_const_bytes(gen, expr, bt->Array.elem, buf, base_off + k * esz, relocs)) return false;
+			}
+			return true;
+		}
 		i64 sz = type_size_of(type);
 		switch (ev.kind) {
 		case ExactValue_Bool:
 			if (sz >= 1) buf[base_off] = ev.value_bool ? 1 : 0;
 			return true;
 		case ExactValue_Integer: {
+			bool be = is_type_endian_big(type) && build_context.endian_kind == TargetEndian_Little;
+			auto reverse_bytes = [](u8 *p, i64 n) {
+				for (i64 i = 0; i < n / 2; i++) { u8 tmp = p[i]; p[i] = p[n - 1 - i]; p[n - 1 - i] = tmp; }
+			};
 			if (is_type_float(bt)) {
 				if (sz == 4) {
 					f32 f = cast(f32)exact_value_to_i64(ev);
@@ -308,6 +378,7 @@ gb_internal bool cb_encode_const_bytes(
 					f64 d = cast(f64)exact_value_to_i64(ev);
 					gb_memmove(buf + base_off, &d, 8);
 				}
+				if (be && sz >= 2) reverse_bytes(buf + base_off, sz);
 				return true;
 			}
 			i64 iv = exact_value_to_i64(ev);
@@ -319,22 +390,32 @@ gb_internal bool cb_encode_const_bytes(
 				gb_memmove(buf + base_off, &lo, 8);
 				gb_memmove(buf + base_off + 8, &hi, 8);
 			}
+			if (be && sz >= 2 && sz <= 16) reverse_bytes(buf + base_off, sz);
 			return true;
 		}
 		case ExactValue_Float:
 		case ExactValue_Rational: {
+			bool be = is_type_endian_big(type) && build_context.endian_kind == TargetEndian_Little;
 			f64 d = exact_value_to_f64(ev);
 			if (sz == 2) {
 				u16 h = f32_to_f16(cast(f32)d);
-				if (bt != nullptr && bt->kind == Type_Basic && bt->Basic.kind == Basic_f16be) {
+				if (be) {
 					h = cast(u16)((h >> 8) | (h << 8));
 				}
 				gb_memmove(buf + base_off, &h, 2);
 			} else if (sz == 4) {
 				f32 f = cast(f32)d;
 				gb_memmove(buf + base_off, &f, 4);
+				if (be) {
+					u8 *bp = buf + base_off;
+					u8 t0 = bp[0], t1 = bp[1]; bp[0] = bp[3]; bp[1] = bp[2]; bp[2] = t1; bp[3] = t0;
+				}
 			} else if (sz == 8) {
 				gb_memmove(buf + base_off, &d, 8);
+				if (be) {
+					u8 *bp = buf + base_off;
+					for (i64 i = 0; i < 4; i++) { u8 tmp = bp[i]; bp[i] = bp[7 - i]; bp[7 - i] = tmp; }
+				}
 			}
 			return true;
 		}
@@ -378,6 +459,14 @@ gb_internal bool cb_encode_const_bytes(
 			return true;
 		}
 		case ExactValue_Procedure: {
+			if (ev.value_procedure != nullptr && ev.value_procedure->kind == Ast_ProcLit) {
+				Type *pt = type != nullptr ? type : ev.value_procedure->tav.type;
+				ClFuncId fid = cb_declare_anon_proc(gen, ev.value_procedure, pt);
+				if (fid == CL_INVALID_ID) return false;
+				ClDataReloc r = {cast(u32)base_off, CL_RELOC_FUNC, fid, 0};
+				array_add(relocs, r);
+				return true;
+			}
 			Entity *pe = entity_of_node(ev.value_procedure);
 			if (pe != nullptr && pe->kind == Entity_Procedure) {
 				ClFuncId fid = cb_declare_proc(gen, pe);
@@ -390,6 +479,14 @@ gb_internal bool cb_encode_const_bytes(
 		default:
 			return false;
 		}
+	}
+	if (expr->kind == Ast_ProcLit) {
+		Type *pt = type != nullptr ? type : expr->tav.type;
+		ClFuncId fid = cb_declare_anon_proc(gen, expr, pt);
+		if (fid == CL_INVALID_ID) return false;
+		ClDataReloc r = {cast(u32)base_off, CL_RELOC_FUNC, fid, 0};
+		array_add(relocs, r);
+		return true;
 	}
 	if (expr->kind == Ast_CompoundLit && bt->kind == Type_Slice) {
 		isize n = expr->CompoundLit.elems.count;
