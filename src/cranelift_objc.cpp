@@ -11,7 +11,7 @@ gb_internal ClFuncId cb_objc_declare_runtime_func(
 	if (ClFuncId *found = string_map_get(&gen->objc_runtime_funcs, key)) {
 		return *found;
 	}
-	ClSig *sig = cl_sig_new(CL_CC_APPLE_AARCH64);
+	ClSig *sig = cl_sig_new(gen->default_cc);
 	for (isize i = 0; i < param_count; i++) {
 		cl_sig_add_param(sig, params[i], CL_PURPOSE_NORMAL);
 	}
@@ -978,9 +978,9 @@ gb_internal void cb_finalize_objc_names(cbGenerator *gen) {
 		cb_objc_get_or_create_class_global(gen, e->TypeName.objc_class_name, e->type);
 	}
 
-	ClSig *void_sig = cl_sig_new(CL_CC_APPLE_AARCH64);
+	ClSig *void_sig = cl_sig_new(gen->default_cc);
 	cbProcSig ps = {};
-	ps.cl_cc = CL_CC_APPLE_AARCH64;
+	ps.cl_cc = gen->default_cc;
 	ps.cl_sig = void_sig;
 	ps.ret.kind = cbAbi_Ignore;
 	array_init(&ps.params, temporary_allocator());

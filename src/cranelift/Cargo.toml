@@ -18,5 +18,4 @@ gimli = { version = "0.33.0", default-features = false, features = ["read", "wri
 
 [profile.release]
 opt-level = 3
-lto = "thin"
-codegen-units = 1
+lto = "off"

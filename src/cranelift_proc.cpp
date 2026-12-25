@@ -92,7 +92,7 @@ gb_internal bool cb_emit_proc_body_node(cbGenerator *gen, Entity *e, Type *type,
 
 	// Bind incoming ABI parameters
 	isize param_idx = 0;
-	if (sig->has_sret) {
+	if (sig->has_sret && !sig->sret_after_first_arg) {
 		p.has_sret = true;
 		p.sret_ptr = cl_block_param(p.b, p.entry_block, cast(size_t)(param_idx++));
 	}
@@ -108,6 +108,19 @@ gb_internal bool cb_emit_proc_body_node(cbGenerator *gen, Entity *e, Type *type,
 			ClValue indirect_ptr = 0;
 			if (arg.kind == cbAbi_Indirect) {
 				indirect_ptr = cl_block_param(p.b, p.entry_block, cast(size_t)(param_idx++));
+				// Odin parameters are immutable; reference the caller-provided pointer directly
+				// instead of copying large structs onto the callee's stack frame.
+				cbLocal *loc = permanent_alloc_item<cbLocal>();
+				loc->kind = cbLocal_Ref;
+				loc->type = pe->type;
+				loc->vars[0] = cl_declare_var(p.b, CL_I64);
+				cl_def_var(p.b, loc->vars[0], indirect_ptr);
+				map_set(&p.locals, pe, loc);
+				if (i == 0 && sig->has_sret && sig->sret_after_first_arg) {
+					p.has_sret = true;
+					p.sret_ptr = cl_block_param(p.b, p.entry_block, cast(size_t)(param_idx++));
+				}
+				continue;
 			} else if (arg.kind != cbAbi_Ignore) {
 				for (isize j = 0; j < arg.cl_count; j++) {
 					raw_vals[rcount++] = cl_block_param(p.b, p.entry_block, cast(size_t)(param_idx++));
@@ -116,6 +129,10 @@ gb_internal bool cb_emit_proc_body_node(cbGenerator *gen, Entity *e, Type *type,
 			cbLocal *loc = cb_create_local(&p, pe, pe->type);
 			cbValue pv = cb_unpack_value_from_abi(&p, arg, raw_vals, rcount, indirect_ptr);
 			cb_store_addr(&p, cb_local_to_addr(&p, loc), pv);
+			if (i == 0 && sig->has_sret && sig->sret_after_first_arg) {
+				p.has_sret = true;
+				p.sret_ptr = cl_block_param(p.b, p.entry_block, cast(size_t)(param_idx++));
+			}
 		}
 	}
 

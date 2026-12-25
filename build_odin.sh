@@ -193,6 +193,11 @@ if [ -z "$ODIN_NO_CRANELIFT" ] && [ -f "src/cranelift/Cargo.toml" ] && [ -n "$(c
 	if [ "$OS_NAME" = "Darwin" ] && [ "$OS_ARCH" = "arm64" ] && [ -f "src/cranelift/arm64_llvm_shims.c" ]; then
 		clang -O2 -arch arm64 -c src/cranelift/arm64_llvm_shims.c -o src/cranelift/arm64_llvm_shims.o
 	fi
+	if [ "$OS_ARCH" = "x86_64" ] || [ "$OS_ARCH" = "amd64" ]; then
+		if [ -f "src/cranelift/x64_llvm_shims.c" ]; then
+			cc -O2 -c src/cranelift/x64_llvm_shims.c -o src/cranelift/x64_llvm_shims.o
+		fi
+	fi
 	CPPFLAGS="$CPPFLAGS -DODIN_HAS_CRANELIFT=1 -Isrc/cranelift"
 	LDFLAGS="$LDFLAGS $CRANELIFT_LIB"
 fi

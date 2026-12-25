@@ -39,6 +39,8 @@ gb_internal String cb_entity_name(cbGenerator *gen, Entity *e) {
 			name = cold->link_name;
 		} else if (e->Variable.is_foreign) {
 			name = e->token.string;
+		} else if (e->Variable.is_export) {
+			name = cold->link_name.len != 0 ? cold->link_name : e->token.string;
 		} else {
 			gbString s = gb_string_make(permanent_allocator(), "");
 			if (e->pkg != nullptr && e->pkg->name.len != 0) {
@@ -63,7 +65,30 @@ gb_internal bool cb_is_c_calling_conv(ProcCallingConvention cc) {
 	case ProcCC_Win64:
 	case ProcCC_SysV:
 	case ProcCC_VectorCall:
+	case ProcCC_COM:
 		return true;
+	default:
+		return false;
+	}
+}
+
+gb_internal bool cb_is_com_aggregate_return(Type *t) {
+	if (t == nullptr || cb_is_zero_sized(t)) return false;
+	Type *bt = base_type(t);
+	switch (bt->kind) {
+	case Type_Struct:
+	case Type_Array:
+	case Type_EnumeratedArray:
+	case Type_SimdVector:
+	case Type_Matrix:
+	case Type_Union:
+	case Type_Slice:
+	case Type_DynamicArray:
+	case Type_Tuple:
+		return true;
+	case Type_Basic:
+		return bt->Basic.kind == Basic_string || bt->Basic.kind == Basic_string16 || bt->Basic.kind == Basic_any ||
+		       is_type_complex(bt) || is_type_quaternion(bt);
 	default:
 		return false;
 	}
@@ -87,9 +112,23 @@ gb_internal cbAbiArg cb_classify_c_arg(Type *t, bool is_ret) {
 		return a;
 	}
 
+	if (cb_is_win64()) {
+		if (sz == 1 || sz == 2 || sz == 4 || sz == 8) {
+			a.kind = cbAbi_PackedInt;
+			a.cl_types[0] = cb_int_cl_type(sz);
+			a.cl_count = 1;
+			return a;
+		}
+		a.kind = cbAbi_Indirect;
+		a.cl_types[0] = CL_I64;
+		a.cl_count = 1;
+		a.needs_copy = !is_ret;
+		return a;
+	}
+
 	u32 hfa_cl = CL_VOID;
 	isize hfa_n = 0;
-	if (cb_is_hfa(t, &hfa_cl, &hfa_n)) {
+	if (!cb_is_sysv_x64() && cb_is_hfa(t, &hfa_cl, &hfa_n)) {
 		a.kind = cbAbi_Direct;
 		a.cl_count = hfa_n;
 		for (isize i = 0; i < hfa_n; i++) {
@@ -116,14 +155,14 @@ gb_internal cbAbiArg cb_classify_c_arg(Type *t, bool is_ret) {
 		return a;
 	}
 
-	gb_unused(is_ret);
 	a.kind = cbAbi_Indirect;
 	a.cl_types[0] = CL_I64;
 	a.cl_count = 1;
+	a.needs_copy = !is_ret;
 	return a;
 }
 
-gb_internal cbAbiArg cb_classify_odin_arg(Type *t) {
+gb_internal cbAbiArg cb_classify_odin_arg(Type *t, bool is_ret) {
 	cbAbiArg a = {};
 	a.type = t;
 	if (t == nullptr || cb_is_zero_sized(t)) {
@@ -138,12 +177,32 @@ gb_internal cbAbiArg cb_classify_odin_arg(Type *t) {
 			a.kind = cbAbi_Ignore;
 			return a;
 		}
-		a.kind = cbAbi_Direct;
-		a.cl_count = count;
-		for (isize i = 0; i < count; i++) {
-			a.cl_types[i] = leaves[i].cl_type;
+		bool fits = true;
+		if (is_ret && build_context.metrics.arch == TargetArch_amd64) {
+			isize int_slots = 0;
+			isize flt_slots = 0;
+			for (isize i = 0; i < count; i++) {
+				u32 ct = leaves[i].cl_type;
+				if (ct == CL_F32 || ct == CL_F64 || ct >= CL_I8X16) {
+					flt_slots += 1;
+				} else if (ct == CL_I128) {
+					int_slots += 2;
+				} else {
+					int_slots += 1;
+				}
+			}
+			if (int_slots > 2 || flt_slots > 2) {
+				fits = false;
+			}
 		}
-		return a;
+		if (fits) {
+			a.kind = cbAbi_Direct;
+			a.cl_count = count;
+			for (isize i = 0; i < count; i++) {
+				a.cl_types[i] = leaves[i].cl_type;
+			}
+			return a;
+		}
 	}
 	a.kind = cbAbi_Indirect;
 	a.cl_types[0] = CL_I64;
@@ -152,13 +211,18 @@ gb_internal cbAbiArg cb_classify_odin_arg(Type *t) {
 }
 
 gb_internal cbProcSig *cb_compute_proc_sig(cbGenerator *gen, Type *proc_type, bool is_foreign, bool is_export, bool is_c_vararg) {
-	gb_unused(gen);
 	Type *bt = base_type(proc_type);
 	GB_ASSERT(bt->kind == Type_Proc);
 
 	cbProcSig *ps = permanent_alloc_item<cbProcSig>();
 	ps->odin_cc = bt->Proc.calling_convention;
-	ps->cl_cc = CL_CC_APPLE_AARCH64;
+	if (ps->odin_cc == ProcCC_Win64) {
+		ps->cl_cc = CL_CC_WINDOWS_FASTCALL;
+	} else if (ps->odin_cc == ProcCC_SysV) {
+		ps->cl_cc = CL_CC_SYSTEM_V;
+	} else {
+		ps->cl_cc = gen->default_cc;
+	}
 	ps->is_foreign = is_foreign;
 	ps->is_c_vararg = is_c_vararg || bt->Proc.c_vararg;
 	ps->is_closure = bt->Proc.is_closure;
@@ -173,13 +237,23 @@ gb_internal cbProcSig *cb_compute_proc_sig(cbGenerator *gen, Type *proc_type, bo
 	// Return type classification
 	Type *ret_type = cb_unwrap_single_tuple(bt->Proc.results);
 	if (ret_type != nullptr && !cb_is_zero_sized(ret_type)) {
-		ps->ret = use_c_abi ? cb_classify_c_arg(ret_type, true) : cb_classify_odin_arg(ret_type);
-		if (ps->ret.kind == cbAbi_Indirect) {
+		if (build_context.metrics.os == TargetOs_windows && ps->odin_cc == ProcCC_COM &&
+		    cb_is_com_aggregate_return(ret_type) && bt->Proc.params != nullptr && bt->Proc.params->Tuple.variables.count > 0) {
+			// Windows COM (MSVC C++ member-function ABI): all aggregate return values (even <= 8B
+			// structs like D3D12_CPU_DESCRIPTOR_HANDLE) are returned via a hidden sret pointer
+			// passed in the second parameter slot (RDX on x64), immediately after `this` (RCX).
+			ps->ret = cbAbiArg{cbAbi_Indirect, ret_type, {CL_I64}, 1, type_size_of(ret_type), false};
 			ps->has_sret = true;
-			cl_sig_add_param(cl_sig, CL_I64, CL_PURPOSE_SRET);
-		} else if (ps->ret.kind == cbAbi_Direct || ps->ret.kind == cbAbi_PackedInt) {
-			for (isize i = 0; i < ps->ret.cl_count; i++) {
-				cl_sig_add_return(cl_sig, ps->ret.cl_types[i]);
+			ps->sret_after_first_arg = true;
+		} else {
+			ps->ret = use_c_abi ? cb_classify_c_arg(ret_type, true) : cb_classify_odin_arg(ret_type, true);
+			if (ps->ret.kind == cbAbi_Indirect) {
+				ps->has_sret = true;
+				cl_sig_add_param(cl_sig, CL_I64, CL_PURPOSE_SRET);
+			} else if (ps->ret.kind == cbAbi_Direct || ps->ret.kind == cbAbi_PackedInt) {
+				for (isize i = 0; i < ps->ret.cl_count; i++) {
+					cl_sig_add_return(cl_sig, ps->ret.cl_types[i]);
+				}
 			}
 		}
 	} else {
@@ -198,13 +272,16 @@ gb_internal cbProcSig *cb_compute_proc_sig(cbGenerator *gen, Type *proc_type, bo
 			}
 			bool is_by_ptr = (pe->flags & EntityFlag_ByPtr) != 0;
 			cbAbiArg arg = is_by_ptr
-				? cbAbiArg{cbAbi_Indirect, pe->type, {CL_I64}, 1, pe->type != nullptr ? type_size_of(pe->type) : 8}
-				: (use_c_abi ? cb_classify_c_arg(pe->type, false) : cb_classify_odin_arg(pe->type));
+				? cbAbiArg{cbAbi_Indirect, pe->type, {CL_I64}, 1, pe->type != nullptr ? type_size_of(pe->type) : 8, false}
+				: (use_c_abi ? cb_classify_c_arg(pe->type, false) : cb_classify_odin_arg(pe->type, false));
 			array_add(&ps->params, arg);
 			if (arg.kind != cbAbi_Ignore) {
 				for (isize j = 0; j < arg.cl_count; j++) {
 					cl_sig_add_param(cl_sig, arg.cl_types[j], CL_PURPOSE_NORMAL);
 				}
+			}
+			if (i == 0 && ps->has_sret && ps->sret_after_first_arg) {
+				cl_sig_add_param(cl_sig, CL_I64, CL_PURPOSE_NORMAL);
 			}
 		}
 	}
@@ -222,6 +299,14 @@ gb_internal cbProcSig *cb_compute_proc_sig(cbGenerator *gen, Type *proc_type, bo
 gb_internal void cb_pack_value_for_abi(cbProcedure *p, cbValue val, cbAbiArg const &arg, Array<ClValue> *out) {
 	if (arg.kind == cbAbi_Ignore) return;
 	if (arg.kind == cbAbi_Indirect) {
+		if (arg.needs_copy && arg.type != nullptr && !cb_is_zero_sized(arg.type)) {
+			i64 sz = gb_max(1, type_size_of(arg.type));
+			i64 al = gb_max(1, type_align_of(arg.type));
+			ClValue tmp = cb_alloc_temp_ptr(p, sz, al);
+			cb_store_to_ptr(p, tmp, val, arg.type);
+			array_add(out, tmp);
+			return;
+		}
 		array_add(out, cb_value_to_ptr(p, val));
 		return;
 	}
@@ -332,8 +417,35 @@ gb_internal ClFuncId cb_declare_proc(cbGenerator *gen, Entity *e) {
 			{"llvm.rint.f32", "rintf"}, {"llvm.rint.f64", "rint"},
 			{"llvm.nearbyint.f32", "nearbyintf"}, {"llvm.nearbyint.f64", "nearbyint"},
 			{"llvm.fma.f32", "fmaf"}, {"llvm.fma.f64", "fma"},
+			{"llvm.fmuladd.f32", "fmaf"}, {"llvm.fmuladd.f64", "fma"},
 			{"llvm.minnum.f32", "fminf"}, {"llvm.minnum.f64", "fmin"},
 			{"llvm.maxnum.f32", "fmaxf"}, {"llvm.maxnum.f64", "fmax"},
+			{"llvm.x86.pclmulqdq", "cl_llvm_x86_pclmulqdq"},
+			{"llvm.x86.pclmulqdq.256", "cl_llvm_x86_pclmulqdq_256"},
+			{"llvm.x86.ssse3.pshuf.b.128", "cl_llvm_x86_ssse3_pshuf_b_128"},
+			{"llvm.x86.avx2.psad.bw", "cl_llvm_x86_avx2_psad_bw"},
+			{"llvm.x86.avx2.pmadd.wd", "cl_llvm_x86_avx2_pmadd_wd"},
+			{"llvm.x86.avx2.pmadd.ub.sw", "cl_llvm_x86_avx2_pmadd_ub_sw"},
+			{"llvm.x86.sha256msg1", "cl_llvm_x86_sha256msg1"},
+			{"llvm.x86.sha256msg2", "cl_llvm_x86_sha256msg2"},
+			{"llvm.x86.sha256rnds2", "cl_llvm_x86_sha256rnds2"},
+			{"llvm.x86.vsha512msg1", "cl_llvm_x86_vsha512msg1"},
+			{"llvm.x86.vsha512msg2", "cl_llvm_x86_vsha512msg2"},
+			{"llvm.x86.vsha512rnds2", "cl_llvm_x86_vsha512rnds2"},
+			{"llvm.x86.sha1msg1", "cl_llvm_x86_sha1msg1"},
+			{"llvm.x86.sha1msg2", "cl_llvm_x86_sha1msg2"},
+			{"llvm.x86.sha1nexte", "cl_llvm_x86_sha1nexte"},
+			{"llvm.x86.sha1rnds4", "cl_llvm_x86_sha1rnds4"},
+			{"llvm.x86.aesni.aesenc", "cl_llvm_x86_aesenc"},
+			{"llvm.x86.aesni.aesenclast", "cl_llvm_x86_aesenclast"},
+			{"llvm.x86.aesni.aesdec", "cl_llvm_x86_aesdec"},
+			{"llvm.x86.aesni.aesdeclast", "cl_llvm_x86_aesdeclast"},
+			{"llvm.x86.aesni.aesimc", "cl_llvm_x86_aesimc"},
+			{"llvm.x86.aesni.aeskeygenassist", "cl_llvm_x86_aeskeygenassist"},
+			{"llvm.x86.aesni.aesenc.256", "cl_llvm_x86_aesenc_256"},
+			{"llvm.x86.aesni.aesenclast.256", "cl_llvm_x86_aesenclast_256"},
+			{"llvm.x86.aesni.aesdec.256", "cl_llvm_x86_aesdec_256"},
+			{"llvm.x86.aesni.aesdeclast.256", "cl_llvm_x86_aesdeclast_256"},
 		};
 		for (isize i = 0; i < cast(isize)gb_count_of(math_map); i++) {
 			if (name == make_string_c(math_map[i].llvm)) {
@@ -372,6 +484,10 @@ gb_internal ClFuncId cb_declare_proc(cbGenerator *gen, Entity *e) {
 		cb_report_error("cl_declare_func failed", err);
 		gen->had_error = true;
 	}
+	if (is_export && !is_foreign && build_context.metrics.os == TargetOs_windows &&
+	    build_context.build_mode == BuildMode_DynamicLibrary) {
+		cl_module_add_dllexport(gen->mod, cname, false);
+	}
 	map_set(&gen->func_ids, e, fid);
 	if (!is_foreign) {
 		cb_queue_proc(gen, e);
@@ -398,6 +514,10 @@ gb_internal ClDataId cb_declare_global(cbGenerator *gen, Entity *e) {
 	if (did == CL_INVALID_ID) {
 		cb_report_error("cl_declare_data failed", err);
 		gen->had_error = true;
+	}
+	if (e->Variable.is_export && !e->Variable.is_foreign && build_context.metrics.os == TargetOs_windows &&
+	    build_context.build_mode == BuildMode_DynamicLibrary) {
+		cl_module_add_dllexport(gen->mod, cname, true);
 	}
 	map_set(&gen->data_ids, e, did);
 	return did;

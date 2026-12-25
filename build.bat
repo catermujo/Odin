@@ -107,7 +107,28 @@ set libs= ^
 set odin_res=misc\odin.res
 set odin_rc=misc\odin.rc
 
-set linker_flags= -incremental:no -opt:ref -subsystem:console -MANIFEST:EMBED
+set linker_flags= -incremental:no -opt:ref -subsystem:console -MANIFEST:EMBED -stack:16777216
+
+if "%ODIN_NO_CRANELIFT%" == "" (
+	if exist src\cranelift\Cargo.toml (
+		where /Q cargo.exe && (
+			if %release_mode% EQU 1 (
+				set RUSTFLAGS=-C target-feature=+crt-static
+			) else (
+				set RUSTFLAGS=
+			)
+			cargo build --release --manifest-path src\cranelift\Cargo.toml
+			if !errorlevel! neq 0 goto end_of_build
+			if exist src\cranelift\x64_llvm_shims.c (
+				cl /nologo /O2 /Zl /GS- /c src\cranelift\x64_llvm_shims.c /Fosrc\cranelift\x64_llvm_shims.obj
+				if !errorlevel! neq 0 goto end_of_build
+			)
+			set compiler_includes=!compiler_includes! /Isrc\cranelift
+			set compiler_defines=!compiler_defines! -DODIN_HAS_CRANELIFT=1
+			set libs=!libs! src\cranelift\target\release\cranelift_odin.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib advapi32.lib
+		)
+	)
+)
 
 if %release_mode% EQU 0 ( rem Debug
 	set linker_flags=%linker_flags% -debug /NATVIS:src\odin_compiler.natvis

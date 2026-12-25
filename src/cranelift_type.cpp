@@ -480,6 +480,7 @@ gb_internal ClValue cb_as_scalar(cbProcedure *p, cbValue v) {
 }
 
 gb_internal void cb_store_to_ptr(cbProcedure *p, ClValue ptr, cbValue v, Type *dst_type) {
+	if (p->block_terminated) return;
 	Type *t = dst_type != nullptr ? dst_type : v.type;
 	if (t == nullptr || cb_is_zero_sized(t)) return;
 	if (v.kind == cbVal_Empty) {
@@ -745,6 +746,7 @@ gb_internal cbValue cb_load_addr(cbProcedure *p, cbAddr addr) {
 }
 
 gb_internal void cb_store_addr(cbProcedure *p, cbAddr addr, cbValue v) {
+	if (p->block_terminated) return;
 	switch (addr.kind) {
 	case cbAddr_Empty:
 		return;

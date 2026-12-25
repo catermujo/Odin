@@ -134,19 +134,30 @@ gb_internal u32 cb_opt_level(void) {
 }
 
 gb_internal bool cb_is_supported_target(void) {
-	return build_context.metrics.arch == TargetArch_arm64 &&
-	       build_context.metrics.os == TargetOs_darwin;
+	if (build_context.metrics.arch == TargetArch_arm64 &&
+	    build_context.metrics.os == TargetOs_darwin) {
+		return true;
+	}
+	if (build_context.metrics.arch == TargetArch_amd64 &&
+	    (build_context.metrics.os == TargetOs_windows || build_context.metrics.os == TargetOs_linux)) {
+		return true;
+	}
+	return false;
 }
 
 gb_internal bool cb_emit_startup_and_main(cbGenerator *gen, ClFuncId *out_startup, ClFuncId *out_cleanup) {
 	char *err = nullptr;
 	bool is_exe = (build_context.build_mode == BuildMode_Executable);
+	bool is_darwin_arm64 = cb_is_darwin_arm64();
+	bool is_windows = (build_context.metrics.os == TargetOs_windows);
 
 	// 1. __$startup_runtime (runs ObjC registration + non-const global inits + @(init) procs)
-	ClSig *void_sig = cl_sig_new(CL_CC_APPLE_AARCH64);
-	gen->objc_init_id = cl_declare_func(gen->mod, "__$init_objc_names", CL_LINKAGE_LOCAL, void_sig, &err);
+	ClSig *void_sig = cl_sig_new(gen->default_cc);
+	if (is_darwin_arm64) {
+		gen->objc_init_id = cl_declare_func(gen->mod, "__$init_objc_names", CL_LINKAGE_LOCAL, void_sig, &err);
+	}
 
-	ClSig *rt_sig = cl_sig_new(CL_CC_APPLE_AARCH64);
+	ClSig *rt_sig = cl_sig_new(gen->default_cc);
 	cl_sig_add_param(rt_sig, CL_I64, CL_PURPOSE_NORMAL);
 	ClFuncId startup_id = cl_declare_func(gen->mod, "__$startup_runtime", CL_LINKAGE_LOCAL, rt_sig, &err);
 	ClFuncId cleanup_id = cl_declare_func(gen->mod, "__$cleanup_runtime", CL_LINKAGE_LOCAL, rt_sig, &err);
@@ -161,7 +172,7 @@ gb_internal bool cb_emit_startup_and_main(cbGenerator *gen, ClFuncId *out_startu
 	cl_define_data(gen->mod, cleanup_guard_did, nullptr, 1, true, 1, nullptr, nullptr, 0, &err);
 
 	cbProcSig ps = {};
-	ps.cl_cc = CL_CC_APPLE_AARCH64;
+	ps.cl_cc = gen->default_cc;
 	ps.cl_sig = rt_sig;
 	ps.has_context = true;
 	ps.ret.kind = cbAbi_Ignore;
@@ -185,8 +196,10 @@ gb_internal bool cb_emit_startup_and_main(cbGenerator *gen, ClFuncId *out_startu
 		cb_start_block(&p, run_blk);
 		cl_store(p.b, cl_iconst(p.b, CL_I8, 1), sptr, 0, CL_MEM_NORMAL);
 
-		ClFuncRef objc_ref = cl_import_func(gen->mod, p.func, gen->objc_init_id);
-		cl_call(p.b, objc_ref, nullptr, 0, nullptr, 0);
+		if (is_darwin_arm64 && gen->objc_init_id != CL_INVALID_ID) {
+			ClFuncRef objc_ref = cl_import_func(gen->mod, p.func, gen->objc_init_id);
+			cl_call(p.b, objc_ref, nullptr, 0, nullptr, 0);
+		}
 
 		for (Entity *ge : gen->nonconst_globals) {
 			DeclInfo *decl = decl_info_of_entity(ge);
@@ -250,13 +263,17 @@ gb_internal bool cb_emit_startup_and_main(cbGenerator *gen, ClFuncId *out_startu
 	cl_sig_free(rt_sig);
 	cl_sig_free(void_sig);
 
-	// 3. Exported C main(argc, argv) -> i32
+	// 3. Exported C main(argc, argv) -> i32 (or wmain / mainCRTStartup on Windows)
 	if (is_exe && !build_context.no_entry_point) {
-		ClSig *main_sig = cl_sig_new(CL_CC_APPLE_AARCH64);
-		cl_sig_add_param(main_sig, CL_I32, CL_PURPOSE_NORMAL);
-		cl_sig_add_param(main_sig, CL_I64, CL_PURPOSE_NORMAL);
+		bool is_win_nocrt = is_windows && build_context.no_crt;
+		char const *entry_name = is_win_nocrt ? "mainCRTStartup" : (is_windows ? "wmain" : "main");
+		ClSig *main_sig = cl_sig_new(gen->default_cc);
+		if (!is_win_nocrt) {
+			cl_sig_add_param(main_sig, CL_I32, CL_PURPOSE_NORMAL);
+			cl_sig_add_param(main_sig, CL_I64, CL_PURPOSE_NORMAL);
+		}
 		cl_sig_add_return(main_sig, CL_I32);
-		ClFuncId main_id = cl_declare_func(gen->mod, "main", CL_LINKAGE_EXPORT, main_sig, &err);
+		ClFuncId main_id = cl_declare_func(gen->mod, entry_name, CL_LINKAGE_EXPORT, main_sig, &err);
 
 		ClFunc *main_func = cl_func_new(main_sig);
 		cl_sig_free(main_sig);
@@ -266,11 +283,10 @@ gb_internal bool cb_emit_startup_and_main(cbGenerator *gen, ClFuncId *out_startu
 		cl_switch_to_block(b, entry_blk);
 		cl_seal_block(b, entry_blk);
 
-		ClValue argc_val = cl_block_param(b, entry_blk, 0);
-		ClValue argv_val = cl_block_param(b, entry_blk, 1);
-
-		// Populate runtime.args__ = []cstring(argv[:argc]) (union #no_nil { []cstring, []cstring16 })
-		if (gen->args_entity != nullptr) {
+		// Populate runtime.args__ = []cstring(argv[:argc]) or []cstring16(argv[:argc]) on Windows
+		if (!is_win_nocrt && gen->args_entity != nullptr) {
+			ClValue argc_val = cl_block_param(b, entry_blk, 0);
+			ClValue argv_val = cl_block_param(b, entry_blk, 1);
 			ClDataId args_did = cb_declare_global(gen, gen->args_entity);
 			ClGlobalValue args_gv = cl_import_data(gen->mod, main_func, args_did);
 			ClValue args_ptr = cl_symbol_value(b, CL_I64, args_gv);
@@ -281,8 +297,17 @@ gb_internal bool cb_emit_startup_and_main(cbGenerator *gen, ClFuncId *out_startu
 				i64 ts = union_tag_size(args_bt);
 				if (ts > 0) {
 					i64 toff = align_formula(args_bt->Union.variant_block_size, ts);
-					cl_store(b, cl_iconst(b, cb_int_cl_type(ts), 0), args_ptr, cast(i32)toff, CL_MEM_NORMAL);
+					Type *slice_t = alloc_type_slice(is_windows ? t_cstring16 : t_cstring);
+					i64 tag_idx = cb_union_variant_index(args_bt, slice_t);
+					if (tag_idx < 0) tag_idx = is_windows ? 1 : 0;
+					cl_store(b, cl_iconst(b, cb_int_cl_type(ts), tag_idx), args_ptr, cast(i32)toff, CL_MEM_NORMAL);
 				}
+			}
+		} else if (is_win_nocrt) {
+			if (Entity *setup_args = cb_find_runtime_proc(gen, "_windows_setup_args")) {
+				ClFuncId sa_fid = cb_declare_proc(gen, setup_args);
+				ClFuncRef sa_ref = cl_import_func(gen->mod, main_func, sa_fid);
+				cl_call(b, sa_ref, nullptr, 0, nullptr, 0);
 			}
 		}
 
@@ -441,7 +466,7 @@ gb_internal bool cb_emit_startup_and_main(cbGenerator *gen, ClFuncId *out_startu
 gb_internal bool cb_generate_code(cbGenerator *gen, CodeGenGlobalPlan const &plan) {
 	if (!cb_is_supported_target()) {
 		gb_printf_err(
-			"Error (cranelift): unsupported target '%.*s' (M1a supports darwin_arm64 only)\n",
+			"Error (cranelift): unsupported target '%.*s' (supported: darwin_arm64, windows_amd64, linux_amd64)\n",
 			LIT(build_context.metrics.target_triplet)
 		);
 		return false;
@@ -451,7 +476,7 @@ gb_internal bool cb_generate_code(cbGenerator *gen, CodeGenGlobalPlan const &pla
 	    build_context.build_mode != BuildMode_Object &&
 	    build_context.build_mode != BuildMode_DynamicLibrary) {
 		gb_printf_err(
-			"Error (cranelift M1a): unsupported build mode %d\n",
+			"Error (cranelift): unsupported build mode %d\n",
 			cast(int)build_context.build_mode
 		);
 		return false;
@@ -459,8 +484,12 @@ gb_internal bool cb_generate_code(cbGenerator *gen, CodeGenGlobalPlan const &pla
 
 	char *err = nullptr;
 	char const *triple = alloc_cstring(temporary_allocator(), build_context.metrics.target_triplet);
+	char const *cpu_features = "";
+	if (build_context.metrics.arch == TargetArch_amd64) {
+		cpu_features = "has_sse3,has_ssse3,has_sse41,has_sse42,has_popcnt,has_cmpxchg16b";
+	}
 	u32 opt_level = cb_opt_level();
-	gen->mod = cl_module_new("odin_main", triple, "", opt_level, true, true, &err);
+	gen->mod = cl_module_new("odin_main", triple, cpu_features, opt_level, true, true, &err);
 	if (gen->mod == nullptr) {
 		cb_report_error("cl_module_new failed", err);
 		return false;
@@ -614,7 +643,7 @@ gb_internal bool cb_generate_code(cbGenerator *gen, CodeGenGlobalPlan const &pla
 		cb_emit_type_info_data(gen);
 		drain_queues();
 	}
-	if (!gen->had_error) {
+	if (!gen->had_error && cb_is_darwin_arm64()) {
 		if (gb_get_env("ODIN_CB_TRACE", temporary_allocator()) != nullptr) gb_printf_err("[cb] finalize objc_names\n");
 		cb_finalize_objc_names(gen);
 		drain_queues();
@@ -628,6 +657,8 @@ gb_internal bool cb_generate_code(cbGenerator *gen, CodeGenGlobalPlan const &pla
 	String obj_path = {};
 	if (build_context.build_mode == BuildMode_Object) {
 		obj_path = path_to_string(permanent_allocator(), build_context.build_paths[BuildPath_Output]);
+	} else if (build_context.metrics.os == TargetOs_windows) {
+		obj_path = build_temp_file(str_lit("cranelift_main.obj"));
 	} else {
 		obj_path = build_temp_file(str_lit("cranelift_main.o"));
 	}
@@ -645,10 +676,21 @@ gb_internal bool cb_generate_code(cbGenerator *gen, CodeGenGlobalPlan const &pla
 
 	array_add(&gen->output_object_paths, obj_path);
 #if defined(GB_SYSTEM_OSX) && defined(__aarch64__)
-	String shim_obj = concatenate3_strings(permanent_allocator(), build_context.ODIN_ROOT, str_lit("/src/cranelift/arm64_llvm_shims.o"), str_lit(""));
-	if (gb_file_exists(alloc_cstring(temporary_allocator(), shim_obj))) {
-		array_add(&gen->output_object_paths, shim_obj);
+	if (build_context.metrics.arch == TargetArch_arm64 && build_context.metrics.os == TargetOs_darwin) {
+		String shim_obj = concatenate3_strings(permanent_allocator(), build_context.ODIN_ROOT, str_lit("/src/cranelift/arm64_llvm_shims.o"), str_lit(""));
+		if (gb_file_exists(alloc_cstring(temporary_allocator(), shim_obj))) {
+			array_add(&gen->output_object_paths, shim_obj);
+		}
 	}
 #endif
+	if (build_context.metrics.arch == TargetArch_amd64) {
+		String shim_rel = build_context.metrics.os == TargetOs_windows
+			? str_lit("\\src\\cranelift\\x64_llvm_shims.obj")
+			: str_lit("/src/cranelift/x64_llvm_shims.o");
+		String shim_obj = concatenate3_strings(permanent_allocator(), build_context.ODIN_ROOT, shim_rel, str_lit(""));
+		if (gb_file_exists(alloc_cstring(temporary_allocator(), shim_obj))) {
+			array_add(&gen->output_object_paths, shim_obj);
+		}
+	}
 	return true;
 }
