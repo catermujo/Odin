@@ -48,6 +48,49 @@ gb_internal ClDataId cb_intern_string16_literal(cbGenerator *gen, String16 s) {
 	return did;
 }
 
+gb_internal ClDataId cb_intern_string_slice_data(cbGenerator *gen, String s, Type *slice_type, i64 *out_len) {
+	Type *bt = base_type(slice_type);
+	GB_ASSERT(bt->kind == Type_Slice);
+	i64 data_len = s.len;
+	i64 align = 1;
+	if (!is_type_u8_slice(slice_type)) {
+		Type *elem = bt->Slice.elem;
+		i64 sz = type_size_of(elem);
+		align = gb_max(type_align_of(elem), cast(i64)MINIMUM_SLICE_ALIGNMENT);
+		GB_ASSERT(sz > 0);
+		data_len /= sz;
+	}
+	*out_len = data_len;
+	if (s.len == 0) return CL_INVALID_ID;
+	if (align <= 1) return cb_intern_string_literal(gen, s);
+	u8 *buf = gb_alloc_array(temporary_allocator(), u8, s.len + 1);
+	gb_memmove(buf, s.text, s.len);
+	buf[s.len] = 0;
+	return cb_intern_rodata_blob(gen, buf, s.len + 1, align, nullptr, 0, ".sload.");
+}
+
+gb_internal ClDataId cb_intern_string16_slice_data(cbGenerator *gen, String16 s, Type *slice_type, i64 *out_len) {
+	Type *bt = base_type(slice_type);
+	GB_ASSERT(bt->kind == Type_Slice);
+	i64 data_len = s.len;
+	i64 align = 2;
+	if (!is_type_u16_slice(slice_type)) {
+		Type *elem = bt->Slice.elem;
+		i64 sz = type_size_of(elem);
+		align = gb_max(type_align_of(elem), cast(i64)MINIMUM_SLICE_ALIGNMENT);
+		GB_ASSERT(sz > 0);
+		data_len /= sz;
+	}
+	*out_len = data_len;
+	if (s.len == 0) return CL_INVALID_ID;
+	if (align <= 2) return cb_intern_string16_literal(gen, s);
+	isize byte_len = (s.len + 1) * 2;
+	u8 *buf = gb_alloc_array(temporary_allocator(), u8, byte_len);
+	gb_zero_size(buf, byte_len);
+	gb_memmove(buf, s.text, s.len * 2);
+	return cb_intern_rodata_blob(gen, buf, byte_len, align, nullptr, 0, ".sload16.");
+}
+
 gb_internal void cb_exact_int_to_bytes(ExactValue const &ev, u8 *buf, i64 sz) {
 	gb_zero_size(buf, sz);
 	ExactValue iv = exact_value_to_integer(ev);
@@ -484,12 +527,52 @@ gb_internal cbValue cb_emit_const_value(cbProcedure *p, ExactValue const &ev_in,
 	}
 	case ExactValue_String: {
 		String s = ev.value_string;
-		ClDataId did = cb_intern_string_literal(p->gen, s);
-		ClGlobalValue gv = cl_import_data(p->gen->mod, p->func, did);
-		ClValue ptr = cl_symbol_value(p->b, CL_I64, gv);
 		Type *bt = base_type(t);
+		if (bt->kind == Type_Slice) {
+			i64 elem_len = 0;
+			ClDataId did = cb_intern_string_slice_data(p->gen, s, t, &elem_len);
+			ClValue ptr = did != CL_INVALID_ID
+				? cl_symbol_value(p->b, CL_I64, cl_import_data(p->gen->mod, p->func, did))
+				: cl_iconst(p->b, CL_I64, 0);
+			cbValue v = {};
+			v.kind = cbVal_Scalars;
+			v.type = t;
+			v.scalars.count = 2;
+			v.scalars.vals[0] = ptr;
+			v.scalars.vals[1] = cl_iconst(p->b, CL_I64, elem_len);
+			return v;
+		}
+		if (bt->kind == Type_Basic && (bt->Basic.kind == Basic_string16 || bt->Basic.kind == Basic_cstring16)) {
+			String16 s16 = string_to_string16(temporary_allocator(), s);
+			if (bt->Basic.kind == Basic_cstring16) {
+				ClDataId did = cb_intern_string16_literal(p->gen, s16);
+				ClGlobalValue gv = cl_import_data(p->gen->mod, p->func, did);
+				return cb_scalar_value(cl_symbol_value(p->b, CL_I64, gv), t);
+			}
+			ClValue ptr = cl_iconst(p->b, CL_I64, 0);
+			if (s16.len > 0) {
+				ClDataId did = cb_intern_string16_literal(p->gen, s16);
+				ClGlobalValue gv = cl_import_data(p->gen->mod, p->func, did);
+				ptr = cl_symbol_value(p->b, CL_I64, gv);
+			}
+			cbValue v = {};
+			v.kind = cbVal_Scalars;
+			v.type = t;
+			v.scalars.count = 2;
+			v.scalars.vals[0] = ptr;
+			v.scalars.vals[1] = cl_iconst(p->b, CL_I64, s16.len);
+			return v;
+		}
 		if (bt->kind == Type_Basic && bt->Basic.kind == Basic_cstring) {
-			return cb_scalar_value(ptr, t);
+			ClDataId did = cb_intern_string_literal(p->gen, s);
+			ClGlobalValue gv = cl_import_data(p->gen->mod, p->func, did);
+			return cb_scalar_value(cl_symbol_value(p->b, CL_I64, gv), t);
+		}
+		ClValue ptr = cl_iconst(p->b, CL_I64, 0);
+		if (s.len > 0) {
+			ClDataId did = cb_intern_string_literal(p->gen, s);
+			ClGlobalValue gv = cl_import_data(p->gen->mod, p->func, did);
+			ptr = cl_symbol_value(p->b, CL_I64, gv);
 		}
 		cbValue v = {};
 		v.kind = cbVal_Scalars;
@@ -501,12 +584,31 @@ gb_internal cbValue cb_emit_const_value(cbProcedure *p, ExactValue const &ev_in,
 	}
 	case ExactValue_String16: {
 		String16 s = ev.value_string16;
-		ClDataId did = cb_intern_string16_literal(p->gen, s);
-		ClGlobalValue gv = cl_import_data(p->gen->mod, p->func, did);
-		ClValue ptr = cl_symbol_value(p->b, CL_I64, gv);
 		Type *bt = base_type(t);
+		if (bt->kind == Type_Slice) {
+			i64 elem_len = 0;
+			ClDataId did = cb_intern_string16_slice_data(p->gen, s, t, &elem_len);
+			ClValue ptr = did != CL_INVALID_ID
+				? cl_symbol_value(p->b, CL_I64, cl_import_data(p->gen->mod, p->func, did))
+				: cl_iconst(p->b, CL_I64, 0);
+			cbValue v = {};
+			v.kind = cbVal_Scalars;
+			v.type = t;
+			v.scalars.count = 2;
+			v.scalars.vals[0] = ptr;
+			v.scalars.vals[1] = cl_iconst(p->b, CL_I64, elem_len);
+			return v;
+		}
 		if (bt->kind == Type_Basic && bt->Basic.kind == Basic_cstring16) {
-			return cb_scalar_value(ptr, t);
+			ClDataId did = cb_intern_string16_literal(p->gen, s);
+			ClGlobalValue gv = cl_import_data(p->gen->mod, p->func, did);
+			return cb_scalar_value(cl_symbol_value(p->b, CL_I64, gv), t);
+		}
+		ClValue ptr = cl_iconst(p->b, CL_I64, 0);
+		if (s.len > 0) {
+			ClDataId did = cb_intern_string16_literal(p->gen, s);
+			ClGlobalValue gv = cl_import_data(p->gen->mod, p->func, did);
+			ptr = cl_symbol_value(p->b, CL_I64, gv);
 		}
 		cbValue v = {};
 		v.kind = cbVal_Scalars;
@@ -805,6 +907,55 @@ gb_internal bool cb_encode_const_bytes(
 			return false;
 		case ExactValue_String: {
 			String s = ev.value_string;
+			if (bt->kind == Type_Slice) {
+				i64 elem_len = 0;
+				ClDataId did = cb_intern_string_slice_data(gen, s, type, &elem_len);
+				if (did != CL_INVALID_ID) {
+					ClDataReloc r = {cast(u32)base_off, CL_RELOC_DATA, did, 0};
+					array_add(relocs, r);
+				}
+				gb_memmove(buf + base_off + 8, &elem_len, 8);
+				return true;
+			}
+			if (bt->kind == Type_Array) {
+				if (is_type_u8_array(bt)) {
+					i64 n = gb_min(cast(i64)s.len, bt->Array.count);
+					if (n > 0) gb_memmove(buf + base_off, s.text, cast(size_t)n);
+					return true;
+				}
+				if (is_type_rune_array(bt) && !is_type_u8(core_array_type(bt))) {
+					isize offset = 0;
+					for (i64 i = 0; i < bt->Array.count && offset < s.len; i++) {
+						Rune rune = 0;
+						isize width = utf8_decode(s.text + offset, s.len - offset, &rune);
+						offset += width;
+						gb_memmove(buf + base_off + i * gb_size_of(Rune), &rune, gb_size_of(Rune));
+					}
+					return true;
+				}
+				if (is_type_u16_array(bt) && !is_type_u8(core_array_type(bt))) {
+					String16 s16 = string_to_string16(temporary_allocator(), s);
+					i64 n = gb_min(cast(i64)s16.len, bt->Array.count);
+					if (n > 0) gb_memmove(buf + base_off, s16.text, cast(size_t)(n * 2));
+					return true;
+				}
+			}
+			if (bt->kind == Type_Basic && (bt->Basic.kind == Basic_string16 || bt->Basic.kind == Basic_cstring16)) {
+				String16 s16 = string_to_string16(temporary_allocator(), s);
+				if (bt->Basic.kind == Basic_cstring16 || s16.len > 0) {
+					ClDataId did = cb_intern_string16_literal(gen, s16);
+					ClDataReloc r = {cast(u32)base_off, CL_RELOC_DATA, did, 0};
+					array_add(relocs, r);
+				}
+				if (bt->Basic.kind == Basic_string16) {
+					i64 len = s16.len;
+					gb_memmove(buf + base_off + 8, &len, 8);
+				}
+				return true;
+			}
+			if (bt->kind == Type_Basic && bt->Basic.kind == Basic_string && s.len == 0) {
+				return true;
+			}
 			ClDataId did = cb_intern_string_literal(gen, s);
 			ClDataReloc r = {cast(u32)base_off, CL_RELOC_DATA, did, 0};
 			array_add(relocs, r);
@@ -816,6 +967,24 @@ gb_internal bool cb_encode_const_bytes(
 		}
 		case ExactValue_String16: {
 			String16 s = ev.value_string16;
+			if (bt->kind == Type_Slice) {
+				i64 elem_len = 0;
+				ClDataId did = cb_intern_string16_slice_data(gen, s, type, &elem_len);
+				if (did != CL_INVALID_ID) {
+					ClDataReloc r = {cast(u32)base_off, CL_RELOC_DATA, did, 0};
+					array_add(relocs, r);
+				}
+				gb_memmove(buf + base_off + 8, &elem_len, 8);
+				return true;
+			}
+			if (bt->kind == Type_Array && is_type_u16_array(bt)) {
+				i64 n = gb_min(cast(i64)s.len, bt->Array.count);
+				if (n > 0) gb_memmove(buf + base_off, s.text, cast(size_t)(n * 2));
+				return true;
+			}
+			if (bt->kind == Type_Basic && bt->Basic.kind == Basic_string16 && s.len == 0) {
+				return true;
+			}
 			ClDataId did = cb_intern_string16_literal(gen, s);
 			ClDataReloc r = {cast(u32)base_off, CL_RELOC_DATA, did, 0};
 			array_add(relocs, r);
