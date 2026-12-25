@@ -1083,29 +1083,61 @@ gb_internal bool cb_encode_const_bytes(
 		}
 		return true;
 	}
+	auto cb_soa_copy_rec = [&](auto &self, Type *soa_t, Type *elem_t, i32 *col, i64 elem_base, i64 idx,
+	                           u8 *src_buf, Array<ClDataReloc> *src_relocs, u8 *dst_buf, Array<ClDataReloc> *dst_relocs,
+	                           bool to_soa, i64 soa_base_off) -> void {
+		elem_t = base_type(elem_t);
+		if (elem_t->kind == Type_Struct) {
+			for (isize k = 0; k < elem_t->Struct.fields.count; k++) {
+				Entity *f = elem_t->Struct.fields[k];
+				i64 eoff = type_offset_of(elem_t, k);
+				if (is_soa_split_field(f)) {
+					self(self, soa_t, f->type, col, elem_base + eoff, idx, src_buf, src_relocs, dst_buf, dst_relocs, to_soa, soa_base_off);
+				} else {
+					i64 fsz = type_size_of(f->type);
+					i64 col_off = soa_base_off + type_offset_of(soa_t, (*col)++) + idx * fsz;
+					i64 aoa_off = elem_base + eoff;
+					i64 src_off = to_soa ? aoa_off : col_off;
+					i64 dst_off = to_soa ? col_off : aoa_off;
+					if (fsz > 0) gb_memmove(dst_buf + dst_off, src_buf + src_off, cast(size_t)fsz);
+					for (ClDataReloc r : *src_relocs) {
+						if (cast(i64)r.offset >= src_off && cast(i64)r.offset < src_off + fsz) {
+							ClDataReloc nr = r;
+							nr.offset = cast(u32)(dst_off + (cast(i64)r.offset - src_off));
+							array_add(dst_relocs, nr);
+						}
+					}
+				}
+			}
+		} else if (elem_t->kind == Type_Array) {
+			Type *ft = elem_t->Array.elem;
+			i64 fsz = type_size_of(ft);
+			for (i64 k = 0; k < elem_t->Array.count; k++) {
+				i64 col_off = soa_base_off + type_offset_of(soa_t, (*col)++) + idx * fsz;
+				i64 aoa_off = elem_base + k * fsz;
+				i64 src_off = to_soa ? aoa_off : col_off;
+				i64 dst_off = to_soa ? col_off : aoa_off;
+				if (fsz > 0) gb_memmove(dst_buf + dst_off, src_buf + src_off, cast(size_t)fsz);
+				for (ClDataReloc r : *src_relocs) {
+					if (cast(i64)r.offset >= src_off && cast(i64)r.offset < src_off + fsz) {
+						ClDataReloc nr = r;
+						nr.offset = cast(u32)(dst_off + (cast(i64)r.offset - src_off));
+						array_add(dst_relocs, nr);
+					}
+				}
+			}
+		}
+	};
 	if (expr->kind == Ast_CompoundLit && bt->kind == Type_Struct && bt->Struct.soa_kind == StructSoa_Fixed) {
 		Type *elem_t = base_type(bt->Struct.soa_elem);
-		isize nf = elem_t->kind == Type_Struct ? elem_t->Struct.fields.count : (elem_t->kind == Type_Array ? elem_t->Array.count : 0);
 		i64 n = bt->Struct.soa_count;
 		i64 esz = gb_max(1, type_size_of(elem_t));
 		u8 *ebuf = gb_alloc_array(temporary_allocator(), u8, esz);
 		Array<ClDataReloc> erelocs = {};
 		array_init(&erelocs, temporary_allocator());
 		auto store_elem = [&](i64 idx) {
-			for (isize k = 0; k < nf; k++) {
-				Type *ft = elem_t->kind == Type_Struct ? elem_t->Struct.fields[k]->type : elem_t->Array.elem;
-				i64 eoff = elem_t->kind == Type_Struct ? type_offset_of(elem_t, k) : (k * type_size_of(ft));
-				i64 fsz = type_size_of(ft);
-				i64 dst_off = base_off + type_offset_of(bt, k) + idx * fsz;
-				if (fsz > 0) gb_memmove(buf + dst_off, ebuf + eoff, cast(size_t)fsz);
-				for (ClDataReloc r : erelocs) {
-					if (cast(i64)r.offset >= eoff && cast(i64)r.offset < eoff + fsz) {
-						ClDataReloc nr = r;
-						nr.offset = cast(u32)(dst_off + (cast(i64)r.offset - eoff));
-						array_add(relocs, nr);
-					}
-				}
-			}
+			i32 col = 0;
+			cb_soa_copy_rec(cb_soa_copy_rec, bt, elem_t, &col, 0, idx, ebuf, &erelocs, buf, relocs, true, base_off);
 		};
 		i64 idx = 0;
 		for (Ast *elem : expr->CompoundLit.elems) {
@@ -1149,25 +1181,11 @@ gb_internal bool cb_encode_const_bytes(
 			array_init(&srelocs, temporary_allocator());
 			if (!cb_encode_const_bytes(gen, arg, st, sbuf, 0, &srelocs)) return false;
 			Type *elem_t = base_type(bt->Struct.soa_elem);
-			isize nf = elem_t->kind == Type_Struct ? elem_t->Struct.fields.count : elem_t->Array.count;
 			i64 n = bt->Struct.soa_count;
 			i64 esz = type_size_of(elem_t);
 			for (i64 i = 0; i < n; i++) {
-				for (isize k = 0; k < nf; k++) {
-					Type *ft = elem_t->kind == Type_Struct ? elem_t->Struct.fields[k]->type : elem_t->Array.elem;
-					i64 eoff = elem_t->kind == Type_Struct ? type_offset_of(elem_t, k) : (k * type_size_of(ft));
-					i64 fsz = type_size_of(ft);
-					i64 src_off = i * esz + eoff;
-					i64 dst_off = base_off + type_offset_of(bt, k) + i * fsz;
-					if (fsz > 0) gb_memmove(buf + dst_off, sbuf + src_off, cast(size_t)fsz);
-					for (ClDataReloc r : srelocs) {
-						if (cast(i64)r.offset >= src_off && cast(i64)r.offset < src_off + fsz) {
-							ClDataReloc nr = r;
-							nr.offset = cast(u32)(dst_off + (cast(i64)r.offset - src_off));
-							array_add(relocs, nr);
-						}
-					}
-				}
+				i32 col = 0;
+				cb_soa_copy_rec(cb_soa_copy_rec, bt, elem_t, &col, i * esz, i, sbuf, &srelocs, buf, relocs, true, base_off);
 			}
 			return true;
 		}
@@ -1182,25 +1200,11 @@ gb_internal bool cb_encode_const_bytes(
 			array_init(&srelocs, temporary_allocator());
 			if (!cb_encode_const_bytes(gen, arg, st, sbuf, 0, &srelocs)) return false;
 			Type *elem_t = base_type(st->Struct.soa_elem);
-			isize nf = elem_t->kind == Type_Struct ? elem_t->Struct.fields.count : elem_t->Array.count;
 			i64 n = bt->Array.count;
 			i64 esz = type_size_of(elem_t);
 			for (i64 i = 0; i < n; i++) {
-				for (isize k = 0; k < nf; k++) {
-					Type *ft = elem_t->kind == Type_Struct ? elem_t->Struct.fields[k]->type : elem_t->Array.elem;
-					i64 eoff = elem_t->kind == Type_Struct ? type_offset_of(elem_t, k) : (k * type_size_of(ft));
-					i64 fsz = type_size_of(ft);
-					i64 src_off = type_offset_of(st, k) + i * fsz;
-					i64 dst_off = base_off + i * esz + eoff;
-					if (fsz > 0) gb_memmove(buf + dst_off, sbuf + src_off, cast(size_t)fsz);
-					for (ClDataReloc r : srelocs) {
-						if (cast(i64)r.offset >= src_off && cast(i64)r.offset < src_off + fsz) {
-							ClDataReloc nr = r;
-							nr.offset = cast(u32)(dst_off + (cast(i64)r.offset - src_off));
-							array_add(relocs, nr);
-						}
-					}
-				}
+				i32 col = 0;
+				cb_soa_copy_rec(cb_soa_copy_rec, st, elem_t, &col, base_off + i * esz, i, sbuf, &srelocs, buf, relocs, false, 0);
 			}
 			return true;
 		}

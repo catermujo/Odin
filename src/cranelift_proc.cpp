@@ -61,6 +61,10 @@ gb_internal bool cb_finish_proc(cbProcedure *p) {
 }
 
 gb_internal bool cb_emit_proc_body_node(cbGenerator *gen, Entity *e, Type *type, String name, cbProcSig *sig, ClFuncId fid, Ast *proc_lit) {
+	if (type != nullptr && base_type(type)->kind == Type_Proc && base_type(type)->Proc.calling_convention == ProcCC_InlineAsm) {
+		cb_errorf(gen, "cranelift: inline assembly is not supported in %.*s", LIT(name));
+		return false;
+	}
 	if (proc_lit == nullptr || proc_lit->ProcLit.body == nullptr) {
 		return true;
 	}
@@ -108,6 +112,10 @@ gb_internal bool cb_emit_proc_body_node(cbGenerator *gen, Entity *e, Type *type,
 			cbValue pv = cb_unpack_value_from_abi(&p, arg, raw_vals, rcount, indirect_ptr);
 			cb_store_addr(&p, cb_local_to_addr(&p, loc), pv);
 		}
+	}
+
+	if (sig->is_closure) {
+		p.closure_env_ptr = cl_block_param(p.b, p.entry_block, cast(size_t)(param_idx++));
 	}
 
 	if (sig->has_context) {

@@ -161,6 +161,7 @@ gb_internal cbProcSig *cb_compute_proc_sig(cbGenerator *gen, Type *proc_type, bo
 	ps->cl_cc = CL_CC_APPLE_AARCH64;
 	ps->is_foreign = is_foreign;
 	ps->is_c_vararg = is_c_vararg || bt->Proc.c_vararg;
+	ps->is_closure = bt->Proc.is_closure;
 	bool use_c_abi = is_foreign || is_export || cb_is_c_calling_conv(ps->odin_cc);
 	ps->has_context = !use_c_abi && (ps->odin_cc == ProcCC_Odin);
 
@@ -204,6 +205,10 @@ gb_internal cbProcSig *cb_compute_proc_sig(cbGenerator *gen, Type *proc_type, bo
 				}
 			}
 		}
+	}
+
+	if (ps->is_closure) {
+		cl_sig_add_param(cl_sig, CL_I64, CL_PURPOSE_NORMAL);
 	}
 
 	if (ps->has_context) {

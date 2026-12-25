@@ -133,8 +133,9 @@ gb_internal u32 cb_scalar_cl_type(Type *t) {
 		return cb_scalar_cl_type(t->Enum.base_type);
 	case Type_Pointer:
 	case Type_MultiPointer:
-	case Type_Proc:
 		return CL_I64;
+	case Type_Proc:
+		return t->Proc.is_closure ? CL_VOID : CL_I64;
 	case Type_BitSet:
 		if (t->BitSet.underlying != nullptr && base_type(t->BitSet.underlying)->kind == Type_Array) return CL_VOID;
 		return cb_int_cl_type(type_size_of(t));
@@ -233,6 +234,12 @@ gb_internal bool cb_try_flatten_type_rec(Type *t, i64 base_off, cbFlatLeaf *leav
 		if (*count + 2 > max_leaves) return false;
 		leaves[*count] = {base_off + 0, CL_I64, t_rawptr}; (*count)++;
 		leaves[*count] = {base_off + 8, CL_I64, t_int}; (*count)++;
+		return true;
+	case Type_Proc:
+		if (!t->Proc.is_closure) return false;
+		if (*count + 2 > max_leaves) return false;
+		leaves[*count] = {base_off + 0, CL_I64, t_rawptr}; (*count)++;
+		leaves[*count] = {base_off + 8, CL_I64, t_rawptr}; (*count)++;
 		return true;
 	case Type_Slice:
 		if (*count + 2 > max_leaves) return false;
@@ -355,7 +362,7 @@ gb_internal bool cb_is_ptr_like_type(Type *t) {
 	t = base_type(cb_unwrap_single_tuple(t));
 	return t->kind == Type_Pointer ||
 	       t->kind == Type_MultiPointer ||
-	       t->kind == Type_Proc ||
+	       (t->kind == Type_Proc && !t->Proc.is_closure) ||
 	       (t->kind == Type_Basic && (t->Basic.kind == Basic_rawptr || t->Basic.kind == Basic_cstring || t->Basic.kind == Basic_cstring16 || t->Basic.kind == Basic_typeid));
 }
 
@@ -577,6 +584,66 @@ gb_internal cbValue cb_load_from_ptr(cbProcedure *p, ClValue ptr, Type *t) {
 	return v;
 }
 
+gb_internal ClValue cb_soa_col_elem_ptr(cbProcedure *p, Type *soa_t, ClValue soa_ptr, i32 col, ClValue soa_idx, Type *col_elem_t) {
+	i64 soff = type_offset_of(soa_t, col);
+	ClValue fbase = cb_soa_has_inline_columns(soa_t)
+		? (soff == 0 ? soa_ptr : cl_iadd(p->b, soa_ptr, cl_iconst(p->b, CL_I64, soff)))
+		: cl_load(p->b, CL_I64, soff == 0 ? soa_ptr : cl_iadd(p->b, soa_ptr, cl_iconst(p->b, CL_I64, soff)), 0, CL_MEM_NORMAL);
+	return cl_iadd(p->b, fbase, cl_imul(p->b, soa_idx, cl_iconst(p->b, CL_I64, type_size_of(col_elem_t))));
+}
+
+gb_internal void cb_soa_load_elem_rec(cbProcedure *p, Type *soa_t, ClValue soa_ptr, ClValue soa_idx, i32 *col, ClValue dst_ptr, Type *elem_t) {
+	elem_t = base_type(elem_t);
+	if (elem_t->kind == Type_Struct) {
+		for (isize k = 0; k < elem_t->Struct.fields.count; k++) {
+			Entity *f = elem_t->Struct.fields[k];
+			i64 eoff = type_offset_of(elem_t, k);
+			ClValue dptr = eoff == 0 ? dst_ptr : cl_iadd(p->b, dst_ptr, cl_iconst(p->b, CL_I64, eoff));
+			if (is_soa_split_field(f)) {
+				cb_soa_load_elem_rec(p, soa_t, soa_ptr, soa_idx, col, dptr, f->type);
+			} else {
+				ClValue fptr = cb_soa_col_elem_ptr(p, soa_t, soa_ptr, (*col)++, soa_idx, f->type);
+				cb_store_to_ptr(p, dptr, cb_load_from_ptr(p, fptr, f->type), f->type);
+			}
+		}
+	} else if (elem_t->kind == Type_Array) {
+		Type *ft = elem_t->Array.elem;
+		i64 fsz = type_size_of(ft);
+		for (i64 k = 0; k < elem_t->Array.count; k++) {
+			i64 eoff = k * fsz;
+			ClValue dptr = eoff == 0 ? dst_ptr : cl_iadd(p->b, dst_ptr, cl_iconst(p->b, CL_I64, eoff));
+			ClValue fptr = cb_soa_col_elem_ptr(p, soa_t, soa_ptr, (*col)++, soa_idx, ft);
+			cb_store_to_ptr(p, dptr, cb_load_from_ptr(p, fptr, ft), ft);
+		}
+	}
+}
+
+gb_internal void cb_soa_store_elem_rec(cbProcedure *p, Type *soa_t, ClValue soa_ptr, ClValue soa_idx, i32 *col, ClValue src_ptr, Type *elem_t) {
+	elem_t = base_type(elem_t);
+	if (elem_t->kind == Type_Struct) {
+		for (isize k = 0; k < elem_t->Struct.fields.count; k++) {
+			Entity *f = elem_t->Struct.fields[k];
+			i64 eoff = type_offset_of(elem_t, k);
+			ClValue sptr = eoff == 0 ? src_ptr : cl_iadd(p->b, src_ptr, cl_iconst(p->b, CL_I64, eoff));
+			if (is_soa_split_field(f)) {
+				cb_soa_store_elem_rec(p, soa_t, soa_ptr, soa_idx, col, sptr, f->type);
+			} else {
+				ClValue fptr = cb_soa_col_elem_ptr(p, soa_t, soa_ptr, (*col)++, soa_idx, f->type);
+				cb_store_to_ptr(p, fptr, cb_load_from_ptr(p, sptr, f->type), f->type);
+			}
+		}
+	} else if (elem_t->kind == Type_Array) {
+		Type *ft = elem_t->Array.elem;
+		i64 fsz = type_size_of(ft);
+		for (i64 k = 0; k < elem_t->Array.count; k++) {
+			i64 eoff = k * fsz;
+			ClValue sptr = eoff == 0 ? src_ptr : cl_iadd(p->b, src_ptr, cl_iconst(p->b, CL_I64, eoff));
+			ClValue fptr = cb_soa_col_elem_ptr(p, soa_t, soa_ptr, (*col)++, soa_idx, ft);
+			cb_store_to_ptr(p, fptr, cb_load_from_ptr(p, sptr, ft), ft);
+		}
+	}
+}
+
 gb_internal cbValue cb_load_addr(cbProcedure *p, cbAddr addr) {
 	switch (addr.kind) {
 	case cbAddr_Empty:
@@ -604,18 +671,8 @@ gb_internal cbValue cb_load_addr(cbProcedure *p, cbAddr addr) {
 		ClStackSlot slot = cl_create_stack_slot(p->b, cast(u32)sz, cb_align_shift(al));
 		ClValue tmp_ptr = cl_stack_addr(p->b, CL_I64, slot, 0);
 		cb_emit_memset_zero(p, tmp_ptr, sz, al);
-		isize nfields = (elem_t->kind == Type_Struct) ? elem_t->Struct.fields.count : (elem_t->kind == Type_Array ? elem_t->Array.count : 0);
-		for (isize k = 0; k < nfields; k++) {
-			Type *ft = (elem_t->kind == Type_Struct) ? elem_t->Struct.fields[k]->type : elem_t->Array.elem;
-			i64 eoff = (elem_t->kind == Type_Struct) ? type_offset_of(elem_t, k) : (k * type_size_of(ft));
-			i64 soff = type_offset_of(soa_t, k);
-			ClValue fbase = cb_soa_has_inline_columns(soa_t)
-				? (soff == 0 ? addr.ptr : cl_iadd(p->b, addr.ptr, cl_iconst(p->b, CL_I64, soff)))
-				: cl_load(p->b, CL_I64, soff == 0 ? addr.ptr : cl_iadd(p->b, addr.ptr, cl_iconst(p->b, CL_I64, soff)), 0, CL_MEM_NORMAL);
-			ClValue fptr = cl_iadd(p->b, fbase, cl_imul(p->b, addr.soa_idx, cl_iconst(p->b, CL_I64, type_size_of(ft))));
-			cbValue fv = cb_load_from_ptr(p, fptr, ft);
-			cb_store_to_ptr(p, eoff == 0 ? tmp_ptr : cl_iadd(p->b, tmp_ptr, cl_iconst(p->b, CL_I64, eoff)), fv, ft);
-		}
+		i32 col = addr.soa_col_offset;
+		cb_soa_load_elem_rec(p, soa_t, addr.ptr, addr.soa_idx, &col, tmp_ptr, elem_t);
 		return cb_load_from_ptr(p, tmp_ptr, addr.type);
 	}
 	case cbAddr_BitField: {
@@ -809,18 +866,8 @@ gb_internal void cb_store_addr(cbProcedure *p, cbAddr addr, cbValue v) {
 		Type *soa_t = base_type(addr.soa_struct_type);
 		Type *elem_t = base_type(addr.type);
 		ClValue src_ptr = cb_value_to_ptr(p, v);
-		isize nfields = (elem_t->kind == Type_Struct) ? elem_t->Struct.fields.count : (elem_t->kind == Type_Array ? elem_t->Array.count : 0);
-		for (isize k = 0; k < nfields; k++) {
-			Type *ft = (elem_t->kind == Type_Struct) ? elem_t->Struct.fields[k]->type : elem_t->Array.elem;
-			i64 eoff = (elem_t->kind == Type_Struct) ? type_offset_of(elem_t, k) : (k * type_size_of(ft));
-			i64 soff = type_offset_of(soa_t, k);
-			ClValue fbase = cb_soa_has_inline_columns(soa_t)
-				? (soff == 0 ? addr.ptr : cl_iadd(p->b, addr.ptr, cl_iconst(p->b, CL_I64, soff)))
-				: cl_load(p->b, CL_I64, soff == 0 ? addr.ptr : cl_iadd(p->b, addr.ptr, cl_iconst(p->b, CL_I64, soff)), 0, CL_MEM_NORMAL);
-			ClValue fptr = cl_iadd(p->b, fbase, cl_imul(p->b, addr.soa_idx, cl_iconst(p->b, CL_I64, type_size_of(ft))));
-			cbValue fv = cb_load_from_ptr(p, eoff == 0 ? src_ptr : cl_iadd(p->b, src_ptr, cl_iconst(p->b, CL_I64, eoff)), ft);
-			cb_store_to_ptr(p, fptr, fv, ft);
-		}
+		i32 col = addr.soa_col_offset;
+		cb_soa_store_elem_rec(p, soa_t, addr.ptr, addr.soa_idx, &col, src_ptr, elem_t);
 		return;
 	}
 	case cbAddr_BitField: {
@@ -885,6 +932,15 @@ gb_internal void cb_store_addr(cbProcedure *p, cbAddr addr, cbValue v) {
 					cl_store(p->b, lv, addr.base->ptr, cast(i32)(idx * esz), CL_MEM_NORMAL);
 				}
 				return;
+			} else if (addr.base->kind == cbAddr_SoaElem) {
+				Type *soa_t = base_type(addr.base->soa_struct_type);
+				for (isize i = 0; i < addr.swizzle_count; i++) {
+					u8 idx = addr.swizzle_indices[i];
+					ClValue lv = cl_load(p->b, ecl, tmp, cast(i32)(i * esz), CL_MEM_NORMAL);
+					ClValue fptr = cb_soa_col_elem_ptr(p, soa_t, addr.base->ptr, addr.base->soa_col_offset + idx, addr.base->soa_idx, et);
+					cl_store(p->b, lv, fptr, 0, CL_MEM_NORMAL);
+				}
+				return;
 			}
 		}
 		if (v.kind == cbVal_Scalars && v.scalars.count == addr.swizzle_count) {
@@ -898,6 +954,14 @@ gb_internal void cb_store_addr(cbProcedure *p, cbAddr addr, cbValue v) {
 				for (isize i = 0; i < addr.swizzle_count; i++) {
 					u8 idx = addr.swizzle_indices[i];
 					cl_store(p->b, v.scalars.vals[i], addr.base->ptr, cast(i32)(idx * esz), CL_MEM_NORMAL);
+				}
+				return;
+			} else if (addr.base->kind == cbAddr_SoaElem) {
+				Type *soa_t = base_type(addr.base->soa_struct_type);
+				for (isize i = 0; i < addr.swizzle_count; i++) {
+					u8 idx = addr.swizzle_indices[i];
+					ClValue fptr = cb_soa_col_elem_ptr(p, soa_t, addr.base->ptr, addr.base->soa_col_offset + idx, addr.base->soa_idx, et);
+					cl_store(p->b, v.scalars.vals[i], fptr, 0, CL_MEM_NORMAL);
 				}
 				return;
 			}
@@ -914,6 +978,14 @@ gb_internal void cb_store_addr(cbProcedure *p, cbAddr addr, cbValue v) {
 				for (isize i = 0; i < addr.swizzle_count; i++) {
 					u8 idx = addr.swizzle_indices[i];
 					cl_store(p->b, v.scalar, addr.base->ptr, cast(i32)(idx * esz), CL_MEM_NORMAL);
+				}
+				return;
+			} else if (addr.base->kind == cbAddr_SoaElem) {
+				Type *soa_t = base_type(addr.base->soa_struct_type);
+				for (isize i = 0; i < addr.swizzle_count; i++) {
+					u8 idx = addr.swizzle_indices[i];
+					ClValue fptr = cb_soa_col_elem_ptr(p, soa_t, addr.base->ptr, addr.base->soa_col_offset + idx, addr.base->soa_idx, et);
+					cl_store(p->b, v.scalar, fptr, 0, CL_MEM_NORMAL);
 				}
 				return;
 			}

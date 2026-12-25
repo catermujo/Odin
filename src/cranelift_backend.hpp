@@ -90,6 +90,7 @@ struct cbAddr {
 	// For cbAddr_SoaElem
 	ClValue    soa_idx;
 	Type      *soa_struct_type;
+	i32        soa_col_offset;
 };
 
 enum cbAbiArgKind : u8 {
@@ -112,6 +113,7 @@ struct cbProcSig {
 	u32                   cl_cc;
 	bool                  is_foreign;
 	bool                  is_c_vararg;
+	bool                  is_closure;
 	bool                  has_context;
 	bool                  has_sret;
 	cbAbiArg              ret;
@@ -179,6 +181,7 @@ struct cbProcedure {
 	bool    context_is_param;
 	isize   context_copy_defer_count;
 	bool    mutates_context;
+	ClValue closure_env_ptr;
 	bool    has_sret;
 	ClValue sret_ptr;
 
@@ -306,6 +309,9 @@ gb_internal ClValue cb_value_to_ptr(cbProcedure *p, cbValue v);
 gb_internal ClValue cb_alloc_temp_ptr(cbProcedure *p, i64 sz, i64 al);
 gb_internal cbValue cb_load_from_ptr(cbProcedure *p, ClValue ptr, Type *t);
 gb_internal void    cb_store_to_ptr(cbProcedure *p, ClValue ptr, cbValue v, Type *dst_type);
+gb_internal ClValue cb_soa_col_elem_ptr(cbProcedure *p, Type *soa_t, ClValue soa_ptr, i32 col, ClValue soa_idx, Type *col_elem_t);
+gb_internal void    cb_soa_load_elem_rec(cbProcedure *p, Type *soa_t, ClValue soa_ptr, ClValue soa_idx, i32 *col, ClValue dst_ptr, Type *elem_t);
+gb_internal void    cb_soa_store_elem_rec(cbProcedure *p, Type *soa_t, ClValue soa_ptr, ClValue soa_idx, i32 *col, ClValue src_ptr, Type *elem_t);
 gb_internal cbValue cb_load_addr(cbProcedure *p, cbAddr addr);
 gb_internal void    cb_store_addr(cbProcedure *p, cbAddr addr, cbValue v);
 gb_internal ClValue cb_addr_to_ptr(cbProcedure *p, cbAddr addr);
