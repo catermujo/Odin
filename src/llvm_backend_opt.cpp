@@ -917,7 +917,9 @@ gb_internal void lb_redirect_unselectable_call(lbFastIselLowering *s, LLVMValueR
 	LLVMTypeKind return_kind = LLVMGetTypeKind(LLVMGetReturnType(fn_type));
 	bool is_memmove = name == "memmove" && param_count == 3 && return_kind == LLVMPointerTypeKind;
 	bool is_minmax  = (string_starts_with(name, str_lit("llvm.minnum.")) ||
-	                   string_starts_with(name, str_lit("llvm.maxnum."))) &&
+	                   string_starts_with(name, str_lit("llvm.maxnum.")) ||
+	                   string_starts_with(name, str_lit("llvm.minimumnum.")) ||
+	                   string_starts_with(name, str_lit("llvm.maximumnum."))) &&
 	                  (return_kind == LLVMFloatTypeKind ||
 	                   return_kind == LLVMDoubleTypeKind);
 	if (!is_memmove && !is_minmax) {
