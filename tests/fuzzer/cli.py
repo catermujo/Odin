@@ -25,6 +25,8 @@ class Task:
     features_raw: int
     mix: int
     sabotage_rate: float
+    backend: str
+    diff_backend: bool
     diff_opt: bool
     diff_cache: bool
     diff_matrix: bool
@@ -78,6 +80,8 @@ def _run_task(task: Task) -> TaskOutcome:
             prog,
             Path(tmp),
             timeout=task.timeout,
+            backend=task.backend,
+            diff_backend=task.diff_backend,
             diff_opt=task.diff_opt,
             diff_cache=task.diff_cache,
             diff_matrix=task.diff_matrix,
@@ -92,6 +96,8 @@ def _run_task(task: Task) -> TaskOutcome:
             prog,
             result,
             timeout=task.timeout,
+            backend=task.backend,
+            diff_backend=task.diff_backend,
             diff_opt=task.diff_opt,
             diff_cache=task.diff_cache,
             diff_matrix=task.diff_matrix,
@@ -153,6 +159,18 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.25,
         help="Probability of injecting a deliberate rule break (default: 0.25).",
+    )
+    parser.add_argument(
+        "--backend",
+        choices=("llvm", "cranelift"),
+        default="llvm",
+        help="Codegen backend to test (default: llvm).",
+    )
+    parser.add_argument(
+        "--diff-backend",
+        action="store_true",
+        default=False,
+        help="Compare -backend:llvm vs -backend:cranelift outputs.",
     )
     parser.add_argument(
         "--diff-opt",
@@ -235,6 +253,8 @@ def main(argv: list[str] | None = None) -> int:
             features_raw=features.value,
             mix=args.mix,
             sabotage_rate=args.sabotage_rate,
+            backend=args.backend,
+            diff_backend=args.diff_backend,
             diff_opt=args.diff_opt,
             diff_cache=args.diff_cache,
             diff_matrix=args.diff_matrix,

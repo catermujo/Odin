@@ -161,6 +161,8 @@ def evaluate_program(
     work_dir: Path,
     *,
     timeout: float = 15.0,
+    backend: str = "llvm",
+    diff_backend: bool = False,
     diff_opt: bool = True,
     diff_cache: bool = False,
     diff_matrix: bool = False,
@@ -176,6 +178,8 @@ def evaluate_program(
         extra_files=prog.extra_files,
         work_dir=work_dir,
         timeout=timeout,
+        backend=backend,
+        diff_backend=diff_backend,
         diff_opt=diff_opt,
         diff_cache=diff_cache,
         diff_matrix=diff_matrix,
@@ -193,12 +197,15 @@ def evaluate_source(
     extra_files: dict[str, str] | None = None,
     work_dir: Path,
     timeout: float = 15.0,
+    backend: str = "llvm",
+    diff_backend: bool = False,
     diff_opt: bool = True,
     diff_cache: bool = False,
     diff_matrix: bool = False,
     diff_cache_inval: bool = False,
 ) -> RunResult:
     flags = list(extra_flags or [])
+    backend_flags = [f"-backend:{backend}"] if backend != "llvm" else []
     work_dir.mkdir(parents=True, exist_ok=True)
     src_path = work_dir / "main.odin"
     src_path.write_text(source, encoding="utf-8")
@@ -227,6 +234,7 @@ def evaluate_source(
                 *target_args,
                 "-build-mode:obj",
                 f"-out:{obj_path}",
+                *backend_flags,
                 *flags,
             ]
             commands.append(build_cmd)
@@ -295,6 +303,7 @@ def evaluate_source(
             *target_args,
             "-o:none",
             f"-out:{bin_trap}",
+            *backend_flags,
             *flags,
         ]
         commands.append(build_cmd)
@@ -353,6 +362,7 @@ def evaluate_source(
         *target_args,
         "-o:none",
         f"-out:{bin_none}",
+        *backend_flags,
         *flags,
     ]
     commands.append(build_none_cmd)
@@ -385,6 +395,47 @@ def evaluate_source(
             stderr=run_none.stderr,
         )
 
+    if diff_backend:
+        other_backend = "llvm" if backend == "cranelift" else "cranelift"
+        other_flags = [f"-backend:{other_backend}"] if other_backend != "llvm" else []
+        bin_other = work_dir / f"out_other_{other_backend}{exe_suffix}"
+        build_other_cmd = [
+            str(compiler),
+            "build",
+            *target_args,
+            "-o:none",
+            f"-out:{bin_other}",
+            *other_flags,
+            *flags,
+        ]
+        commands.append(build_other_cmd)
+        build_other = _run_proc(build_other_cmd, cwd=work_dir, timeout=timeout, capture_hang=True)
+        bad = _crash_or_timeout(build_other, commands)
+        if bad is not None:
+            return bad
+        if build_other.returncode != 0:
+            return RunResult(
+                outcome=Outcome.FALSE_REJECT,
+                detail=f"diff backend ({other_backend}) build failed (rc={build_other.returncode})",
+                commands=commands,
+                stdout=build_other.stdout,
+                stderr=build_other.stderr,
+            )
+        run_other = _run_proc([str(bin_other)], cwd=work_dir, timeout=RUNTIME_TIMEOUT)
+        commands.append([str(bin_other)])
+        if run_other.timed_out or run_other.returncode != run_none.returncode or run_other.stdout != run_none.stdout:
+            return RunResult(
+                outcome=Outcome.MISCOMPILE,
+                detail=(
+                    f"diff backend ({backend} vs {other_backend}) mismatch: "
+                    f"{backend}=(rc={run_none.returncode}, out={run_none.stdout.strip()!r}) "
+                    f"{other_backend}=(rc={run_other.returncode}, out={run_other.stdout.strip()!r}, timeout={run_other.timed_out})"
+                ),
+                commands=commands,
+                stdout=run_other.stdout,
+                stderr=run_other.stderr,
+            )
+
     if diff_opt:
         bin_agg = work_dir / f"out_agg{exe_suffix}"
         build_agg_cmd = [
@@ -393,6 +444,7 @@ def evaluate_source(
             *target_args,
             "-o:aggressive",
             f"-out:{bin_agg}",
+            *backend_flags,
             *flags,
         ]
         commands.append(build_agg_cmd)
@@ -424,18 +476,22 @@ def evaluate_source(
             )
 
     if diff_matrix:
-        matrix_cases: tuple[tuple[str, list[str], dict[str, str] | None], ...] = (
+        matrix_list: list[tuple[str, list[str], dict[str, str] | None]] = [
             ("no_threaded", ["-no-threaded-checker"], None),
             ("sep_debug", ["-use-separate-modules", "-debug"], None),
-            (
-                "target_asan",
-                ["-o:none", "-sanitize:address"],
-                {
-                    **os.environ,
-                    "ASAN_OPTIONS": "detect_leaks=0:halt_on_error=1:abort_on_error=1",
-                },
-            ),
-        )
+        ]
+        if backend != "cranelift":
+            matrix_list.append(
+                (
+                    "target_asan",
+                    ["-o:none", "-sanitize:address"],
+                    {
+                        **os.environ,
+                        "ASAN_OPTIONS": "detect_leaks=0:halt_on_error=1:abort_on_error=1",
+                    },
+                )
+            )
+        matrix_cases = tuple(matrix_list)
         for label, mflags, run_env in matrix_cases:
             bin_m = work_dir / f"out_{label}{exe_suffix}"
             build_m_cmd = [
@@ -444,6 +500,7 @@ def evaluate_source(
                 *target_args,
                 *mflags,
                 f"-out:{bin_m}",
+                *backend_flags,
                 *flags,
             ]
             commands.append(build_m_cmd)
@@ -488,6 +545,7 @@ def evaluate_source(
                 *target_args,
                 "-use-separate-modules",
                 f"-out:{bin_cache}",
+                *backend_flags,
                 *flags,
             ]
             commands.append(build_cache_cmd)
@@ -560,6 +618,7 @@ def evaluate_source(
                     *target_args,
                     "-use-separate-modules",
                     f"-out:{bin_pre}",
+                    *backend_flags,
                     *flags,
                 ]
                 commands.append(pre_cmd)
@@ -585,6 +644,7 @@ def evaluate_source(
                     *target_args,
                     "-use-separate-modules",
                     f"-out:{bin_warm_mut}",
+                    *backend_flags,
                     *flags,
                 ]
                 commands.append(warm_cmd)
@@ -610,6 +670,7 @@ def evaluate_source(
                     *target_args,
                     "-o:none",
                     f"-out:{bin_clean_mut}",
+                    *backend_flags,
                     *flags,
                 ]
                 commands.append(clean_cmd)
@@ -696,6 +757,8 @@ def shrink_failing_program(
     initial: RunResult,
     *,
     timeout: float = 15.0,
+    backend: str = "llvm",
+    diff_backend: bool = False,
     diff_opt: bool = True,
     diff_cache: bool = False,
     diff_matrix: bool = False,
@@ -717,6 +780,8 @@ def shrink_failing_program(
                 extra_files=prog.extra_files,
                 work_dir=Path(tmp),
                 timeout=timeout,
+                backend=backend,
+                diff_backend=diff_backend,
                 diff_opt=diff_opt,
                 diff_cache=diff_cache,
                 diff_matrix=diff_matrix,

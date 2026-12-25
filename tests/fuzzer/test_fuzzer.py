@@ -18,6 +18,8 @@ class FuzzerEndToEndTest(unittest.TestCase):
         self,
         prog,
         *,
+        backend: str = "llvm",
+        diff_backend: bool = False,
         diff_opt: bool = True,
         diff_cache: bool = False,
         diff_matrix: bool = False,
@@ -29,6 +31,8 @@ class FuzzerEndToEndTest(unittest.TestCase):
                 prog,
                 Path(tmp),
                 timeout=20.0,
+                backend=backend,
+                diff_backend=diff_backend,
                 diff_opt=diff_opt,
                 diff_cache=diff_cache,
                 diff_matrix=diff_matrix,
@@ -212,6 +216,15 @@ class FuzzerEndToEndTest(unittest.TestCase):
                     res.outcome,
                     (Outcome.PASS, Outcome.COMPILER_CRASH, Outcome.COMPILER_TIMEOUT),
                 )
+
+    def test_cranelift_smoke_diff_backend(self) -> None:
+        prog = generate_program(seed=1, features=Feature.CORE, sabotage=False)
+        res = self._eval(prog, backend="cranelift", diff_backend=True, diff_opt=True)
+        self.assertEqual(
+            res.outcome,
+            Outcome.PASS,
+            msg=f"{res.detail}\n---stderr---\n{res.stderr}\n---src---\n{prog.render()}",
+        )
 
     def test_shrink_source_reduces_synthetic_failure(self) -> None:
         lines = ["package main", ""]
