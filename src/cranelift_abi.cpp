@@ -162,7 +162,9 @@ gb_internal cbProcSig *cb_compute_proc_sig(cbGenerator *gen, Type *proc_type, bo
 	ps->is_foreign = is_foreign;
 	ps->is_c_vararg = is_c_vararg || bt->Proc.c_vararg;
 	ps->is_closure = bt->Proc.is_closure;
-	bool use_c_abi = is_foreign || is_export || cb_is_c_calling_conv(ps->odin_cc);
+	// @(export) only controls symbol linkage; an exported ProcCC_Odin procedure still uses Odin's calling
+	// convention and receives the implicit context parameter (matching LLVM).
+	bool use_c_abi = is_foreign || cb_is_c_calling_conv(ps->odin_cc);
 	ps->has_context = !use_c_abi && (ps->odin_cc == ProcCC_Odin);
 
 	ClSig *cl_sig = cl_sig_new(ps->cl_cc);
