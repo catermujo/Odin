@@ -3936,7 +3936,8 @@ gb_internal void check_unary_expr(CheckerContext *c, Operand *o, Token op, Ast *
 		if (!o->type) {
 			return;
 		}
-		if (o->mode == Addressing_Type) {
+		bool is_type_operand = o->mode == Addressing_Type;
+		if (is_type_operand) {
 			gbString type_str = type_to_string(o->type);
 			error(node, "Cannot apply '**' to a type '%s', the operand must be a value of struct or array type", type_str);
 			gb_string_free(type_str);
@@ -3958,6 +3959,14 @@ gb_internal void check_unary_expr(CheckerContext *c, Operand *o, Token op, Ast *
 			// NOTE(bill): don't copy the entities, this should be good enough
 			gb_memmove_array(tuple->Tuple.variables.data, type->Struct.fields.data, variable_count);
 		} else if (is_type_array(type)) {
+			isize const MAX_EXPAND_VALUES_COUNT = 4096;
+			if (type->Array.count > MAX_EXPAND_VALUES_COUNT) {
+				if (!is_type_operand) {
+					error(node, "Cannot expand array of length %lld with '**', maximum is %td", cast(long long)type->Array.count, MAX_EXPAND_VALUES_COUNT);
+				}
+				o->mode = Addressing_Invalid;
+				return;
+			}
 			isize variable_count = cast(isize)type->Array.count;
 			tuple->Tuple.variables = permanent_slice_make<Entity *>(variable_count);
 			for (isize i = 0; i < variable_count; i++) {

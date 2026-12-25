@@ -4732,6 +4732,11 @@ gb_internal bool check_builtin_procedure(CheckerContext *c, Operand *operand, As
 			// NOTE(bill): don't copy the entities, this should be good enough
 			gb_memmove_array(tuple->Tuple.variables.data, type->Struct.fields.data, variable_count);
 		} else if (is_type_array(type)) {
+			isize const MAX_EXPAND_VALUES_COUNT = 4096;
+			if (type->Array.count > MAX_EXPAND_VALUES_COUNT) {
+				error(call, "Cannot expand array of length %lld with 'expand_values', maximum is %td", cast(long long)type->Array.count, MAX_EXPAND_VALUES_COUNT);
+				return false;
+			}
 			isize variable_count = cast(isize)type->Array.count;
 			tuple->Tuple.variables = permanent_slice_make<Entity *>(variable_count);
 			for (isize i = 0; i < variable_count; i++) {
