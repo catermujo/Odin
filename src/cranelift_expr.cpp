@@ -1971,7 +1971,7 @@ gb_internal cbValue cb_emit_convert(cbProcedure *p, cbValue val, Type *dst_type)
 	                 (src_t->Basic.kind == Basic_f16 || src_t->Basic.kind == Basic_f16le || src_t->Basic.kind == Basic_f16be));
 	if (s_is_f16 && (d_cl == CL_F32 || d_cl == CL_F64)) {
 		ClValue h16 = cb_as_scalar(p, val);
-		if (src_t->Basic.kind == Basic_f16be) h16 = cl_bswap(p->b, h16);
+		if (is_type_different_to_arch_endianness(src_t)) h16 = cl_bswap(p->b, h16);
 		ClValue h32 = cl_uextend(p->b, CL_I32, h16);
 		ClValue sign = cl_ishl(p->b, cl_band(p->b, h32, cl_iconst(p->b, CL_I32, 0x8000)), cl_iconst(p->b, CL_I32, 16));
 		ClValue exp = cl_band(p->b, cl_ushr(p->b, h32, cl_iconst(p->b, CL_I32, 10)), cl_iconst(p->b, CL_I32, 0x1F));
@@ -1985,7 +1985,12 @@ gb_internal cbValue cb_emit_convert(cbProcedure *p, cbValue val, Type *dst_type)
 		ClValue is_max_exp = cl_icmp(p->b, CL_ICC_EQ, exp, cl_iconst(p->b, CL_I32, 31));
 		ClValue mag = cl_select(p->b, is_zero_exp, sub, cl_select(p->b, is_max_exp, inf_nan, norm));
 		ClValue f32v = cl_raw_bitcast(p->b, CL_F32, cl_bor(p->b, sign, mag));
-		return cb_scalar_value(d_cl == CL_F64 ? cl_fpromote(p->b, CL_F64, f32v) : f32v, dst_type);
+		ClValue res = d_cl == CL_F64 ? cl_fpromote(p->b, CL_F64, f32v) : f32v;
+		if (is_type_different_to_arch_endianness(dst_t)) {
+			u32 icl = (d_cl == CL_F32) ? CL_I32 : CL_I64;
+			res = cl_raw_bitcast(p->b, d_cl, cl_bswap(p->b, cl_raw_bitcast(p->b, icl, res)));
+		}
+		return cb_scalar_value(res, dst_type);
 	}
 	if (s_is_f16 && d_cl >= CL_I8 && d_cl <= CL_I128) {
 		cbValue f32v = cb_emit_convert(p, val, t_f32);
@@ -1996,7 +2001,12 @@ gb_internal cbValue cb_emit_convert(cbProcedure *p, cbValue val, Type *dst_type)
 	bool d_is_f16 = (dst_t != nullptr && dst_t->kind == Type_Basic &&
 	                 (dst_t->Basic.kind == Basic_f16 || dst_t->Basic.kind == Basic_f16le || dst_t->Basic.kind == Basic_f16be));
 	if (d_is_f16 && (s_cl == CL_F32 || s_cl == CL_F64)) {
-		ClValue f32v = (s_cl == CL_F64) ? cl_fdemote(p->b, CL_F32, cb_as_scalar(p, val)) : cb_as_scalar(p, val);
+		ClValue sv = cb_as_scalar(p, val);
+		if (is_type_different_to_arch_endianness(src_t)) {
+			u32 icl = (s_cl == CL_F32) ? CL_I32 : CL_I64;
+			sv = cl_raw_bitcast(p->b, s_cl, cl_bswap(p->b, cl_raw_bitcast(p->b, icl, sv)));
+		}
+		ClValue f32v = (s_cl == CL_F64) ? cl_fdemote(p->b, CL_F32, sv) : sv;
 		ClValue bits = cl_raw_bitcast(p->b, CL_I32, f32v);
 		ClValue sign = cl_ushr(p->b, cl_band(p->b, bits, cl_iconst(p->b, CL_I32, 0x80000000u)), cl_iconst(p->b, CL_I32, 16));
 		ClValue absb = cl_band(p->b, bits, cl_iconst(p->b, CL_I32, 0x7FFFFFFF));
@@ -2015,7 +2025,7 @@ gb_internal cbValue cb_emit_convert(cbProcedure *p, cbValue val, Type *dst_type)
 		                cl_select(p->b, is_ovf, cl_iconst(p->b, CL_I32, 0x7C00),
 		                cl_select(p->b, is_sub, sub_r, norm_r)));
 		ClValue h16 = cl_ireduce(p->b, CL_I16, cl_bor(p->b, sign, h_mag));
-		if (dst_t->Basic.kind == Basic_f16be) h16 = cl_bswap(p->b, h16);
+		if (is_type_different_to_arch_endianness(dst_t)) h16 = cl_bswap(p->b, h16);
 		return cb_scalar_value(h16, dst_type);
 	}
 	if (d_is_f16 && s_cl >= CL_I8 && s_cl <= CL_I128) {
@@ -2023,30 +2033,22 @@ gb_internal cbValue cb_emit_convert(cbProcedure *p, cbValue val, Type *dst_type)
 		return cb_emit_convert(p, f32v, dst_type);
 	}
 
-	// Scalar <-> Scalar (with endianness byte-swap for i/u/f*be types on little-endian arm64)
+	// Scalar <-> Scalar (with endianness byte-swap for non-native endian types)
 	if (s_cl != CL_VOID && d_cl != CL_VOID) {
-		auto is_be_type = [](Type *t) -> bool {
-			if (t == nullptr || t->kind != Type_Basic) return false;
-			switch (t->Basic.kind) {
-			case Basic_i16be: case Basic_u16be: case Basic_i32be: case Basic_u32be:
-			case Basic_i64be: case Basic_u64be: case Basic_i128be: case Basic_u128be:
-			case Basic_f16be: case Basic_f32be: case Basic_f64be:
-				return true;
-			default: return false;
+		bool s_swap = is_type_different_to_arch_endianness(src_t);
+		bool d_swap = is_type_different_to_arch_endianness(dst_t);
+		auto bswap_scalar = [&](ClValue v, u32 cl) -> ClValue {
+			if (cb_cl_type_size(cl) < 2) return v;
+			if (cl == CL_F32 || cl == CL_F64) {
+				u32 icl = (cl == CL_F32) ? CL_I32 : CL_I64;
+				return cl_raw_bitcast(p->b, cl, cl_bswap(p->b, cl_raw_bitcast(p->b, icl, v)));
 			}
+			return cl_bswap(p->b, v);
 		};
-		bool s_be = is_be_type(src_t);
-		bool d_be = is_be_type(dst_t);
 		ClValue sv = cb_as_scalar(p, val);
 		if (s_cl == d_cl) {
-			if (s_be != d_be && cb_cl_type_size(s_cl) >= 2) {
-				bool is_flt = (s_cl == CL_F32 || s_cl == CL_F64);
-				if (is_flt) {
-					u32 icl = (s_cl == CL_F32) ? CL_I32 : CL_I64;
-					sv = cl_raw_bitcast(p->b, s_cl, cl_bswap(p->b, cl_raw_bitcast(p->b, icl, sv)));
-				} else {
-					sv = cl_bswap(p->b, sv);
-				}
+			if (s_swap != d_swap) {
+				sv = bswap_scalar(sv, s_cl);
 			}
 			return cb_scalar_value(sv, dst_type);
 		}
@@ -2054,7 +2056,7 @@ gb_internal cbValue cb_emit_convert(cbProcedure *p, cbValue val, Type *dst_type)
 		bool d_flt = (d_cl == CL_F32 || d_cl == CL_F64);
 		bool s_int = (s_cl >= CL_I8 && s_cl <= CL_I128);
 		bool d_int = (d_cl >= CL_I8 && d_cl <= CL_I128);
-		if (s_be && s_int && cb_cl_type_size(s_cl) >= 2) sv = cl_bswap(p->b, sv);
+		if (s_swap && (s_int || s_flt)) sv = bswap_scalar(sv, s_cl);
 		if (s_int && d_int) {
 			bool s_sig = cb_is_signed_type(src_t);
 			bool d_sig = cb_is_signed_type(dst_t);
@@ -2122,7 +2124,7 @@ gb_internal cbValue cb_emit_convert(cbProcedure *p, cbValue val, Type *dst_type)
 					cb_start_block(p, ok_blk);
 				}
 			}
-			if (d_be && cb_cl_type_size(d_cl) >= 2) out = cl_bswap(p->b, out);
+			if (d_swap) out = bswap_scalar(out, d_cl);
 			return cb_scalar_value(out, dst_type);
 		}
 		if (!s_int && !d_int && !s_flt && !d_flt && cb_cl_type_size(s_cl) == cb_cl_type_size(d_cl)) {
@@ -2130,6 +2132,7 @@ gb_internal cbValue cb_emit_convert(cbProcedure *p, cbValue val, Type *dst_type)
 		}
 		if (s_flt && d_flt) {
 			ClValue out = (d_cl == CL_F64) ? cl_fpromote(p->b, CL_F64, sv) : cl_fdemote(p->b, CL_F32, sv);
+			if (d_swap) out = bswap_scalar(out, d_cl);
 			return cb_scalar_value(out, dst_type);
 		}
 		if (!s_flt && d_flt) {
@@ -2140,6 +2143,7 @@ gb_internal cbValue cb_emit_convert(cbProcedure *p, cbValue val, Type *dst_type)
 					ClValue out64 = 0;
 					cl_call(p->b, fref, &sv, 1, &out64, 1);
 					ClValue out = (d_cl == CL_F32) ? cl_fdemote(p->b, CL_F32, out64) : out64;
+					if (d_swap) out = bswap_scalar(out, d_cl);
 					return cb_scalar_value(out, dst_type);
 				}
 				char const *fn = (d_cl == CL_F32)
@@ -2154,10 +2158,12 @@ gb_internal cbValue cb_emit_convert(cbProcedure *p, cbValue val, Type *dst_type)
 				ClFuncRef fref = cl_import_func(p->gen->mod, p->func, fid);
 				ClValue out = 0;
 				cl_call(p->b, fref, &sv, 1, &out, 1);
+				if (d_swap) out = bswap_scalar(out, d_cl);
 				return cb_scalar_value(out, dst_type);
 			}
 			ClValue wide = cb_coerce_int(p, sv, s_cl, cb_cl_type_size(s_cl) < 4 ? CL_I32 : s_cl, s_sig);
 			ClValue out = s_sig ? cl_fcvt_from_sint(p->b, d_cl, wide) : cl_fcvt_from_uint(p->b, d_cl, wide);
+			if (d_swap) out = bswap_scalar(out, d_cl);
 			return cb_scalar_value(out, dst_type);
 		}
 		if (s_flt && !d_flt) {
@@ -2237,11 +2243,14 @@ gb_internal cbValue cb_emit_convert(cbProcedure *p, cbValue val, Type *dst_type)
 				cl_def_var(p->b, res_var, out);
 				cb_emit_jump(p, done_blk);
 				cb_start_block(p, done_blk);
-				return cb_scalar_value(cl_use_var(p->b, res_var), dst_type);
+				ClValue res = cl_use_var(p->b, res_var);
+				if (d_swap) res = bswap_scalar(res, d_cl);
+				return cb_scalar_value(res, dst_type);
 			}
 			u32 tmp_cl = cb_cl_type_size(d_cl) < 4 ? CL_I32 : d_cl;
 			ClValue tmp = d_sig ? cl_fcvt_to_sint_sat(p->b, tmp_cl, sv) : cl_fcvt_to_uint_sat(p->b, tmp_cl, sv);
 			ClValue out = cb_coerce_int(p, tmp, tmp_cl, d_cl, d_sig);
+			if (d_swap) out = bswap_scalar(out, d_cl);
 			return cb_scalar_value(out, dst_type);
 		}
 	}
