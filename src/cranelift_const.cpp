@@ -100,13 +100,202 @@ gb_internal void cb_exact_to_u128(ExactValue const &ev, u64 *out_lo, u64 *out_hi
 	*out_hi = hi;
 }
 
-gb_internal cbValue cb_emit_const_value(cbProcedure *p, ExactValue const &ev, Type *type) {
-	Type *t = type != nullptr ? type : default_type(ev.kind == ExactValue_Integer ? t_untyped_integer : t_untyped_float);
+gb_internal Type *cb_find_broadcast_or_nested_union_variant(Type *ut, Type *vt) {
+	if (ut == nullptr || vt == nullptr) return nullptr;
+	ut = base_type(ut);
+	if (ut->kind != Type_Union) return nullptr;
+	if (cb_union_variant_index(ut, vt) >= 0) return nullptr;
+	for_array(i, ut->Union.variants) {
+		Type *cand = base_type(ut->Union.variants[i]);
+		if (cand->kind == Type_Union) {
+			if (cb_union_variant_index(cand, vt) >= 0 || cb_find_broadcast_or_nested_union_variant(cand, vt) != nullptr) {
+				return ut->Union.variants[i];
+			}
+		}
+	}
+	for_array(i, ut->Union.variants) {
+		Type *cand = base_type(ut->Union.variants[i]);
+		if (cand->kind == Type_Array &&
+		    (are_types_identical(cand->Array.elem, vt) ||
+		     (is_type_boolean(cand->Array.elem) && is_type_boolean(vt)) ||
+		     (is_type_numeric(cand->Array.elem) && is_type_numeric(vt)))) {
+			return ut->Union.variants[i];
+		}
+		if (cand->kind == Type_EnumeratedArray &&
+		    (are_types_identical(cand->EnumeratedArray.elem, vt) ||
+		     (is_type_boolean(cand->EnumeratedArray.elem) && is_type_boolean(vt)) ||
+		     (is_type_numeric(cand->EnumeratedArray.elem) && is_type_numeric(vt)))) {
+			return ut->Union.variants[i];
+		}
+		if (cand->kind == Type_Matrix && is_type_numeric(vt)) {
+			return ut->Union.variants[i];
+		}
+	}
+	return nullptr;
+}
+
+gb_internal Type *cb_infer_union_variant_for_exact_value(Type *ut, ExactValue const &ev) {
+	if (ut == nullptr) return nullptr;
+	ut = base_type(ut);
+	if (ut->kind != Type_Union) return nullptr;
+	// 1. Direct match on scalar kind
+	for_array(i, ut->Union.variants) {
+		Type *cand = ut->Union.variants[i];
+		Type *cbt = base_type(cand);
+		if (ev.kind == ExactValue_Bool && is_type_boolean(cbt)) return cand;
+		if (ev.kind == ExactValue_Integer && (is_type_integer(cbt) || cbt->kind == Type_Enum || is_type_rune(cbt))) {
+			if (is_type_integer(cbt)) {
+				i64 sz = type_size_of(cbt);
+				if (sz > 0 && sz <= 8) {
+					bool is_sig = cb_is_signed_type(cbt);
+					i64 bits = sz * 8;
+					if (ev.value_integer.sign != 0) {
+						if (!is_sig) continue;
+						i64 v = exact_value_to_i64(ev);
+						if (bits < 64) {
+							i64 lo = -(1LL << (bits - 1));
+							i64 hi = (1LL << (bits - 1)) - 1;
+							if (v < lo || v > hi) continue;
+						}
+					} else {
+						u64 uv = exact_value_to_u64(ev);
+						if (is_sig) {
+							u64 hi = (bits >= 64) ? (cast(u64)I64_MAX) : ((1ULL << (bits - 1)) - 1);
+							if (uv > hi) continue;
+						} else if (bits < 64) {
+							u64 hi = (1ULL << bits) - 1;
+							if (uv > hi) continue;
+						}
+					}
+				}
+			}
+			return cand;
+		}
+		if ((ev.kind == ExactValue_Float || ev.kind == ExactValue_Rational) && is_type_float(cbt)) return cand;
+		if (ev.kind == ExactValue_String && is_type_string(cbt)) return cand;
+		if (ev.kind == ExactValue_String16 && (cbt->kind == Type_Basic && (cbt->Basic.kind == Basic_string16 || cbt->Basic.kind == Basic_cstring16))) return cand;
+	}
+	// 2. Integer -> float fallback
+	if (ev.kind == ExactValue_Integer) {
+		for_array(i, ut->Union.variants) {
+			Type *cand = ut->Union.variants[i];
+			if (is_type_float(base_type(cand))) return cand;
+		}
+	}
+	// 3. Nested union variant
+	for_array(i, ut->Union.variants) {
+		Type *cand = ut->Union.variants[i];
+		if (base_type(cand)->kind == Type_Union && cb_infer_union_variant_for_exact_value(cand, ev) != nullptr) {
+			return cand;
+		}
+	}
+	// 4. Broadcast array / matrix variant
+	for_array(i, ut->Union.variants) {
+		Type *cand = ut->Union.variants[i];
+		Type *cbt = base_type(cand);
+		if (cbt->kind == Type_Array) {
+			if (ev.kind == ExactValue_Bool && is_type_boolean(cbt->Array.elem)) return cand;
+			if (ev.kind == ExactValue_Integer && (is_type_integer(cbt->Array.elem) || is_type_float(cbt->Array.elem))) return cand;
+			if ((ev.kind == ExactValue_Float || ev.kind == ExactValue_Rational) && is_type_float(cbt->Array.elem)) return cand;
+		}
+		if (cbt->kind == Type_Matrix && (ev.kind == ExactValue_Integer || ev.kind == ExactValue_Float || ev.kind == ExactValue_Rational)) {
+			return cand;
+		}
+	}
+	return nullptr;
+}
+
+gb_internal cbValue cb_emit_const_value(cbProcedure *p, ExactValue const &ev_in, Type *type) {
+	Type *t = type != nullptr ? type : default_type(ev_in.kind == ExactValue_Integer ? t_untyped_integer : t_untyped_float);
 	if (t != nullptr && is_type_untyped(t)) {
 		t = default_type(t);
 	}
-	if (ev.kind == ExactValue_Invalid || t == nullptr) {
+	if (ev_in.kind == ExactValue_Invalid || t == nullptr) {
 		return cb_zero_value(p, t);
+	}
+	ExactValue ev = ev_in;
+	Type *top_bt = base_type(t);
+	if (top_bt != nullptr && top_bt->kind == Type_Array &&
+	    (ev.kind == ExactValue_Variant || (ev.variant_type != nullptr && !are_types_identical(ev.variant_type, t)))) {
+		cbValue ev_elem = cb_emit_const_value(p, ev, top_bt->Array.elem);
+		return cb_broadcast_elem_to_array(p, ev_elem, t);
+	}
+	if (top_bt != nullptr && top_bt->kind == Type_EnumeratedArray &&
+	    (ev.kind == ExactValue_Variant || (ev.variant_type != nullptr && !are_types_identical(ev.variant_type, t)))) {
+		cbValue ev_elem = cb_emit_const_value(p, ev, top_bt->EnumeratedArray.elem);
+		i64 sz = gb_max(1, type_size_of(t)), al = gb_max(1, type_align_of(t));
+		i64 esz = type_size_of(top_bt->EnumeratedArray.elem);
+		ClValue ptr = cb_alloc_temp_ptr(p, sz, al);
+		cb_emit_memset_zero(p, ptr, sz, al);
+		for (i64 k = 0; k < top_bt->EnumeratedArray.count; k++) {
+			cb_store_to_ptr(p, k == 0 ? ptr : cl_iadd(p->b, ptr, cl_iconst(p->b, CL_I64, k * esz)), ev_elem, top_bt->EnumeratedArray.elem);
+		}
+		return cbValue{cbVal_Addr, t, {ptr}};
+	}
+	if (top_bt != nullptr && top_bt->kind == Type_Union) {
+		if (top_bt->Union.variants.count == 0) {
+			return cb_zero_value(p, t);
+		}
+		Ast *variant_expr = nullptr;
+		while (ev.kind == ExactValue_Variant &&
+		       (ev.variant_type == nullptr || are_types_identical(ev.variant_type, t))) {
+			if (ev.value_variant == nullptr) return cb_zero_value(p, t);
+			variant_expr = ev.value_variant;
+			ev = variant_expr->tav.value();
+		}
+		Type *vt = ev.variant_type;
+		if (vt == nullptr && ev.kind == ExactValue_Integer && big_int_cmp_zero(&ev.value_integer) == 0) {
+			return cb_zero_value(p, t);
+		}
+		if (ev.kind == ExactValue_Invalid) {
+			if (vt == nullptr || are_types_identical(vt, t)) {
+				return cb_zero_value(p, t);
+			}
+		}
+		if (ev.kind == ExactValue_Compound && ev.value_compound != nullptr && ev.value_compound->kind == Ast_CompoundLit &&
+		    (vt == nullptr || are_types_identical(vt, t)) &&
+		    (ev.value_compound->tav.type == nullptr || are_types_identical(ev.value_compound->tav.type, t)) &&
+		    ev.value_compound->CompoundLit.elems.count == 0) {
+			return cb_zero_value(p, t);
+		}
+		if (ev.kind == ExactValue_Variant && ev.value_variant != nullptr) {
+			variant_expr = ev.value_variant;
+			if (vt == nullptr || are_types_identical(vt, t)) {
+				vt = type_of_expr(variant_expr);
+			}
+			ev = variant_expr->tav.value();
+		}
+		if (vt == t_untyped_nil) {
+			return cb_zero_value(p, t);
+		}
+		if (vt == nullptr || are_types_identical(vt, t)) {
+			if (ev.kind == ExactValue_Compound && ev.value_compound != nullptr && ev.value_compound->tav.type != nullptr &&
+			    !are_types_identical(ev.value_compound->tav.type, t)) {
+				vt = ev.value_compound->tav.type;
+			} else if (variant_expr != nullptr) {
+				Type *st = type_of_expr(variant_expr);
+				if (st != nullptr && !are_types_identical(st, t)) {
+					vt = st;
+				}
+			}
+		}
+		if (vt == nullptr || are_types_identical(vt, t)) {
+			vt = cb_infer_union_variant_for_exact_value(top_bt, ev);
+		}
+		if (vt == nullptr || vt == t_untyped_nil) {
+			return cb_zero_value(p, t);
+		}
+		if (cb_union_variant_index(top_bt, vt) < 0) {
+			if (Type *nv = cb_find_broadcast_or_nested_union_variant(top_bt, vt)) {
+				cbValue inner = cb_emit_const_value(p, ev, vt);
+				cbValue wrapped = cb_emit_convert(p, inner, nv);
+				return cb_emit_convert(p, wrapped, t);
+			}
+		}
+		cbValue inner = (ev.kind == ExactValue_Invalid && variant_expr != nullptr && variant_expr->tav.mode != Addressing_Constant)
+			? cb_emit_expr(p, variant_expr, vt)
+			: cb_emit_const_value(p, ev, vt);
+		return cb_emit_convert(p, inner, t);
 	}
 	switch (ev.kind) {
 	case ExactValue_Bool: {
@@ -466,10 +655,78 @@ gb_internal bool cb_encode_const_bytes(
 		gb_memmove(buf + base_off + 8, &tid, 8);
 		return true;
 	}
+	if (bt != nullptr && bt->kind == Type_Union) {
+		if (expr->tav.mode != Addressing_Constant) return false;
+		if (bt->Union.variants.count == 0) return true;
+		ExactValue ev = expr->tav.value();
+		Ast *val_expr = expr;
+		while (ev.kind == ExactValue_Variant &&
+		       (ev.variant_type == nullptr || are_types_identical(ev.variant_type, type))) {
+			if (ev.value_variant == nullptr) return true;
+			val_expr = ev.value_variant;
+			ev = val_expr->tav.value();
+		}
+		Type *vt = ev.variant_type;
+		if (vt == nullptr && ev.kind == ExactValue_Integer && big_int_cmp_zero(&ev.value_integer) == 0) {
+			return true;
+		}
+		if (ev.kind == ExactValue_Invalid && (vt == nullptr || are_types_identical(vt, type))) {
+			return true;
+		}
+		if (ev.kind == ExactValue_Compound && ev.value_compound != nullptr && ev.value_compound->kind == Ast_CompoundLit &&
+		    (vt == nullptr || are_types_identical(vt, type)) &&
+		    (ev.value_compound->tav.type == nullptr || are_types_identical(ev.value_compound->tav.type, type)) &&
+		    ev.value_compound->CompoundLit.elems.count == 0) {
+			return true;
+		}
+		if (ev.kind == ExactValue_Variant && ev.value_variant != nullptr) {
+			val_expr = ev.value_variant;
+			if (vt == nullptr || are_types_identical(vt, type)) {
+				vt = type_of_expr(val_expr);
+			}
+			ev = val_expr->tav.value();
+		}
+		if (vt == t_untyped_nil) return true;
+		if (vt == nullptr || are_types_identical(vt, type)) {
+			if (ev.kind == ExactValue_Compound && ev.value_compound != nullptr && ev.value_compound->tav.type != nullptr &&
+			    !are_types_identical(ev.value_compound->tav.type, type)) {
+				vt = ev.value_compound->tav.type;
+			} else if (val_expr != nullptr) {
+				Type *st = type_of_expr(val_expr);
+				if (st != nullptr && !are_types_identical(st, type)) {
+					vt = st;
+				}
+			}
+		}
+		if (vt == nullptr || are_types_identical(vt, type)) {
+			vt = cb_infer_union_variant_for_exact_value(bt, ev);
+		}
+		if (vt == nullptr) return false;
+		if (vt == t_untyped_nil) return true;
+		// Check if payload needs nested union or broadcast wrapping
+		i64 tag_idx = cb_union_variant_index(bt, vt);
+		if (tag_idx < 0) {
+			Type *nv = cb_find_broadcast_or_nested_union_variant(bt, vt);
+			if (nv == nullptr) return false;
+			tag_idx = cb_union_variant_index(bt, nv);
+			if (tag_idx < 0) return false;
+			vt = nv;
+		}
+		if (val_expr->tav.mode != Addressing_Constant) return false;
+		if (!cb_encode_const_bytes(gen, val_expr, vt, buf, base_off, relocs)) return false;
+		if (!is_type_union_maybe_pointer(bt)) {
+			i64 ts = union_tag_size(bt);
+			if (ts > 0) {
+				i64 toff = align_formula(bt->Union.variant_block_size, ts);
+				gb_memmove(buf + base_off + toff, &tag_idx, cast(size_t)ts);
+			}
+		}
+		return true;
+	}
 	if (expr->tav.mode == Addressing_Constant) {
 		ExactValue ev = expr->tav.value();
 		if (bt->kind == Type_Array &&
-		    (ev.kind == ExactValue_Bool || ev.kind == ExactValue_Integer || ev.kind == ExactValue_Float || ev.kind == ExactValue_Rational)) {
+		    (ev.kind == ExactValue_Bool || ev.kind == ExactValue_Integer || ev.kind == ExactValue_Float || ev.kind == ExactValue_Rational || ev.kind == ExactValue_Variant)) {
 			i64 esz = type_size_of(bt->Array.elem);
 			for (i64 k = 0; k < bt->Array.count; k++) {
 				if (!cb_encode_const_bytes(gen, expr, bt->Array.elem, buf, base_off + k * esz, relocs)) return false;
@@ -753,6 +1010,52 @@ gb_internal bool cb_encode_const_bytes(
 				idx++;
 			}
 		}
+		return true;
+	}
+	if (expr->kind == Ast_CompoundLit && bt->kind == Type_FixedCapacityDynamicArray) {
+		i64 elem_sz = type_size_of(bt->FixedCapacityDynamicArray.elem);
+		i64 cap = bt->FixedCapacityDynamicArray.capacity;
+		i64 max_len = 0;
+		i64 idx = 0;
+		for (Ast *elem : expr->CompoundLit.elems) {
+			if (elem->kind == Ast_FieldValue) {
+				Ast *fe = elem->FieldValue.field;
+				if (fe->kind == Ast_BinaryExpr && (fe->BinaryExpr.op.kind == Token_RangeFull || fe->BinaryExpr.op.kind == Token_RangeHalf)) {
+					if (fe->BinaryExpr.left->tav.mode != Addressing_Constant || fe->BinaryExpr.right->tav.mode != Addressing_Constant) return false;
+					i64 lo = exact_value_to_i64(fe->BinaryExpr.left->tav.value());
+					i64 hi = exact_value_to_i64(fe->BinaryExpr.right->tav.value());
+					if (fe->BinaryExpr.op.kind == Token_RangeHalf) hi -= 1;
+					for (i64 k = lo; k <= hi && k < cap; k++) {
+						if (!cb_encode_const_bytes(gen, elem->FieldValue.value, bt->FixedCapacityDynamicArray.elem, buf, base_off + k * elem_sz, relocs)) {
+							return false;
+						}
+						if (k + 1 > max_len) max_len = k + 1;
+					}
+					idx = hi + 1;
+				} else if (fe->tav.mode == Addressing_Constant) {
+					i64 k = exact_value_to_i64(fe->tav.value());
+					if (k >= 0 && k < cap) {
+						if (!cb_encode_const_bytes(gen, elem->FieldValue.value, bt->FixedCapacityDynamicArray.elem, buf, base_off + k * elem_sz, relocs)) {
+							return false;
+						}
+						if (k + 1 > max_len) max_len = k + 1;
+					}
+					idx = k + 1;
+				} else {
+					return false;
+				}
+			} else {
+				if (idx < cap) {
+					if (!cb_encode_const_bytes(gen, elem, bt->FixedCapacityDynamicArray.elem, buf, base_off + idx * elem_sz, relocs)) {
+						return false;
+					}
+					if (idx + 1 > max_len) max_len = idx + 1;
+				}
+				idx++;
+			}
+		}
+		i64 loff = type_offset_of(bt, 1);
+		gb_memmove(buf + base_off + loff, &max_len, 8);
 		return true;
 	}
 	if (expr->kind == Ast_CompoundLit && bt->kind == Type_Array) {

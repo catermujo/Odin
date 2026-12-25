@@ -322,6 +322,13 @@ gb_internal cbAddr cb_local_to_addr(cbProcedure *p, cbLocal *loc) {
 		a.ptr = cl_use_var(p->b, loc->vars[0]);
 		return a;
 	}
+	if (loc->kind == cbLocal_SoaRef) {
+		a.kind = cbAddr_SoaElem;
+		a.ptr = cl_use_var(p->b, loc->vars[0]);
+		a.soa_idx = cl_use_var(p->b, loc->vars[1]);
+		a.soa_struct_type = loc->soa_struct_type;
+		return a;
+	}
 	if (loc->kind == cbLocal_Vars) {
 		a.kind = cbAddr_LocalVars;
 		a.local = loc;

@@ -238,6 +238,16 @@ gb_internal void cb_pack_value_for_abi(cbProcedure *p, cbValue val, cbAbiArg con
 	}
 	if (arg.kind == cbAbi_PackedInt) {
 		ClValue ptr = cb_value_to_ptr(p, val);
+		i64 sz = gb_max(1, type_size_of(arg.type));
+		i64 touched = (arg.cl_count - 1) * 8 + cb_cl_type_size(arg.cl_types[arg.cl_count - 1]);
+		if (sz < touched) {
+			i64 slot_sz = (sz <= 8) ? 8 : 16;
+			ClStackSlot tmp_slot = cl_create_stack_slot(p->b, cast(u32)slot_sz, 3);
+			ClValue tmp_ptr = cl_stack_addr(p->b, CL_I64, tmp_slot, 0);
+			cb_emit_memset_zero(p, tmp_ptr, slot_sz, 8);
+			cb_emit_memcpy(p, tmp_ptr, ptr, sz, 1, 1);
+			ptr = tmp_ptr;
+		}
 		for (isize i = 0; i < arg.cl_count; i++) {
 			array_add(out, cl_load(p->b, arg.cl_types[i], ptr, cast(i32)(i * 8), CL_MEM_NORMAL));
 		}

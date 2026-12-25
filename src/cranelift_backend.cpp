@@ -46,6 +46,7 @@ gb_internal bool cb_init_generator(cbGenerator *gen, Checker *c) {
 	map_init(&gen->map_info_ids);
 	map_init(&gen->equal_proc_ids);
 	map_init(&gen->hasher_proc_ids);
+	map_init(&gen->soa_field_sizes_ids);
 	string_map_init(&gen->string_literals);
 	ptr_set_init(&gen->queued_procs, 1024);
 	array_init(&gen->proc_queue, heap_allocator());
