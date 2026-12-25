@@ -45,8 +45,17 @@ when LIBC_AUXV {
 	foreign auxv_libc {
 		@(link_name="getauxval")
 		_libc_auxiliary_value :: proc(tag: uint) -> uint ---
-		@(link_name="__errno_location")
-		_libc_auxiliary_errno :: proc() -> ^i32 ---
+	}
+	when ODIN_PLATFORM_SUBTARGET == .Android {
+		foreign auxv_libc {
+			@(link_name="__errno")
+			_libc_auxiliary_errno :: proc() -> ^i32 ---
+		}
+	} else {
+		foreign auxv_libc {
+			@(link_name="__errno_location")
+			_libc_auxiliary_errno :: proc() -> ^i32 ---
+		}
 	}
 }
 

@@ -1331,6 +1331,9 @@ try_cross_linking:;
 							continue;
 						}
 						if (string_ends_with(lib, str_lit(".framework"))) {
+							if (lib == str_lit("System.framework")) {
+								continue;
+							}
 							if (string_set_update(&min_libs_set, lib)) {
 								continue;
 							}
