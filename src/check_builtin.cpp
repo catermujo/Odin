@@ -6287,9 +6287,15 @@ gb_internal bool check_builtin_procedure(CheckerContext *c, Operand *operand, As
 			ExactValue value = arg->tav.value();
 			GB_ASSERT(value.kind == ExactValue_Compound);
 			ast_node(cl, CompoundLit, value.value_compound);
-			count_needed += is_type_array(arg->tav.type)
-			              ? cast(isize)get_array_type_count(arg->tav.type)
-			              : cl->elems.count;
+			if (is_type_array(arg->tav.type)) {
+				isize count = cast(isize)get_array_type_count(arg->tav.type);
+				if (cl->elems.count > count) {
+					return false;
+				}
+				count_needed += count;
+			} else {
+				count_needed += cl->elems.count;
+			}
 		}
 
 		Array<Ast *> new_elems = {};
