@@ -210,6 +210,240 @@ gb_internal ClValue cb_emit_int_shift(cbProcedure *p, ClValue lv, ClValue rv, bo
 	return cl_select(p->b, in_range, raw, fallback);
 }
 
+gb_internal ClValue cb_emit_udiv128_chunk(cbProcedure *p, ClValue num, ClVar rem_var, ClValue denom) {
+	ClValue zero128 = cl_iconst128(p->b, 0ull, 0ull);
+	ClValue sh1 = cl_iconst(p->b, CL_I32, 1);
+	ClValue sh127 = cl_iconst(p->b, CL_I32, 127);
+	ClValue limit = cl_iconst(p->b, CL_I32, 128);
+	ClValue one32 = cl_iconst(p->b, CL_I32, 1);
+
+	ClVar num_var = cl_declare_var(p->b, CL_I128);
+	ClVar q_var = cl_declare_var(p->b, CL_I128);
+	ClVar i_var = cl_declare_var(p->b, CL_I32);
+	cl_def_var(p->b, num_var, num);
+	cl_def_var(p->b, q_var, zero128);
+	cl_def_var(p->b, i_var, cl_iconst(p->b, CL_I32, 0));
+
+	ClBlock hdr_blk = cl_block_new(p->b);
+	ClBlock body_blk = cl_block_new(p->b);
+	ClBlock done_blk = cl_block_new(p->b);
+	cb_emit_jump(p, hdr_blk);
+
+	cb_start_block(p, hdr_blk);
+	ClValue ci = cl_use_var(p->b, i_var);
+	cb_emit_brif(p, cl_icmp(p->b, CL_ICC_ULT, ci, limit), body_blk, done_blk);
+
+	cb_start_block(p, body_blk);
+	ClValue r = cl_use_var(p->b, rem_var);
+	ClValue cn = cl_use_var(p->b, num_var);
+	ClValue bit = cl_ushr(p->b, cn, sh127);
+	ClValue carry = cl_ushr(p->b, r, sh127);
+	ClValue rem_sh = cl_bor(p->b, cl_ishl(p->b, r, sh1), bit);
+	ClValue ge = cl_bor(p->b, cl_icmp(p->b, CL_ICC_NE, carry, zero128), cl_icmp(p->b, CL_ICC_UGE, rem_sh, denom));
+	ClValue r_next = cl_select(p->b, ge, cl_isub(p->b, rem_sh, denom), rem_sh);
+	cl_def_var(p->b, rem_var, r_next);
+	cl_def_var(p->b, num_var, cl_ishl(p->b, cn, sh1));
+	ClValue cq = cl_use_var(p->b, q_var);
+	cl_def_var(p->b, q_var, cl_bor(p->b, cl_ishl(p->b, cq, sh1), cl_uextend(p->b, CL_I128, ge)));
+	cl_def_var(p->b, i_var, cl_iadd(p->b, ci, one32));
+	cb_emit_jump(p, hdr_blk);
+
+	cb_start_block(p, done_blk);
+	return cl_use_var(p->b, q_var);
+}
+
+gb_internal ClValue cb_emit_fixed_point_core(cbProcedure *p, ClValue xv, ClValue yv, u32 cl, i64 bits, i64 scale, bool is_signed, bool is_sat, bool is_div) {
+	if (bits < 128) {
+		u32 wide_cl = CL_I16;
+		if (bits == 16) wide_cl = CL_I32;
+		else if (bits == 32) wide_cl = CL_I64;
+		else if (bits == 64) wide_cl = CL_I128;
+
+		ClValue x = is_signed ? cl_sextend(p->b, wide_cl, xv) : cl_uextend(p->b, wide_cl, xv);
+		ClValue y = is_signed ? cl_sextend(p->b, wide_cl, yv) : cl_uextend(p->b, wide_cl, yv);
+		ClValue q = 0;
+		if (!is_div) {
+			ClValue m = cl_imul(p->b, x, y);
+			if (scale == 0) q = m;
+			else q = is_signed ? cl_sshr(p->b, m, cl_iconst(p->b, CL_I32, scale)) : cl_ushr(p->b, m, cl_iconst(p->b, CL_I32, scale));
+		} else {
+			ClValue n = (scale == 0) ? x : cl_ishl(p->b, x, cl_iconst(p->b, CL_I32, scale));
+			if (!is_signed) {
+				q = cb_emit_int_divrem(p, n, y, false, false);
+			} else {
+				ClValue q_trunc = cb_emit_int_divrem(p, n, y, true, false);
+				ClValue rem = cb_emit_int_divrem(p, n, y, true, true);
+				ClValue zero_w = (wide_cl == CL_I128) ? cl_iconst128(p->b, 0ull, 0ull) : cl_iconst(p->b, wide_cl, 0);
+				ClValue inexact = cl_icmp(p->b, CL_ICC_NE, rem, zero_w);
+				ClValue differ = cl_icmp(p->b, CL_ICC_SLT, cl_bxor(p->b, rem, y), zero_w);
+				ClValue down = cl_uextend(p->b, wide_cl, cl_band(p->b, inexact, differ));
+				q = cl_isub(p->b, q_trunc, down);
+			}
+		}
+		if (is_sat) {
+			if (is_signed) {
+				ClValue hi = (wide_cl == CL_I128)
+					? cl_iconst128(p->b, 0x7fffffffffffffffull, 0ull)
+					: cl_iconst(p->b, wide_cl, (cast(i64)1 << (bits - 1)) - 1);
+				ClValue lo = (wide_cl == CL_I128)
+					? cl_iconst128(p->b, 0x8000000000000000ull, ~0ull)
+					: cl_iconst(p->b, wide_cl, -(cast(i64)1 << (bits - 1)));
+				q = cl_select(p->b, cl_icmp(p->b, CL_ICC_SGT, q, hi), hi, q);
+				q = cl_select(p->b, cl_icmp(p->b, CL_ICC_SLT, q, lo), lo, q);
+			} else {
+				ClValue hi = (wide_cl == CL_I128)
+					? cl_iconst128(p->b, ~0ull, 0ull)
+					: cl_iconst(p->b, wide_cl, (cast(i64)1 << bits) - 1);
+				q = cl_select(p->b, cl_icmp(p->b, CL_ICC_UGT, q, hi), hi, q);
+			}
+		}
+		return cl_ireduce(p->b, cl, q);
+	}
+
+	ClValue zero128 = cl_iconst128(p->b, 0ull, 0ull);
+	ClValue q_lo = zero128;
+	ClValue q_hi = zero128;
+	if (!is_div) {
+		ClValue x0 = 0, x1 = 0, y0 = 0, y1 = 0;
+		cl_isplit(p->b, xv, &x0, &x1);
+		cl_isplit(p->b, yv, &y0, &y1);
+		ClValue x0w = cl_uextend(p->b, CL_I128, x0);
+		ClValue x1w = cl_uextend(p->b, CL_I128, x1);
+		ClValue y0w = cl_uextend(p->b, CL_I128, y0);
+		ClValue y1w = cl_uextend(p->b, CL_I128, y1);
+		ClValue p00 = cl_imul(p->b, x0w, y0w);
+		ClValue p01 = cl_imul(p->b, x0w, y1w);
+		ClValue p10 = cl_imul(p->b, x1w, y0w);
+		ClValue p11 = cl_imul(p->b, x1w, y1w);
+		ClValue p00_lo = 0, p00_hi = 0, p01_lo = 0, p01_hi = 0, p10_lo = 0, p10_hi = 0;
+		cl_isplit(p->b, p00, &p00_lo, &p00_hi);
+		cl_isplit(p->b, p01, &p01_lo, &p01_hi);
+		cl_isplit(p->b, p10, &p10_lo, &p10_hi);
+		ClValue mid = cl_iadd(p->b, cl_iadd(p->b, cl_uextend(p->b, CL_I128, p00_hi), cl_uextend(p->b, CL_I128, p01_lo)), cl_uextend(p->b, CL_I128, p10_lo));
+		ClValue r1 = 0, c1 = 0;
+		cl_isplit(p->b, mid, &r1, &c1);
+		ClValue p_lo = cl_iconcat(p->b, p00_lo, r1);
+		ClValue p_hi = cl_iadd(p->b, cl_iadd(p->b, p11, cl_uextend(p->b, CL_I128, p01_hi)), cl_iadd(p->b, cl_uextend(p->b, CL_I128, p10_hi), cl_uextend(p->b, CL_I128, c1)));
+		if (is_signed) {
+			p_hi = cl_isub(p->b, p_hi, cl_select(p->b, cl_icmp(p->b, CL_ICC_SLT, xv, zero128), yv, zero128));
+			p_hi = cl_isub(p->b, p_hi, cl_select(p->b, cl_icmp(p->b, CL_ICC_SLT, yv, zero128), xv, zero128));
+		}
+		if (scale == 0) {
+			q_lo = p_lo;
+			q_hi = p_hi;
+		} else if (scale < 128) {
+			q_lo = cl_bor(p->b, cl_ushr(p->b, p_lo, cl_iconst(p->b, CL_I32, scale)), cl_ishl(p->b, p_hi, cl_iconst(p->b, CL_I32, 128 - scale)));
+			q_hi = is_signed ? cl_sshr(p->b, p_hi, cl_iconst(p->b, CL_I32, scale)) : cl_ushr(p->b, p_hi, cl_iconst(p->b, CL_I32, scale));
+		} else {
+			q_lo = p_hi;
+			q_hi = zero128;
+		}
+	} else {
+		ClValue ax = xv;
+		ClValue ay = yv;
+		ClValue neg_res = 0;
+		if (is_signed) {
+			ClValue x_neg = cl_icmp(p->b, CL_ICC_SLT, xv, zero128);
+			ClValue y_neg = cl_icmp(p->b, CL_ICC_SLT, yv, zero128);
+			neg_res = cl_bxor(p->b, x_neg, y_neg);
+			ax = cl_select(p->b, x_neg, cl_ineg(p->b, xv), xv);
+			ay = cl_select(p->b, y_neg, cl_ineg(p->b, yv), yv);
+		}
+		ClValue n_lo = zero128;
+		ClValue n_hi = zero128;
+		if (scale == 0) {
+			n_lo = ax;
+			n_hi = zero128;
+		} else if (scale < 128) {
+			n_lo = cl_ishl(p->b, ax, cl_iconst(p->b, CL_I32, scale));
+			n_hi = cl_ushr(p->b, ax, cl_iconst(p->b, CL_I32, 128 - scale));
+		} else {
+			n_lo = zero128;
+			n_hi = ax;
+		}
+		ClVar rem_var = cl_declare_var(p->b, CL_I128);
+		cl_def_var(p->b, rem_var, zero128);
+		if (scale > 0) {
+			q_hi = cb_emit_udiv128_chunk(p, n_hi, rem_var, ay);
+		}
+		q_lo = cb_emit_udiv128_chunk(p, n_lo, rem_var, ay);
+		if (is_signed) {
+			ClValue rem = cl_use_var(p->b, rem_var);
+			ClValue inc = cl_uextend(p->b, CL_I128, cl_band(p->b, neg_res, cl_icmp(p->b, CL_ICC_NE, rem, zero128)));
+			ClValue q_lo2 = cl_iadd(p->b, q_lo, inc);
+			ClValue c = cl_uextend(p->b, CL_I128, cl_icmp(p->b, CL_ICC_ULT, q_lo2, q_lo));
+			ClValue q_hi2 = cl_iadd(p->b, q_hi, c);
+			ClValue neg_lo = cl_ineg(p->b, q_lo2);
+			ClValue borrow = cl_uextend(p->b, CL_I128, cl_icmp(p->b, CL_ICC_NE, q_lo2, zero128));
+			ClValue neg_hi = cl_isub(p->b, cl_ineg(p->b, q_hi2), borrow);
+			q_lo = cl_select(p->b, neg_res, neg_lo, q_lo2);
+			q_hi = cl_select(p->b, neg_res, neg_hi, q_hi2);
+		}
+	}
+	if (!is_sat) {
+		return q_lo;
+	}
+	if (!is_signed) {
+		return cl_select(p->b, cl_icmp(p->b, CL_ICC_NE, q_hi, zero128), cl_iconst128(p->b, ~0ull, ~0ull), q_lo);
+	}
+	ClValue sign_ext = cl_sshr(p->b, q_lo, cl_iconst(p->b, CL_I32, 127));
+	ClValue max128 = cl_iconst128(p->b, ~0ull, 0x7fffffffffffffffull);
+	ClValue min128 = cl_iconst128(p->b, 0ull, 0x8000000000000000ull);
+	ClValue res = cl_select(p->b, cl_icmp(p->b, CL_ICC_SGT, q_hi, sign_ext), max128, q_lo);
+	return cl_select(p->b, cl_icmp(p->b, CL_ICC_SLT, q_hi, sign_ext), min128, res);
+}
+
+gb_internal ClValue cb_emit_fixed_point(cbProcedure *p, Ast *call_node, ClValue xv, ClValue yv, Type *platform_type, i64 scale, bool is_signed, bool is_sat, bool is_div) {
+	u32 cl = cb_scalar_cl_type(platform_type);
+	i64 bits = 8 * type_size_of(platform_type);
+	if (!is_div) {
+		return cb_emit_fixed_point_core(p, xv, yv, cl, bits, scale, is_signed, is_sat, false);
+	}
+	IntegerDivisionByZeroKind div0 = build_context.integer_division_by_zero_behaviour;
+	if (call_node != nullptr && call_node->file() != nullptr && call_node->file()->feature_flags_set) {
+		u64 f = call_node->file()->feature_flags;
+		if (f & OptInFeatureFlag_IntegerDivisionByZero_Trap) div0 = IntegerDivisionByZero_Trap;
+		else if (f & OptInFeatureFlag_IntegerDivisionByZero_Zero) div0 = IntegerDivisionByZero_Zero;
+		else if (f & OptInFeatureFlag_IntegerDivisionByZero_Self) div0 = IntegerDivisionByZero_Self;
+		else if (f & OptInFeatureFlag_IntegerDivisionByZero_AllBits) div0 = IntegerDivisionByZero_AllBits;
+	}
+	ClValue zero = (cl == CL_I128) ? cl_iconst128(p->b, 0ull, 0ull) : cl_iconst(p->b, cl, 0);
+	ClValue all_ones = (cl == CL_I128) ? cl_iconst128(p->b, ~0ull, ~0ull) : cl_iconst(p->b, cl, -1);
+	ClVar res_var = cl_declare_var(p->b, cl);
+	ClBlock safe_blk = cl_block_new(p->b);
+	ClBlock zero_blk = cl_block_new(p->b);
+	ClBlock done_blk = cl_block_new(p->b);
+	cb_emit_brif(p, cl_icmp(p->b, CL_ICC_NE, yv, zero), safe_blk, zero_blk);
+
+	cb_start_block(p, safe_blk);
+	ClValue q = cb_emit_fixed_point_core(p, xv, yv, cl, bits, scale, is_signed, is_sat, true);
+	cl_def_var(p->b, res_var, q);
+	cb_emit_jump(p, done_blk);
+
+	cb_start_block(p, zero_blk);
+	switch (div0) {
+	case IntegerDivisionByZero_Trap:
+		cl_trap(p->b, 2);
+		p->block_terminated = true;
+		break;
+	case IntegerDivisionByZero_Zero:
+		cl_def_var(p->b, res_var, zero);
+		cb_emit_jump(p, done_blk);
+		break;
+	case IntegerDivisionByZero_Self:
+		cl_def_var(p->b, res_var, xv);
+		cb_emit_jump(p, done_blk);
+		break;
+	case IntegerDivisionByZero_AllBits:
+		cl_def_var(p->b, res_var, all_ones);
+		cb_emit_jump(p, done_blk);
+		break;
+	}
+
+	cb_start_block(p, done_blk);
+	return cl_use_var(p->b, res_var);
+}
+
 gb_internal ClValue cb_emit_scalar_binop(cbProcedure *p, TokenKind op, ClValue lv, ClValue rv, Type *op_type, Type *res_type) {
 	u32 lcl = cl_value_type(p->b, lv);
 	bool is_flt = (lcl == CL_F32 || lcl == CL_F64 || lcl == CL_F32X4 || lcl == CL_F64X2);
@@ -5722,6 +5956,21 @@ gb_internal cbValue cb_emit_builtin_call(cbProcedure *p, Ast *call_node, Builtin
 		return cb_handle_objc_ivar_get(p, call_node);
 	case BuiltinProc_objc_send:
 		return cb_handle_objc_send(p, call_node);
+	case BuiltinProc_fixed_point_mul:
+	case BuiltinProc_fixed_point_div:
+	case BuiltinProc_fixed_point_mul_sat:
+	case BuiltinProc_fixed_point_div_sat: {
+		if (args.count < 3) break;
+		Type *platform_type = integer_endian_type_to_platform_type(res_t);
+		ClValue xv = cb_as_scalar(p, cb_emit_convert(p, cb_emit_expr(p, args[0]), platform_type));
+		ClValue yv = cb_as_scalar(p, cb_emit_convert(p, cb_emit_expr(p, args[1]), platform_type));
+		i64 scale = exact_value_to_i64(args[2]->tav.value());
+		bool is_signed = !is_type_unsigned(platform_type);
+		bool is_sat = (id == BuiltinProc_fixed_point_mul_sat || id == BuiltinProc_fixed_point_div_sat);
+		bool is_div = (id == BuiltinProc_fixed_point_div || id == BuiltinProc_fixed_point_div_sat);
+		ClValue rv = cb_emit_fixed_point(p, call_node, xv, yv, platform_type, scale, is_signed, is_sat, is_div);
+		return cb_emit_convert(p, cb_scalar_value(rv, platform_type), res_t);
+	}
 	case BuiltinProc_objc_block:
 		return cb_handle_objc_block(p, call_node);
 	default:
