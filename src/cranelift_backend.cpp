@@ -350,7 +350,7 @@ gb_internal bool cb_emit_startup_and_main(cbGenerator *gen, ClFuncId *out_startu
 					array_add(&relocs, r_proc);
 				}
 
-				ClDataId arr_did = cl_declare_data(gen->mod, "__$all_tests_array", CL_LINKAGE_LOCAL, false, false, &err);
+				ClDataId arr_did = cl_declare_data(gen->mod, "__$all_tests_array", CL_LINKAGE_LOCAL, true, false, &err);
 				if (arr_did == CL_INVALID_ID) {
 					cb_report_error("cl_declare_data(__$all_tests_array) failed", err);
 					gen->had_error = true;

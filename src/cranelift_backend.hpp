@@ -81,7 +81,7 @@ struct cbAddr {
 	// For cbAddr_Swizzle & cbAddr_BitField
 	cbAddr    *base;
 	u8         swizzle_count;
-	u8         swizzle_indices[4];
+	u8         swizzle_indices[16];
 	i64        bf_bit_offset;
 	i64        bf_bit_size;
 	Type      *bf_backing_type;
@@ -122,7 +122,7 @@ struct cbDefer {
 	isize   scope_depth;
 	isize   inline_depth;
 	Entity *deferred_proc;
-	ClVar   deferred_arg_vars[CB_MAX_ODIN_DIRECT_LEAVES];
+	ClVar  *deferred_arg_vars;
 	isize   deferred_arg_count;
 	bool    saved_has_context;
 	ClValue saved_context_ptr;
@@ -193,6 +193,7 @@ struct cbProcedure {
 	isize                scope_depth;
 	isize                inlined_stmts;
 	bool                 in_global_init;
+	TokenPos             branch_location_pos;
 
 	// Per-function imported refs cache
 	PtrMap<Entity *, ClFuncRef>     func_refs;
@@ -359,7 +360,7 @@ gb_internal void    cb_emit_bounds_check(cbProcedure *p, ClValue idx, ClValue le
 // Statements (cranelift_stmt.cpp)
 gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt);
 gb_internal void cb_ensure_writable_context(cbProcedure *p);
-gb_internal void cb_emit_defers(cbProcedure *p, isize to_defer_depth);
+gb_internal void cb_emit_defers(cbProcedure *p, isize to_defer_depth, TokenPos branch_pos = {});
 gb_internal void cb_emit_return_values(cbProcedure *p, cbValue val);
 gb_internal void cb_start_block(cbProcedure *p, ClBlock blk);
 gb_internal void cb_emit_jump(cbProcedure *p, ClBlock target);

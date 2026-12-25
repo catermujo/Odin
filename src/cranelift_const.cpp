@@ -48,6 +48,35 @@ gb_internal ClDataId cb_intern_string16_literal(cbGenerator *gen, String16 s) {
 	return did;
 }
 
+gb_internal void cb_exact_int_to_bytes(ExactValue const &ev, u8 *buf, i64 sz) {
+	gb_zero_size(buf, sz);
+	ExactValue iv = exact_value_to_integer(ev);
+	bool neg = (iv.value_integer.sign != 0);
+	BigInt cur = {};
+	big_int_init(&cur, &iv.value_integer);
+	if (neg) cur.sign = MP_ZPOS;
+	BigInt s64 = {};
+	big_int_from_u64(&s64, 64);
+	u64 carry = neg ? 1 : 0;
+	for (i64 off = 0; off < sz; off += 8) {
+		u64 w = big_int_to_u64(&cur);
+		if (neg) {
+			u64 inv = ~w;
+			u64 sum = inv + carry;
+			carry = (sum < inv) ? 1 : 0;
+			w = sum;
+		}
+		i64 n = gb_min(cast(i64)8, sz - off);
+		gb_memmove(buf + off, &w, cast(size_t)n);
+		BigInt next = {};
+		big_int_shr(&next, &cur, &s64);
+		big_int_dealloc(&cur);
+		cur = next;
+	}
+	big_int_dealloc(&s64);
+	big_int_dealloc(&cur);
+}
+
 gb_internal void cb_exact_to_u128(ExactValue const &ev, u64 *out_lo, u64 *out_hi) {
 	ExactValue iv = exact_value_to_integer(ev);
 	bool neg = (iv.value_integer.sign != 0);
@@ -111,6 +140,28 @@ gb_internal cbValue cb_emit_const_value(cbProcedure *p, ExactValue const &ev, Ty
 			ClValue ptr = cb_alloc_temp_ptr(p, sz, al);
 			for (i64 k = 0; k < bt->SimdVector.count; k++) {
 				cb_store_to_ptr(p, k == 0 ? ptr : cl_iadd(p->b, ptr, cl_iconst(p->b, CL_I64, k * esz)), ev_elem, bt->SimdVector.elem);
+			}
+			return cbValue{cbVal_Addr, t, {ptr}};
+		}
+		if (bt != nullptr && bt->kind == Type_BitSet && cb_scalar_cl_type(t) == CL_VOID) {
+			i64 sz = gb_max(1, type_size_of(t)), al = gb_max(1, type_align_of(t));
+			u8 *bytes = gb_alloc_array(temporary_allocator(), u8, sz);
+			cb_exact_int_to_bytes(ev, bytes, sz);
+			ClValue ptr = cb_alloc_temp_ptr(p, sz, al);
+			Type *ut = base_type(bt->BitSet.underlying);
+			Type *wt = (ut != nullptr && ut->kind == Type_Array) ? ut->Array.elem : t_u8;
+			u32 wcl = cb_scalar_cl_type(wt);
+			i64 wsz = gb_max(1, type_size_of(wt));
+			if (wcl != CL_VOID && wsz <= 8) {
+				for (i64 off = 0; off + wsz <= sz; off += wsz) {
+					u64 w = 0;
+					gb_memmove(&w, bytes + off, cast(size_t)wsz);
+					cl_store(p->b, cl_iconst(p->b, wcl, cast(i64)w), ptr, cast(i32)off, CL_MEM_NORMAL);
+				}
+			} else {
+				for (i64 off = 0; off < sz; off++) {
+					cl_store(p->b, cl_iconst(p->b, CL_I8, cast(i64)bytes[off]), ptr, cast(i32)off, CL_MEM_NORMAL);
+				}
 			}
 			return cbValue{cbVal_Addr, t, {ptr}};
 		}
@@ -188,6 +239,28 @@ gb_internal cbValue cb_emit_const_value(cbProcedure *p, ExactValue const &ev, Ty
 			ClValue ptr = cb_alloc_temp_ptr(p, sz, al);
 			for (i64 k = 0; k < bt->SimdVector.count; k++) {
 				cb_store_to_ptr(p, k == 0 ? ptr : cl_iadd(p->b, ptr, cl_iconst(p->b, CL_I64, k * esz)), ev_elem, bt->SimdVector.elem);
+			}
+			return cbValue{cbVal_Addr, t, {ptr}};
+		}
+		if (bt != nullptr && bt->kind == Type_BitSet && cb_scalar_cl_type(t) == CL_VOID) {
+			i64 sz = gb_max(1, type_size_of(t)), al = gb_max(1, type_align_of(t));
+			u8 *bytes = gb_alloc_array(temporary_allocator(), u8, sz);
+			cb_exact_int_to_bytes(ev, bytes, sz);
+			ClValue ptr = cb_alloc_temp_ptr(p, sz, al);
+			Type *ut = base_type(bt->BitSet.underlying);
+			Type *wt = (ut != nullptr && ut->kind == Type_Array) ? ut->Array.elem : t_u8;
+			u32 wcl = cb_scalar_cl_type(wt);
+			i64 wsz = gb_max(1, type_size_of(wt));
+			if (wcl != CL_VOID && wsz <= 8) {
+				for (i64 off = 0; off + wsz <= sz; off += wsz) {
+					u64 w = 0;
+					gb_memmove(&w, bytes + off, cast(size_t)wsz);
+					cl_store(p->b, cl_iconst(p->b, wcl, cast(i64)w), ptr, cast(i32)off, CL_MEM_NORMAL);
+				}
+			} else {
+				for (i64 off = 0; off < sz; off++) {
+					cl_store(p->b, cl_iconst(p->b, CL_I8, cast(i64)bytes[off]), ptr, cast(i32)off, CL_MEM_NORMAL);
+				}
 			}
 			return cbValue{cbVal_Addr, t, {ptr}};
 		}
@@ -350,6 +423,49 @@ gb_internal bool cb_encode_const_bytes(
 		return cb_encode_const_bytes(gen, expr->ParenExpr.expr, type, buf, base_off, relocs);
 	}
 	Type *bt = base_type(type);
+	if (bt != nullptr && bt->kind == Type_Basic && bt->Basic.kind == Basic_any) {
+		if (expr->tav.mode != Addressing_Constant) return false;
+		ExactValue ev = expr->tav.value();
+		Type *val_t = expr->tav.type;
+		if (val_t == nullptr || is_type_any(val_t) || is_type_untyped(val_t)) {
+			switch (ev.kind) {
+			case ExactValue_Bool:     val_t = t_bool; break;
+			case ExactValue_Integer:  val_t = t_int; break;
+			case ExactValue_Float:
+			case ExactValue_Rational: val_t = t_f64; break;
+			case ExactValue_String:   val_t = t_string; break;
+			case ExactValue_String16: val_t = t_string16; break;
+			default:                  val_t = val_t != nullptr ? default_type(val_t) : nullptr; break;
+			}
+		}
+		if (val_t == nullptr || ev.kind == ExactValue_Invalid) return true;
+		i64 vsz = gb_max(1, type_size_of(val_t));
+		i64 val_al = gb_max(1, type_align_of(val_t));
+		u8 *vbuf = gb_alloc_array(temporary_allocator(), u8, vsz);
+		gb_zero_size(vbuf, vsz);
+		Array<ClDataReloc> vrelocs = {};
+		array_init(&vrelocs, temporary_allocator());
+		if (!cb_encode_const_bytes(gen, expr, val_t, vbuf, 0, &vrelocs)) return false;
+		gbString name = gb_string_make(temporary_allocator(), "__$any_const_");
+		name = gb_string_append_fmt(name, "%llu", cast(unsigned long long)(++gen->rodata_counter));
+		char *err = nullptr;
+		ClDataId vdid = cl_declare_data(gen->mod, name, CL_LINKAGE_LOCAL, true, false, &err);
+		if (vdid == CL_INVALID_ID) {
+			cb_report_error("cl_declare_data(any const) failed", err);
+			gen->had_error = true;
+			return false;
+		}
+		if (!cl_define_data(gen->mod, vdid, vbuf, cast(size_t)vsz, false, cast(u64)val_al, nullptr, vrelocs.data, cast(size_t)vrelocs.count, &err)) {
+			cb_report_error("cl_define_data(any const) failed", err);
+			gen->had_error = true;
+			return false;
+		}
+		ClDataReloc r = {cast(u32)base_off, CL_RELOC_DATA, vdid, 0};
+		array_add(relocs, r);
+		u64 tid = type_hash_canonical_type(default_type(val_t));
+		gb_memmove(buf + base_off + 8, &tid, 8);
+		return true;
+	}
 	if (expr->tav.mode == Addressing_Constant) {
 		ExactValue ev = expr->tav.value();
 		if (bt->kind == Type_Array &&
@@ -379,6 +495,10 @@ gb_internal bool cb_encode_const_bytes(
 					gb_memmove(buf + base_off, &d, 8);
 				}
 				if (be && sz >= 2) reverse_bytes(buf + base_off, sz);
+				return true;
+			}
+			if (bt != nullptr && bt->kind == Type_BitSet && cb_scalar_cl_type(type) == CL_VOID) {
+				cb_exact_int_to_bytes(ev, buf + base_off, sz);
 				return true;
 			}
 			i64 iv = exact_value_to_i64(ev);
@@ -512,7 +632,16 @@ gb_internal bool cb_encode_const_bytes(
 		return true;
 	}
 	if (expr->kind == Ast_CompoundLit && bt->kind == Type_BitSet) {
-		u64 bits = 0;
+		i64 sz = type_size_of(bt);
+		i64 total_bits = sz * 8;
+		u8 *tmp = buf + base_off;
+		gb_zero_size(tmp, sz);
+		auto set_bit = [&](i64 v) {
+			i64 bit = v - bt->BitSet.lower;
+			if (bit >= 0 && bit < total_bits) {
+				tmp[bit / 8] |= cast(u8)(1u << (bit % 8));
+			}
+		};
 		for (Ast *elem : expr->CompoundLit.elems) {
 			if (elem->kind == Ast_BinaryExpr &&
 			    (elem->BinaryExpr.op.kind == Token_RangeFull || elem->BinaryExpr.op.kind == Token_RangeHalf)) {
@@ -520,20 +649,13 @@ gb_internal bool cb_encode_const_bytes(
 				i64 lo = exact_value_to_i64(elem->BinaryExpr.left->tav.value());
 				i64 hi = exact_value_to_i64(elem->BinaryExpr.right->tav.value());
 				if (elem->BinaryExpr.op.kind == Token_RangeHalf) hi -= 1;
-				for (i64 v = lo; v <= hi; v++) {
-					i64 bit = v - bt->BitSet.lower;
-					if (bit >= 0 && bit < 64) bits |= (1ull << bit);
-				}
+				for (i64 v = lo; v <= hi; v++) set_bit(v);
 			} else if (elem->tav.mode == Addressing_Constant) {
-				i64 v = exact_value_to_i64(elem->tav.value());
-				i64 bit = v - bt->BitSet.lower;
-				if (bit >= 0 && bit < 64) bits |= (1ull << bit);
+				set_bit(exact_value_to_i64(elem->tav.value()));
 			} else {
 				return false;
 			}
 		}
-		i64 sz = type_size_of(bt);
-		if (sz <= 8) gb_memmove(buf + base_off, &bits, sz);
 		return true;
 	}
 	if (expr->kind == Ast_CompoundLit && bt->kind == Type_BitField) {
@@ -687,6 +809,9 @@ gb_internal bool cb_define_zero_global(cbGenerator *gen, Entity *e) {
 	if (e->Variable.is_foreign) return true;
 	i64 sz = gb_max(1, type_size_of(e->type));
 	i64 al = gb_max(1, type_align_of(e->type));
+	if (e->kind == Entity_Variable && entity_variable_cold(e)->custom_align > 0) {
+		al = gb_max(al, cast(i64)entity_variable_cold(e)->custom_align);
+	}
 	char *err = nullptr;
 	if (!cl_define_data(gen->mod, did, nullptr, cast(size_t)sz, true, cast(u64)al, nullptr, nullptr, 0, &err)) {
 		cb_report_error("cl_define_data(zero global) failed", err);
@@ -704,6 +829,9 @@ gb_internal bool cb_try_define_static_global(cbGenerator *gen, Entity *e, Ast *i
 	}
 	i64 sz = gb_max(1, type_size_of(e->type));
 	i64 al = gb_max(1, type_align_of(e->type));
+	if (e->kind == Entity_Variable && entity_variable_cold(e)->custom_align > 0) {
+		al = gb_max(al, cast(i64)entity_variable_cold(e)->custom_align);
+	}
 	u8 *buf = gb_alloc_array(temporary_allocator(), u8, sz);
 	gb_zero_size(buf, sz);
 	Array<ClDataReloc> relocs = {};
