@@ -270,6 +270,19 @@ gb_internal cbValue cb_emit_binary_op(cbProcedure *p, TokenKind op, cbValue lhs,
 	Type *lt = lhs.type != nullptr ? base_type(lhs.type) : nullptr;
 	Type *rt = rhs.type != nullptr ? base_type(rhs.type) : nullptr;
 
+	// Auto-dereference a single pointer on the RHS of `in` / `not_in` (^map, ^bit_set).
+	if ((op == Token_in || op == Token_not_in) && rt != nullptr && rt->kind == Type_Pointer) {
+		Type *elem_t = rt->Pointer.elem;
+		ClValue ptr = cb_as_scalar(p, rhs);
+		Type *ebt = base_type(elem_t);
+		if (ebt != nullptr && (ebt->kind == Type_Map || (ebt->kind == Type_BitSet && cb_scalar_cl_type(ebt) == CL_VOID))) {
+			rhs = cbValue{cbVal_Addr, elem_t, {ptr}};
+		} else {
+			rhs = cb_load_from_ptr(p, ptr, elem_t);
+		}
+		rt = base_type(rhs.type);
+	}
+
 	// String, string16, and cstring comparisons (==, !=, <, <=, >, >=)
 	bool is_cmp_op = (op == Token_CmpEq || op == Token_NotEq || op == Token_Lt || op == Token_LtEq || op == Token_Gt || op == Token_GtEq);
 	if (is_cmp_op && lt != nullptr && rt != nullptr && lt->kind == Type_Basic && rt->kind == Type_Basic &&
