@@ -767,6 +767,42 @@ gb_internal cbValue cb_emit_binary_op(cbProcedure *p, TokenKind op, cbValue lhs,
 						cb_store_matrix_elem(p, out_ptr, mt, r, c, acc);
 					}
 				}
+			} else if (l_mat && rt != nullptr && is_type_array_like(rt) && (op == Token_Mul || op == Token_MulEq)) {
+				ClValue lp = cb_value_to_ptr(p, lhs);
+				i64 rows = lt->Matrix.row_count;
+				i64 cols = lt->Matrix.column_count;
+				i64 esz = type_size_of(et);
+				bool flat_rhs = (rhs.kind == cbVal_Scalars && rhs.scalars.count >= cols);
+				ClValue rptr = flat_rhs ? 0 : cb_value_to_ptr(p, rhs);
+				for (i64 r = 0; r < rows; r++) {
+					cbValue acc = cb_zero_value(p, et);
+					for (i64 c = 0; c < cols; c++) {
+						cbValue a = cb_emit_matrix_elem(p, lp, lt, r, c);
+						cbValue b = flat_rhs
+							? cb_scalar_value(rhs.scalars.vals[c], et)
+							: cb_load_from_ptr(p, c == 0 ? rptr : cl_iadd(p->b, rptr, cl_iconst(p->b, CL_I64, c * esz)), et);
+						acc = cb_emit_binary_op(p, Token_Add, acc, cb_emit_binary_op(p, Token_Mul, a, b, et), et);
+					}
+					cb_store_matrix_elem(p, out_ptr, mt, r, 0, acc);
+				}
+			} else if (r_mat && lt != nullptr && is_type_array_like(lt) && (op == Token_Mul || op == Token_MulEq)) {
+				ClValue rp = cb_value_to_ptr(p, rhs);
+				i64 rows = rt->Matrix.row_count;
+				i64 cols = rt->Matrix.column_count;
+				i64 esz = type_size_of(et);
+				bool flat_lhs = (lhs.kind == cbVal_Scalars && lhs.scalars.count >= rows);
+				ClValue lptr = flat_lhs ? 0 : cb_value_to_ptr(p, lhs);
+				for (i64 c = 0; c < cols; c++) {
+					cbValue acc = cb_zero_value(p, et);
+					for (i64 r = 0; r < rows; r++) {
+						cbValue a = flat_lhs
+							? cb_scalar_value(lhs.scalars.vals[r], et)
+							: cb_load_from_ptr(p, r == 0 ? lptr : cl_iadd(p->b, lptr, cl_iconst(p->b, CL_I64, r * esz)), et);
+						cbValue b = cb_emit_matrix_elem(p, rp, rt, r, c);
+						acc = cb_emit_binary_op(p, Token_Add, acc, cb_emit_binary_op(p, Token_Mul, a, b, et), et);
+					}
+					cb_store_matrix_elem(p, out_ptr, mt, 0, c, acc);
+				}
 			} else if ((l_mat || r_mat) && (op == Token_Mul || op == Token_MulEq || op == Token_And || op == Token_AndEq)) {
 				Type *smt = l_mat ? lt : rt;
 				ClValue mp = cb_value_to_ptr(p, l_mat ? lhs : rhs);
@@ -785,13 +821,14 @@ gb_internal cbValue cb_emit_binary_op(cbProcedure *p, TokenKind op, cbValue lhs,
 			return out;
 		}
 		// Matrix * Vector -> Vector
-		if (l_mat && rt != nullptr && rt->kind == Type_Array && (op == Token_Mul)) {
+		if (l_mat && rt != nullptr && is_type_array_like(rt) && (op == Token_Mul || op == Token_MulEq)) {
 			ClValue lp = cb_value_to_ptr(p, lhs);
 			Type *et = lt->Matrix.elem;
 			i64 rows = lt->Matrix.row_count;
 			i64 cols = lt->Matrix.column_count;
 			i64 esz = type_size_of(et);
-			ClValue rptr = (rhs.kind == cbVal_Scalars) ? 0 : cb_value_to_ptr(p, rhs);
+			bool flat_rhs = (rhs.kind == cbVal_Scalars && rhs.scalars.count >= cols);
+			ClValue rptr = flat_rhs ? 0 : cb_value_to_ptr(p, rhs);
 			cbFlatType rft = cb_flatten_type(result_type);
 			bool flat_out = rft.ok && rft.count == rows;
 			cbValue out = {};
@@ -810,7 +847,7 @@ gb_internal cbValue cb_emit_binary_op(cbProcedure *p, TokenKind op, cbValue lhs,
 				cbValue acc = cb_zero_value(p, et);
 				for (i64 c = 0; c < cols; c++) {
 					cbValue a = cb_emit_matrix_elem(p, lp, lt, r, c);
-					cbValue b = (rhs.kind == cbVal_Scalars)
+					cbValue b = flat_rhs
 						? cb_scalar_value(rhs.scalars.vals[c], et)
 						: cb_load_from_ptr(p, c == 0 ? rptr : cl_iadd(p->b, rptr, cl_iconst(p->b, CL_I64, c * esz)), et);
 					acc = cb_emit_binary_op(p, Token_Add, acc, cb_emit_binary_op(p, Token_Mul, a, b, et), et);
@@ -824,13 +861,14 @@ gb_internal cbValue cb_emit_binary_op(cbProcedure *p, TokenKind op, cbValue lhs,
 			return out;
 		}
 		// Vector * Matrix -> Vector
-		if (r_mat && lt != nullptr && lt->kind == Type_Array && (op == Token_Mul)) {
+		if (r_mat && lt != nullptr && is_type_array_like(lt) && (op == Token_Mul || op == Token_MulEq)) {
 			ClValue rp = cb_value_to_ptr(p, rhs);
 			Type *et = rt->Matrix.elem;
 			i64 rows = rt->Matrix.row_count;
 			i64 cols = rt->Matrix.column_count;
 			i64 esz = type_size_of(et);
-			ClValue lptr = (lhs.kind == cbVal_Scalars) ? 0 : cb_value_to_ptr(p, lhs);
+			bool flat_lhs = (lhs.kind == cbVal_Scalars && lhs.scalars.count >= rows);
+			ClValue lptr = flat_lhs ? 0 : cb_value_to_ptr(p, lhs);
 			cbFlatType rft = cb_flatten_type(result_type);
 			bool flat_out = rft.ok && rft.count == cols;
 			cbValue out = {};
@@ -848,7 +886,7 @@ gb_internal cbValue cb_emit_binary_op(cbProcedure *p, TokenKind op, cbValue lhs,
 			for (i64 c = 0; c < cols; c++) {
 				cbValue acc = cb_zero_value(p, et);
 				for (i64 r = 0; r < rows; r++) {
-					cbValue a = (lhs.kind == cbVal_Scalars)
+					cbValue a = flat_lhs
 						? cb_scalar_value(lhs.scalars.vals[r], et)
 						: cb_load_from_ptr(p, r == 0 ? lptr : cl_iadd(p->b, lptr, cl_iconst(p->b, CL_I64, r * esz)), et);
 					cbValue b = cb_emit_matrix_elem(p, rp, rt, r, c);
