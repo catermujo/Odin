@@ -160,12 +160,28 @@ gb_internal ClFuncId cb_get_equal_proc_id(cbGenerator *gen, Type *type) {
 		cbValue lv = cb_load_from_ptr(&p, lhs, t_string);
 		cbValue rv = cb_load_from_ptr(&p, rhs, t_string);
 		result = cb_as_scalar(&p, cb_emit_binary_op(&p, Token_CmpEq, lv, rv, t_bool));
+	} else if (type->kind == Type_Basic && type->Basic.kind == Basic_string16) {
+		cbValue lv = cb_load_from_ptr(&p, lhs, t_string16);
+		cbValue rv = cb_load_from_ptr(&p, rhs, t_string16);
+		result = cb_as_scalar(&p, cb_emit_binary_op(&p, Token_CmpEq, lv, rv, t_bool));
 	} else if (type->kind == Type_Basic && type->Basic.kind == Basic_cstring) {
 		ClValue lp = cl_load(p.b, CL_I64, lhs, 0, CL_MEM_NORMAL);
 		ClValue rp = cl_load(p.b, CL_I64, rhs, 0, CL_MEM_NORMAL);
 		cbValue lv = cb_emit_convert(&p, cb_scalar_value(lp, t_cstring), t_string);
 		cbValue rv = cb_emit_convert(&p, cb_scalar_value(rp, t_cstring), t_string);
 		result = cb_as_scalar(&p, cb_emit_binary_op(&p, Token_CmpEq, lv, rv, t_bool));
+	} else if (type->kind == Type_Basic && type->Basic.kind == Basic_cstring16) {
+		ClValue lp = cl_load(p.b, CL_I64, lhs, 0, CL_MEM_NORMAL);
+		ClValue rp = cl_load(p.b, CL_I64, rhs, 0, CL_MEM_NORMAL);
+		if (Entity *eqp = cb_find_runtime_proc(gen, "cstring16_eq")) {
+			ClFuncRef fref = cb_import_proc(&p, eqp);
+			ClValue args[2] = {lp, rp};
+			cl_call(p.b, fref, args, 2, &result, 1);
+		} else {
+			cbValue lv = cb_scalar_value(lp, t_cstring16);
+			cbValue rv = cb_scalar_value(rp, t_cstring16);
+			result = cb_as_scalar(&p, cb_emit_binary_op(&p, Token_CmpEq, lv, rv, t_bool));
+		}
 	} else if (type->kind == Type_Basic && is_type_float(type)) {
 		cbValue lv = cb_load_from_ptr(&p, lhs, type);
 		cbValue rv = cb_load_from_ptr(&p, rhs, type);
@@ -317,8 +333,22 @@ gb_internal ClFuncId cb_get_hasher_proc_id(cbGenerator *gen, Type *type) {
 			cl_call(p.b, fref, args, 2, &result, 1);
 			handled = true;
 		}
+	} else if (type->kind == Type_Basic && type->Basic.kind == Basic_string16) {
+		if (Entity *hp = cb_find_runtime_proc(gen, "default_hasher_string16")) {
+			ClFuncRef fref = cb_import_proc(&p, hp);
+			ClValue args[2] = {key_ptr, seed};
+			cl_call(p.b, fref, args, 2, &result, 1);
+			handled = true;
+		}
 	} else if (type->kind == Type_Basic && type->Basic.kind == Basic_cstring) {
 		if (Entity *hp = cb_find_runtime_proc(gen, "default_hasher_cstring")) {
+			ClFuncRef fref = cb_import_proc(&p, hp);
+			ClValue args[2] = {key_ptr, seed};
+			cl_call(p.b, fref, args, 2, &result, 1);
+			handled = true;
+		}
+	} else if (type->kind == Type_Basic && type->Basic.kind == Basic_cstring16) {
+		if (Entity *hp = cb_find_runtime_proc(gen, "default_hasher_cstring16")) {
 			ClFuncRef fref = cb_import_proc(&p, hp);
 			ClValue args[2] = {key_ptr, seed};
 			cl_call(p.b, fref, args, 2, &result, 1);

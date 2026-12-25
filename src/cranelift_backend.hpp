@@ -51,6 +51,7 @@ enum cbLocalKind : u8 {
 	cbLocal_Vars,
 	cbLocal_Slot,
 	cbLocal_Ref, // pointer stored in vars[0] (CL_I64), dereferenced on load/store (e.g. `for &x in arr`)
+	cbLocal_SoaRef, // #soa pointer pair (sp in vars[0], idx in vars[1]) for `for &p in soa`
 };
 
 struct cbLocal {
@@ -59,6 +60,7 @@ struct cbLocal {
 	cbFlatType  flat;
 	ClVar       vars[CB_MAX_SROA_LEAVES];
 	ClStackSlot slot;
+	Type       *soa_struct_type;
 };
 
 enum cbAddrKind : u8 {
@@ -191,6 +193,7 @@ struct cbProcedure {
 	Array<cbInlineFrame> inline_frames;
 	Array<Entity *>      inline_stack;
 	isize                scope_depth;
+	i32                  no_bounds_check_depth;
 	isize                inlined_stmts;
 	bool                 in_global_init;
 	TokenPos             branch_location_pos;
@@ -253,6 +256,7 @@ struct cbGenerator : LinkerData {
 	PtrMap<u64, ClDataId>     map_info_ids;
 	PtrMap<u64, ClFuncId>     equal_proc_ids;
 	PtrMap<u64, ClFuncId>     hasher_proc_ids;
+	PtrMap<u64, ClDataId>     soa_field_sizes_ids;
 
 	// Startup/cleanup & Darwin Objective-C state
 	ClFuncId                  startup_id;
@@ -323,6 +327,12 @@ gb_internal void cb_queue_proc(cbGenerator *gen, Entity *e);
 // Constants & Globals (cranelift_const.cpp)
 gb_internal ClDataId cb_intern_string_literal(cbGenerator *gen, String s);
 gb_internal cbValue  cb_emit_const_value(cbProcedure *p, ExactValue const &ev, Type *type);
+static inline bool cb_soa_has_inline_columns(Type *soa_t) {
+	return soa_t != nullptr && soa_t->kind == Type_Struct &&
+	       (soa_t->Struct.soa_kind == StructSoa_Fixed || soa_t->Struct.soa_kind == StructSoa_FixedCapacityDynamic);
+}
+
+gb_internal i64      cb_union_variant_index(Type *u, Type *v);
 gb_internal bool     cb_try_define_static_global(cbGenerator *gen, Entity *e, Ast *init_expr);
 gb_internal bool     cb_define_zero_global(cbGenerator *gen, Entity *e);
 

@@ -229,6 +229,11 @@ gb_internal bool cb_try_flatten_type_rec(Type *t, i64 base_off, cbFlatLeaf *leav
 		default:
 			return false;
 		}
+	case Type_SoaPointer:
+		if (*count + 2 > max_leaves) return false;
+		leaves[*count] = {base_off + 0, CL_I64, t_rawptr}; (*count)++;
+		leaves[*count] = {base_off + 8, CL_I64, t_int}; (*count)++;
+		return true;
 	case Type_Slice:
 		if (*count + 2 > max_leaves) return false;
 		leaves[*count] = {base_off + 0, CL_I64, alloc_type_multi_pointer(t->Slice.elem)}; (*count)++;
@@ -596,7 +601,7 @@ gb_internal cbValue cb_load_addr(cbProcedure *p, cbAddr addr) {
 			Type *ft = (elem_t->kind == Type_Struct) ? elem_t->Struct.fields[k]->type : elem_t->Array.elem;
 			i64 eoff = (elem_t->kind == Type_Struct) ? type_offset_of(elem_t, k) : (k * type_size_of(ft));
 			i64 soff = type_offset_of(soa_t, k);
-			ClValue fbase = (soa_t->Struct.soa_kind == StructSoa_Fixed)
+			ClValue fbase = cb_soa_has_inline_columns(soa_t)
 				? (soff == 0 ? addr.ptr : cl_iadd(p->b, addr.ptr, cl_iconst(p->b, CL_I64, soff)))
 				: cl_load(p->b, CL_I64, soff == 0 ? addr.ptr : cl_iadd(p->b, addr.ptr, cl_iconst(p->b, CL_I64, soff)), 0, CL_MEM_NORMAL);
 			ClValue fptr = cl_iadd(p->b, fbase, cl_imul(p->b, addr.soa_idx, cl_iconst(p->b, CL_I64, type_size_of(ft))));
@@ -801,7 +806,7 @@ gb_internal void cb_store_addr(cbProcedure *p, cbAddr addr, cbValue v) {
 			Type *ft = (elem_t->kind == Type_Struct) ? elem_t->Struct.fields[k]->type : elem_t->Array.elem;
 			i64 eoff = (elem_t->kind == Type_Struct) ? type_offset_of(elem_t, k) : (k * type_size_of(ft));
 			i64 soff = type_offset_of(soa_t, k);
-			ClValue fbase = (soa_t->Struct.soa_kind == StructSoa_Fixed)
+			ClValue fbase = cb_soa_has_inline_columns(soa_t)
 				? (soff == 0 ? addr.ptr : cl_iadd(p->b, addr.ptr, cl_iconst(p->b, CL_I64, soff)))
 				: cl_load(p->b, CL_I64, soff == 0 ? addr.ptr : cl_iadd(p->b, addr.ptr, cl_iconst(p->b, CL_I64, soff)), 0, CL_MEM_NORMAL);
 			ClValue fptr = cl_iadd(p->b, fbase, cl_imul(p->b, addr.soa_idx, cl_iconst(p->b, CL_I64, type_size_of(ft))));
@@ -954,7 +959,7 @@ gb_internal ClValue cb_ensure_i1_bool(cbProcedure *p, ClValue v, Type *t) {
 }
 
 gb_internal ClValue cb_bool_to_type(cbProcedure *p, ClValue bval, Type *dst_type) {
-	u32 dst_cl = cb_scalar_cl_type(dst_type);
+	u32 dst_cl = (cb_is_int_type(dst_type) || cb_is_bool_type(dst_type)) ? cb_scalar_cl_type(dst_type) : CL_I8;
 	if (dst_cl == CL_VOID) dst_cl = CL_I8;
 	if (dst_cl == CL_I8) return bval;
 	return cl_uextend(p->b, dst_cl, bval);

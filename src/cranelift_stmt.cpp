@@ -293,6 +293,9 @@ gb_internal cbLoopTarget *cb_find_loop_target(cbProcedure *p, Ast *label, bool i
 
 gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 	if (stmt == nullptr || p->block_terminated) return;
+	bool push_nbc = (stmt->state_flags & StateFlag_no_bounds_check) != 0;
+	if (push_nbc) p->no_bounds_check_depth++;
+	struct NbcGuard { i32 *depth; bool active; ~NbcGuard() { if (active) (*depth)--; } } _nbc_guard{&p->no_bounds_check_depth, push_nbc};
 	if (p->gen->emit_debug_lines) {
 		cb_set_srcloc(p, ast_token(stmt).pos);
 	}
@@ -839,7 +842,10 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 						v_loc = cb_create_local(p, v_ent, v_ent->type);
 					}
 				}
+				ClBlock non_nil_blk = cl_block_new(p->b);
 				ClBlock hash_blk = cl_block_new(p->b);
+				cb_emit_brif(p, cl_icmp(p->b, CL_ICC_EQ, mptr, cl_iconst(p->b, CL_I64, 0)), exit_blk, non_nil_blk);
+				cb_start_block(p, non_nil_blk);
 				cb_emit_jump(p, cond_blk);
 				cb_start_block(p, cond_blk);
 				ClValue cur = cl_use_var(p->b, iv);
@@ -873,8 +879,8 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 				cl_def_var(p->b, iv, cl_iadd(p->b, cur, cl_iconst(p->b, CL_I64, 1)));
 				cb_emit_jump(p, cond_blk);
 			} else if (bt != nullptr && (bt->kind == Type_BitSet || (bt->kind == Type_Pointer && base_type(bt->Pointer.elem)->kind == Type_BitSet))) {
-				bool is_ptr = (bt->kind == Type_Pointer);
-				Type *bs = is_ptr ? base_type(bt->Pointer.elem) : bt;
+				bool is_ptr = rexpr_is_ptr || (bt->kind == Type_Pointer);
+				Type *bs = (bt->kind == Type_Pointer) ? base_type(bt->Pointer.elem) : bt;
 				Type *elem_t = bs->BitSet.elem;
 				u32 ecl = cb_scalar_cl_type(elem_t);
 				cbLocal *v0_loc = (val0 != nullptr && entity_of_node(val0) != nullptr) ? cb_create_local(p, entity_of_node(val0), elem_t) : nullptr;
@@ -1057,9 +1063,33 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 					: cl_load(p->b, CL_I64, cl_iadd(p->b, sp, cl_iconst(p->b, CL_I64, type_offset_of(bt, nf))), 0, CL_MEM_NORMAL);
 				ClVar iv = cl_declare_var(p->b, CL_I64);
 				cl_def_var(p->b, iv, reverse ? cl_isub(p->b, count_val, cl_iconst(p->b, CL_I64, 1)) : cl_iconst(p->b, CL_I64, 0));
-				Entity *v0_ent = (val0 != nullptr && !(val0->kind == Ast_Ident && val0->Ident.token.string == "_")) ? entity_of_node(val0) : nullptr;
+				bool v0_by_ref = false;
+				Entity *v0_ent = nullptr;
+				if (val0 != nullptr) {
+					if (val0->kind == Ast_UnaryExpr && val0->UnaryExpr.op.kind == Token_And) {
+						v0_by_ref = true;
+						v0_ent = entity_of_node(val0->UnaryExpr.expr);
+					} else if (!(val0->kind == Ast_Ident && val0->Ident.token.string == "_")) {
+						v0_ent = entity_of_node(val0);
+					}
+				}
 				Entity *v1_ent = (val1 != nullptr && !(val1->kind == Ast_Ident && val1->Ident.token.string == "_")) ? entity_of_node(val1) : nullptr;
-				cbLocal *v0_loc = v0_ent != nullptr ? cb_create_local(p, v0_ent, v0_ent->type) : nullptr;
+				cbLocal *v0_loc = nullptr;
+				if (v0_ent != nullptr) {
+					if (v0_by_ref && base_type(v0_ent->type)->kind != Type_SoaPointer) {
+						v0_loc = permanent_alloc_item<cbLocal>();
+						v0_loc->kind = cbLocal_SoaRef;
+						v0_loc->type = bt->Struct.soa_elem;
+						v0_loc->soa_struct_type = bt;
+						v0_loc->vars[0] = cl_declare_var(p->b, CL_I64);
+						v0_loc->vars[1] = cl_declare_var(p->b, CL_I64);
+						cl_def_var(p->b, v0_loc->vars[0], cl_iconst(p->b, CL_I64, 0));
+						cl_def_var(p->b, v0_loc->vars[1], cl_iconst(p->b, CL_I64, 0));
+						map_set(&p->locals, v0_ent, v0_loc);
+					} else {
+						v0_loc = cb_create_local(p, v0_ent, v0_ent->type);
+					}
+				}
 				cbLocal *v1_loc = v1_ent != nullptr ? cb_create_local(p, v1_ent, t_int) : nullptr;
 				cb_emit_jump(p, cond_blk);
 				cb_start_block(p, cond_blk);
@@ -1068,13 +1098,26 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 				cb_emit_brif(p, cmp, body_blk, exit_blk);
 				cb_start_block(p, body_blk);
 				if (v0_loc != nullptr) {
-					cbAddr ea = {};
-					ea.kind = cbAddr_SoaElem;
-					ea.type = bt->Struct.soa_elem;
-					ea.ptr = sp;
-					ea.soa_idx = cur;
-					ea.soa_struct_type = bt;
-					cb_store_addr(p, cb_local_to_addr(p, v0_loc), cb_load_addr(p, ea));
+					if (v0_loc->kind == cbLocal_SoaRef) {
+						cl_def_var(p->b, v0_loc->vars[0], sp);
+						cl_def_var(p->b, v0_loc->vars[1], cur);
+					} else if (v0_by_ref) {
+						cbValue spv = {};
+						spv.kind = cbVal_Scalars;
+						spv.type = v0_ent->type;
+						spv.scalars.count = 2;
+						spv.scalars.vals[0] = sp;
+						spv.scalars.vals[1] = cur;
+						cb_store_addr(p, cb_local_to_addr(p, v0_loc), spv);
+					} else {
+						cbAddr ea = {};
+						ea.kind = cbAddr_SoaElem;
+						ea.type = bt->Struct.soa_elem;
+						ea.ptr = sp;
+						ea.soa_idx = cur;
+						ea.soa_struct_type = bt;
+						cb_store_addr(p, cb_local_to_addr(p, v0_loc), cb_load_addr(p, ea));
+					}
 				}
 				if (v1_loc != nullptr) cb_store_addr(p, cb_local_to_addr(p, v1_loc), cb_scalar_value(cur, t_int));
 				cb_emit_stmt(p, stmt->RangeStmt.body);
@@ -1195,15 +1238,23 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 			i64 enum_idx_offset = 0;
 			if (bt != nullptr && bt->kind == Type_Array) {
 				elem_t = bt->Array.elem;
-				data_ptr = rexpr_is_ptr ? cb_as_scalar(p, cb_emit_expr(p, rexpr)) : cb_addr_to_ptr(p, cb_emit_addr(p, rexpr));
+				ClValue ap = rexpr_is_ptr ? cb_as_scalar(p, cb_emit_expr(p, rexpr)) : cb_addr_to_ptr(p, cb_emit_addr(p, rexpr));
 				count_val = cl_iconst(p->b, CL_I64, bt->Array.count);
+				i64 asz = gb_max(1, type_size_of(bt)), aal = gb_max(1, type_align_of(bt));
+				ClValue zptr = cb_alloc_temp_ptr(p, asz, aal);
+				cb_emit_memset_zero(p, zptr, asz, aal);
+				data_ptr = cl_select(p->b, cl_icmp(p->b, CL_ICC_EQ, ap, cl_iconst(p->b, CL_I64, 0)), zptr, ap);
 			} else if (bt != nullptr && bt->kind == Type_EnumeratedArray) {
 				elem_t = bt->EnumeratedArray.elem;
-				data_ptr = rexpr_is_ptr ? cb_as_scalar(p, cb_emit_expr(p, rexpr)) : cb_addr_to_ptr(p, cb_emit_addr(p, rexpr));
+				ClValue ap = rexpr_is_ptr ? cb_as_scalar(p, cb_emit_expr(p, rexpr)) : cb_addr_to_ptr(p, cb_emit_addr(p, rexpr));
 				count_val = cl_iconst(p->b, CL_I64, bt->EnumeratedArray.count);
 				if (bt->EnumeratedArray.min_value != nullptr) {
 					enum_idx_offset = exact_value_to_i64(*bt->EnumeratedArray.min_value);
 				}
+				i64 asz = gb_max(1, type_size_of(bt)), aal = gb_max(1, type_align_of(bt));
+				ClValue zptr = cb_alloc_temp_ptr(p, asz, aal);
+				cb_emit_memset_zero(p, zptr, asz, aal);
+				data_ptr = cl_select(p->b, cl_icmp(p->b, CL_ICC_EQ, ap, cl_iconst(p->b, CL_I64, 0)), zptr, ap);
 			} else if (bt != nullptr && bt->kind == Type_Slice) {
 				elem_t = bt->Slice.elem;
 				cbValue sv = cb_emit_expr(p, rexpr);
@@ -1212,13 +1263,34 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 			} else if (bt != nullptr && bt->kind == Type_DynamicArray) {
 				elem_t = bt->DynamicArray.elem;
 				ClValue ap = rexpr_is_ptr ? cb_as_scalar(p, cb_emit_expr(p, rexpr)) : cb_addr_to_ptr(p, cb_emit_addr(p, rexpr));
-				data_ptr = cl_load(p->b, CL_I64, ap, 0, CL_MEM_NORMAL);
-				count_val = cl_load(p->b, CL_I64, ap, 8, CL_MEM_NORMAL);
+				ClBlock non_nil_da = cl_block_new(p->b);
+				ClBlock after_da = cl_block_new(p->b);
+				ClVar dp_v = cl_declare_var(p->b, CL_I64);
+				ClVar cnt_v = cl_declare_var(p->b, CL_I64);
+				cl_def_var(p->b, dp_v, cl_iconst(p->b, CL_I64, 0));
+				cl_def_var(p->b, cnt_v, cl_iconst(p->b, CL_I64, 0));
+				cb_emit_brif(p, cl_icmp(p->b, CL_ICC_EQ, ap, cl_iconst(p->b, CL_I64, 0)), after_da, non_nil_da);
+				cb_start_block(p, non_nil_da);
+				cl_def_var(p->b, dp_v, cl_load(p->b, CL_I64, ap, 0, CL_MEM_NORMAL));
+				cl_def_var(p->b, cnt_v, cl_load(p->b, CL_I64, ap, 8, CL_MEM_NORMAL));
+				cb_emit_jump(p, after_da);
+				cb_start_block(p, after_da);
+				data_ptr = cl_use_var(p->b, dp_v);
+				count_val = cl_use_var(p->b, cnt_v);
 			} else if (bt != nullptr && bt->kind == Type_FixedCapacityDynamicArray) {
 				elem_t = bt->FixedCapacityDynamicArray.elem;
 				ClValue ap = rexpr_is_ptr ? cb_as_scalar(p, cb_emit_expr(p, rexpr)) : cb_addr_to_ptr(p, cb_emit_addr(p, rexpr));
+				ClBlock non_nil_fc = cl_block_new(p->b);
+				ClBlock after_fc = cl_block_new(p->b);
+				ClVar cnt_v = cl_declare_var(p->b, CL_I64);
+				cl_def_var(p->b, cnt_v, cl_iconst(p->b, CL_I64, 0));
+				cb_emit_brif(p, cl_icmp(p->b, CL_ICC_EQ, ap, cl_iconst(p->b, CL_I64, 0)), after_fc, non_nil_fc);
+				cb_start_block(p, non_nil_fc);
+				cl_def_var(p->b, cnt_v, cl_load(p->b, CL_I64, ap, cast(i32)type_offset_of(bt, 1), CL_MEM_NORMAL));
+				cb_emit_jump(p, after_fc);
+				cb_start_block(p, after_fc);
 				data_ptr = ap;
-				count_val = cl_load(p->b, CL_I64, ap, cast(i32)type_offset_of(bt, 1), CL_MEM_NORMAL);
+				count_val = cl_use_var(p->b, cnt_v);
 			} else {
 				cb_errorf(p->gen, "cranelift: unsupported range expression type kind %d", bt != nullptr ? cast(int)bt->kind : -1);
 			}
@@ -1610,6 +1682,13 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 			cb_emit_defers(p, defer_floor, ast_token(stmt).pos);
 			cb_emit_jump(p, fr.return_block);
 		} else {
+			if (p->defers.count > defer_floor && ret_val.kind == cbVal_Addr && ret_val.type != nullptr && !cb_is_zero_sized(ret_val.type)) {
+				i64 sz = gb_max(1, type_size_of(ret_val.type));
+				i64 al = gb_max(1, type_align_of(ret_val.type));
+				ClValue snap = cb_alloc_temp_ptr(p, sz, al);
+				cb_emit_memcpy(p, snap, ret_val.addr, sz, al, al);
+				ret_val.addr = snap;
+			}
 			cb_emit_defers(p, defer_floor, ast_token(stmt).pos);
 			cb_emit_return_values(p, ret_val);
 		}
