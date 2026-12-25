@@ -3102,7 +3102,7 @@ gb_internal bool is_package_auto_lazy(AstPackage *pkg) {
 	if (build_context.ignore_lazy || build_context.command_kind == Command_doc) {
 		return false;
 	}
-	if (build_context.command_kind == Command_test) {
+	if (is_test_context()) {
 		if (build_context.test_all_packages || pkg->name == "testing") {
 			return false;
 		}
