@@ -84,6 +84,11 @@ gb_internal bool cb_emit_proc_body_node(cbGenerator *gen, Entity *e, Type *type,
 
 	// SROA pre-pass
 	cb_collect_addr_taken(&p, proc_lit->ProcLit.body);
+	if (p.has_dyn_alloca) {
+		p.alloca_head_slot = cl_create_stack_slot(p.b, 8, 3);
+		ClValue head_ptr = cl_stack_addr(p.b, CL_I64, p.alloca_head_slot, 0);
+		cl_store(p.b, cl_iconst(p.b, CL_I64, 0), head_ptr, 0, CL_MEM_NORMAL);
+	}
 
 	// Bind incoming ABI parameters
 	isize param_idx = 0;

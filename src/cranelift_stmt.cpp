@@ -43,11 +43,7 @@ gb_internal void cb_emit_defer_item(cbProcedure *p, cbDefer const &d) {
 	p->context_ptr = d.saved_context_ptr;
 	p->context_is_param = true;
 
-	if (d.deferred_arg_count == -1) {
-		u32 free_params[1] = {CL_I64};
-		ClValue ptr = cl_use_var(p->b, d.deferred_arg_vars[0]);
-		cb_objc_call_runtime(p, "free", free_params, &ptr, 1, CL_VOID);
-	} else if (d.deferred_proc != nullptr) {
+	if (d.deferred_proc != nullptr) {
 		ClFuncRef dref = cb_import_proc(p, d.deferred_proc);
 		cbProcSig *dsig = *map_get(&p->gen->proc_sigs, d.deferred_proc);
 		Array<ClValue> args = {};
@@ -147,15 +143,46 @@ gb_internal cbValue cb_pack_named_results(cbProcedure *p, Type *ret_type, Array<
 	return out;
 }
 
+gb_internal void cb_emit_alloca_cleanup(cbProcedure *p) {
+	if (!p->has_dyn_alloca || p->block_terminated) return;
+	ClValue zero64 = cl_iconst(p->b, CL_I64, 0);
+	ClValue head_ptr = cl_stack_addr(p->b, CL_I64, p->alloca_head_slot, 0);
+	ClValue cur_init = cl_load(p->b, CL_I64, head_ptr, 0, CL_MEM_NORMAL);
+	cl_store(p->b, zero64, head_ptr, 0, CL_MEM_NORMAL);
+
+	ClVar cur_var = cl_declare_var(p->b, CL_I64);
+	cl_def_var(p->b, cur_var, cur_init);
+
+	ClBlock hdr = cl_block_new(p->b);
+	ClBlock body = cl_block_new(p->b);
+	ClBlock done = cl_block_new(p->b);
+	cb_emit_jump(p, hdr);
+
+	cb_start_block(p, hdr);
+	ClValue cur = cl_use_var(p->b, cur_var);
+	cb_emit_brif(p, cl_icmp(p->b, CL_ICC_NE, cur, zero64), body, done);
+
+	cb_start_block(p, body);
+	ClValue next = cl_load(p->b, CL_I64, cur, 0, CL_MEM_NORMAL);
+	u32 free_params[1] = {CL_I64};
+	cb_objc_call_runtime(p, "free", free_params, &cur, 1, CL_VOID);
+	cl_def_var(p->b, cur_var, next);
+	cb_emit_jump(p, hdr);
+
+	cb_start_block(p, done);
+}
+
 gb_internal void cb_emit_return_values(cbProcedure *p, cbValue val) {
 	if (p->block_terminated) return;
 	if (p->sig.ret.kind == cbAbi_Ignore) {
+		cb_emit_alloca_cleanup(p);
 		cl_return(p->b, nullptr, 0);
 		p->block_terminated = true;
 		return;
 	}
 	if (p->sig.has_sret) {
 		cb_store_to_ptr(p, p->sret_ptr, val, p->sig.ret.type);
+		cb_emit_alloca_cleanup(p);
 		cl_return(p->b, nullptr, 0);
 		p->block_terminated = true;
 		return;
@@ -163,6 +190,7 @@ gb_internal void cb_emit_return_values(cbProcedure *p, cbValue val) {
 	Array<ClValue> rvals = {};
 	array_init(&rvals, temporary_allocator());
 	cb_pack_value_for_abi(p, val, p->sig.ret, &rvals);
+	cb_emit_alloca_cleanup(p);
 	cl_return(p->b, rvals.data, cast(size_t)rvals.count);
 	p->block_terminated = true;
 }
