@@ -360,6 +360,7 @@ gb_internal void     cb_emit_type_info_data(cbGenerator *gen);
 
 // SROA & Inliner (cranelift_sroa_inline.cpp)
 gb_internal void     cb_collect_addr_taken(cbProcedure *p, Ast *node);
+gb_internal ClValue  cb_emit_union_tag_load(cbProcedure *p, cbValue uval, Type *ut);
 gb_internal cbLocal *cb_create_local(cbProcedure *p, Entity *e, Type *t, bool force_slot = false, bool zero_init = true);
 gb_internal cbValue  cb_pack_named_results(cbProcedure *p, Type *ret_type, Array<cbLocal *> const *nres);
 gb_internal cbLocal *cb_lookup_local(cbProcedure *p, Entity *e);

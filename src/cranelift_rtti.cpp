@@ -186,7 +186,7 @@ gb_internal ClFuncId cb_get_equal_proc_id(cbGenerator *gen, Type *type) {
 		cbValue lv = cb_load_from_ptr(&p, lhs, type);
 		cbValue rv = cb_load_from_ptr(&p, rhs, type);
 		result = cb_as_scalar(&p, cb_emit_binary_op(&p, Token_CmpEq, lv, rv, t_bool));
-	} else if (sz == 1 || sz == 2 || sz == 4 || sz == 8) {
+	} else if (is_type_simple_compare(type) && (sz == 1 || sz == 2 || sz == 4 || sz == 8)) {
 		u32 icl = cb_int_cl_type(sz);
 		result = cl_icmp(p.b, CL_ICC_EQ, cl_load(p.b, icl, lhs, 0, CL_MEM_NORMAL), cl_load(p.b, icl, rhs, 0, CL_MEM_NORMAL));
 	} else if (type->kind == Type_Basic && type->Basic.kind == Basic_any) {
@@ -246,6 +246,61 @@ gb_internal ClFuncId cb_get_equal_proc_id(cbGenerator *gen, Type *type) {
 		p.block_terminated = true;
 		cb_start_block(&p, ne_blk);
 		result = cl_iconst(p.b, CL_I8, 0);
+	} else if (type->kind == Type_Union) {
+		if (is_type_union_maybe_pointer(type) && is_type_simple_compare(type)) {
+			u32 icl = cb_int_cl_type(sz);
+			result = cl_icmp(p.b, CL_ICC_EQ, cl_load(p.b, icl, lhs, 0, CL_MEM_NORMAL), cl_load(p.b, icl, rhs, 0, CL_MEM_NORMAL));
+		} else {
+			cbValue lu = {};
+			lu.kind = cbVal_Addr;
+			lu.type = type;
+			lu.addr = lhs;
+			cbValue ru = {};
+			ru.kind = cbVal_Addr;
+			ru.type = type;
+			ru.addr = rhs;
+			ClValue ltag = cb_emit_union_tag_load(&p, lu, type);
+			ClValue rtag = cb_emit_union_tag_load(&p, ru, type);
+			ClBlock tags_eq_blk = cl_block_new(p.b);
+			ClBlock fail_blk = cl_block_new(p.b);
+			cb_emit_brif(&p, cl_icmp(p.b, CL_ICC_EQ, ltag, rtag), tags_eq_blk, fail_blk);
+			cb_start_block(&p, tags_eq_blk);
+			bool no_nil = (type->Union.kind == UnionType_no_nil);
+			if (!no_nil) {
+				ClBlock nil_blk = cl_block_new(p.b);
+				ClBlock non_nil_blk = cl_block_new(p.b);
+				cb_emit_brif(&p, cl_icmp(p.b, CL_ICC_EQ, ltag, cl_iconst(p.b, CL_I64, 0)), nil_blk, non_nil_blk);
+				cb_start_block(&p, nil_blk);
+				ClValue tval = cl_iconst(p.b, CL_I8, 1);
+				cl_return(p.b, &tval, 1);
+				p.block_terminated = true;
+				cb_start_block(&p, non_nil_blk);
+			}
+			for (isize i = 0; i < type->Union.variants.count; i++) {
+				Type *vt = type->Union.variants[i];
+				i64 vtag = no_nil ? cast(i64)i : cast(i64)(i + 1);
+				ClBlock match_blk = cl_block_new(p.b);
+				ClBlock next_blk = cl_block_new(p.b);
+				cb_emit_brif(&p, cl_icmp(p.b, CL_ICC_EQ, ltag, cl_iconst(p.b, CL_I64, vtag)), match_blk, next_blk);
+				cb_start_block(&p, match_blk);
+				if (cb_is_zero_sized(vt)) {
+					ClValue tval = cl_iconst(p.b, CL_I8, 1);
+					cl_return(p.b, &tval, 1);
+				} else {
+					ClFuncId veq_id = cb_get_equal_proc_id(gen, vt);
+					ClFuncRef veq_ref = cl_import_func(gen->mod, p.func, veq_id);
+					ClValue vargs[2] = {lhs, rhs};
+					ClValue ok = 0;
+					cl_call(p.b, veq_ref, vargs, 2, &ok, 1);
+					cl_return(p.b, &ok, 1);
+				}
+				p.block_terminated = true;
+				cb_start_block(&p, next_blk);
+			}
+			cb_emit_jump(&p, fail_blk);
+			cb_start_block(&p, fail_blk);
+			result = cl_iconst(p.b, CL_I8, 0);
+		}
 	} else {
 		// Byte-wise compare via runtime.memory_equal (or inline loop fallback)
 		Entity *mem_eq = cb_find_runtime_proc(gen, "memory_equal");
