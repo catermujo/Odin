@@ -124,7 +124,7 @@ gb_internal ClFuncId cb_get_equal_proc_id(cbGenerator *gen, Type *type) {
 	name_buf = gb_string_append_fmt(name_buf, "%llu", cast(unsigned long long)(++gen->anon_counter));
 	String name = make_string(cast(u8 *)name_buf, gb_string_length(name_buf));
 
-	ClSig *csig = cl_sig_new(CL_CC_APPLE_AARCH64);
+	ClSig *csig = cl_sig_new(gen->default_cc);
 	cl_sig_add_param(csig, CL_I64, CL_PURPOSE_NORMAL); // lhs: rawptr
 	cl_sig_add_param(csig, CL_I64, CL_PURPOSE_NORMAL); // rhs: rawptr
 	cl_sig_add_return(csig, CL_I8);                    // bool
@@ -139,7 +139,7 @@ gb_internal ClFuncId cb_get_equal_proc_id(cbGenerator *gen, Type *type) {
 
 	cbProcSig ps = {};
 	ps.odin_cc = ProcCC_Contextless;
-	ps.cl_cc = CL_CC_APPLE_AARCH64;
+	ps.cl_cc = gen->default_cc;
 	ps.ret.kind = cbAbi_Direct;
 	ps.ret.type = t_bool;
 	ps.ret.cl_types[0] = CL_I8;
@@ -351,7 +351,7 @@ gb_internal ClFuncId cb_get_hasher_proc_id(cbGenerator *gen, Type *type) {
 	name_buf = gb_string_append_fmt(name_buf, "%llu", cast(unsigned long long)(++gen->anon_counter));
 	String name = make_string(cast(u8 *)name_buf, gb_string_length(name_buf));
 
-	ClSig *csig = cl_sig_new(CL_CC_APPLE_AARCH64);
+	ClSig *csig = cl_sig_new(gen->default_cc);
 	cl_sig_add_param(csig, CL_I64, CL_PURPOSE_NORMAL); // key: rawptr
 	cl_sig_add_param(csig, CL_I64, CL_PURPOSE_NORMAL); // seed: uintptr
 	cl_sig_add_return(csig, CL_I64);                   // uintptr
@@ -366,7 +366,7 @@ gb_internal ClFuncId cb_get_hasher_proc_id(cbGenerator *gen, Type *type) {
 
 	cbProcSig ps = {};
 	ps.odin_cc = ProcCC_Contextless;
-	ps.cl_cc = CL_CC_APPLE_AARCH64;
+	ps.cl_cc = gen->default_cc;
 	ps.ret.kind = cbAbi_Direct;
 	ps.ret.type = t_uintptr;
 	ps.ret.cl_types[0] = CL_I64;

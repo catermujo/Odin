@@ -106,6 +106,7 @@ struct cbAbiArg {
 	u32          cl_types[CB_MAX_ODIN_DIRECT_LEAVES];
 	isize        cl_count;
 	i64          byte_size;
+	bool         needs_copy;
 };
 
 struct cbProcSig {
@@ -116,6 +117,7 @@ struct cbProcSig {
 	bool                  is_closure;
 	bool                  has_context;
 	bool                  has_sret;
+	bool                  sret_after_first_arg;
 	cbAbiArg              ret;
 	Array<cbAbiArg>       params;
 	ClSig                *cl_sig;
@@ -283,6 +285,19 @@ struct cbGenerator : LinkerData {
 	bool                      emit_debug_lines;
 	PtrMap<void *, u32>       debug_file_ids;
 };
+
+// Target helpers
+static inline bool cb_is_darwin_arm64(void) {
+	return build_context.metrics.arch == TargetArch_arm64 &&
+	       build_context.metrics.os == TargetOs_darwin;
+}
+static inline bool cb_is_win64(void) {
+	return build_context.metrics.arch == TargetArch_amd64 &&
+	       (build_context.metrics.os == TargetOs_windows || build_context.metrics.abi == TargetABI_Win64);
+}
+static inline bool cb_is_sysv_x64(void) {
+	return build_context.metrics.arch == TargetArch_amd64 && !cb_is_win64();
+}
 
 // Error reporting & debug lines
 gb_internal void cb_report_error(char const *what, char *err);

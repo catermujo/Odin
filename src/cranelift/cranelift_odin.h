@@ -159,6 +159,7 @@ uint32_t cl_module_pointer_type(const ClModule *mod);
 uint32_t cl_module_default_cc(const ClModule *mod);
 void cl_module_set_object_cache(ClModule *mod, const char *cache_dir, uint64_t config_hash);
 uint32_t cl_module_register_debug_file(ClModule *mod, const char *path);
+void cl_module_add_dllexport(ClModule *mod, const char *name, bool is_data);
 bool cl_module_finish_to_file(ClModule *mod, const char *obj_path, char **out_err);
 void cl_module_free(ClModule *mod);
 

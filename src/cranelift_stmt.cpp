@@ -195,7 +195,7 @@ gb_internal void cb_emit_return_values(cbProcedure *p, cbValue val) {
 	p->block_terminated = true;
 }
 
-gb_internal cbValue cb_build_tuple_value(cbProcedure *p, Slice<Ast *> exprs, Type *ret_type) {
+gb_internal cbValue cb_build_tuple_value(cbProcedure *p, Slice<Ast *> exprs, Type *ret_type, ClValue *dst_ptr = nullptr) {
 	Type *bt = ret_type != nullptr ? base_type(ret_type) : nullptr;
 	if (exprs.count == 1) {
 		return cb_emit_convert(p, cb_emit_expr(p, exprs[0], ret_type), ret_type);
@@ -229,25 +229,27 @@ gb_internal cbValue cb_build_tuple_value(cbProcedure *p, Slice<Ast *> exprs, Typ
 		}
 		return out;
 	}
-	// Stack-backed tuple return
+	// Stack-backed tuple return: write directly into caller's sret buffer when provided.
 	i64 sz = gb_max(1, type_size_of(ret_type));
 	i64 al = gb_max(1, type_align_of(ret_type));
-	ClStackSlot slot = cl_create_stack_slot(p->b, cast(u32)sz, cb_align_shift(al));
-	ClValue ptr = cl_stack_addr(p->b, CL_I64, slot, 0);
+	ClValue ptr = 0;
+	if (dst_ptr != nullptr) {
+		ptr = *dst_ptr;
+	} else {
+		ClStackSlot slot = cl_create_stack_slot(p->b, cast(u32)sz, cb_align_shift(al));
+		ptr = cl_stack_addr(p->b, CL_I64, slot, 0);
+	}
 	cb_emit_memset_zero(p, ptr, sz, al);
 	i64 off = 0;
 	for (isize i = 0; i < exprs.count && i < bt->Tuple.variables.count; i++) {
 		Type *vt = bt->Tuple.variables[i]->type;
 		i64 va = gb_max(1, type_align_of(vt));
 		off = align_formula_isize(off, va);
-		cbValue v = cb_emit_convert(p, cb_emit_expr(p, exprs[i], vt), vt);
-		if (exprs.count > 1 && i + 1 < exprs.count && v.kind == cbVal_Addr && v.type != nullptr && !cb_is_zero_sized(v.type)) {
-			i64 vsz = type_size_of(v.type);
-			i64 val = gb_max(1, type_align_of(v.type));
-			ClValue snap = cb_alloc_temp_ptr(p, vsz, val);
-			cb_emit_memcpy(p, snap, v.addr, vsz, val, val);
-			v.addr = snap;
+		if (exprs[i] != nullptr && exprs[i]->kind == Ast_CompoundLit && exprs[i]->CompoundLit.elems.count == 0) {
+			off += type_size_of(vt);
+			continue;
 		}
+		cbValue v = cb_emit_convert(p, cb_emit_expr(p, exprs[i], vt), vt);
 		cb_store_to_ptr(p, off == 0 ? ptr : cl_iadd(p->b, ptr, cl_iconst(p->b, CL_I64, off)), v, vt);
 		off += type_size_of(vt);
 	}
@@ -315,9 +317,15 @@ gb_internal void cb_unpack_multi_assign_rhs(cbProcedure *p, Slice<Ast *> rhs, Ar
 	for (isize i = 0; i < rhs.count; i++) {
 		Type *hint = (lhs_types != nullptr && i < lhs_count) ? lhs_types[i] : nullptr;
 		cbValue rv = cb_emit_expr(p, rhs[i], hint);
-		// Eagerly snapshot address-backed RHS values before evaluating later RHS expressions
-		// so side effects (e.g. `a, _ = b, bump(&b)`) cannot mutate an already-read value.
-		if (rhs.count > 1 && i + 1 < rhs.count && rv.kind == cbVal_Addr && rv.type != nullptr) {
+		// Eagerly snapshot address-backed RHS values only when a later RHS expression can mutate them.
+		bool later_may_mutate = false;
+		for (isize k = i + 1; k < rhs.count; k++) {
+			if (cb_expr_may_have_side_effects(rhs[k])) {
+				later_may_mutate = true;
+				break;
+			}
+		}
+		if (later_may_mutate && rv.kind == cbVal_Addr && rv.type != nullptr) {
 			i64 sz = type_size_of(rv.type);
 			i64 al = gb_max(1, type_align_of(rv.type));
 			if (sz > 0) {
@@ -485,6 +493,17 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 			}
 			break;
 		}
+		if (names.count == 1 && vals.count == 1 && vals[0] != nullptr &&
+		    vals[0]->kind == Ast_CompoundLit && vals[0]->CompoundLit.elems.count == 0) {
+			Ast *nm = names[0];
+			if (!(nm->kind == Ast_Ident && nm->Ident.token.string == "_")) {
+				Entity *e = entity_of_node(nm);
+				if (e != nullptr && e->kind == Entity_Variable) {
+					cb_create_local(p, e, e->type, false, true);
+				}
+			}
+			break;
+		}
 		Array<cbValue> rhs_vals = {};
 		array_init(&rhs_vals, temporary_allocator());
 		cb_unpack_multi_assign_rhs(p, vals, &rhs_vals, names.count, lhs_types);
@@ -494,6 +513,20 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 			Entity *e = entity_of_node(nm);
 			if (e == nullptr || e->kind != Entity_Variable) continue;
 			bool is_uninit = (i < vals.count && vals[i] != nullptr && vals[i]->kind == Ast_Uninit);
+			// Reuse freshly materialized stack slots from large compound literals instead of duplicating them.
+			if (!is_uninit && names.count == 1 && vals.count == 1 && i < rhs_vals.count &&
+			    vals[0] != nullptr && vals[0]->kind == Ast_CompoundLit && vals[0]->CompoundLit.elems.count > 0 &&
+			    rhs_vals[i].kind == cbVal_Addr && rhs_vals[i].type != nullptr &&
+			    are_types_identical(base_type(e->type), base_type(rhs_vals[i].type)) &&
+			    type_size_of(e->type) > 64) {
+				cbLocal *loc = permanent_alloc_item<cbLocal>();
+				loc->kind = cbLocal_Ref;
+				loc->type = e->type;
+				loc->vars[0] = cl_declare_var(p->b, CL_I64);
+				cl_def_var(p->b, loc->vars[0], rhs_vals[i].addr);
+				map_set(&p->locals, e, loc);
+				continue;
+			}
 			auto cb_has_padding = [](auto &self, Type *pt) -> bool {
 				if (pt == nullptr) return false;
 				pt = base_type(pt);
@@ -1887,10 +1920,29 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 
 		cbValue ret_val = cb_empty_value(ret_type);
 		Array<cbLocal *> *nres = in_inline ? &p->inline_frames[p->inline_frames.count - 1].named_results : &p->named_results;
-		if (stmt->ReturnStmt.results.count > 0) {
-			ret_val = cb_build_tuple_value(p, stmt->ReturnStmt.results, ret_type);
-		} else if (nres->count > 0) {
+		bool use_sret_direct = (!in_inline && p->sig.has_sret && ret_type != nullptr && !cb_is_zero_sized(ret_type));
+
+		// Match Odin/LLVM semantics: evaluate return values and assign explicit returns into
+		// named return locals BEFORE running defers, then return the already-evaluated values
+		// (defers observe the returned values in named locals, but mutating a local in a defer
+		// does not alter the captured return value).
+		if (nres->count > 0) {
+			if (stmt->ReturnStmt.results.count > 0) {
+				Type **lhs_types = gb_alloc_array(temporary_allocator(), Type *, nres->count);
+				for (isize i = 0; i < nres->count; i++) {
+					lhs_types[i] = (*nres)[i]->type;
+				}
+				Array<cbValue> rhs_vals = {};
+				array_init(&rhs_vals, temporary_allocator());
+				cb_unpack_multi_assign_rhs(p, stmt->ReturnStmt.results, &rhs_vals, nres->count, lhs_types);
+				for (isize i = 0; i < nres->count && i < rhs_vals.count; i++) {
+					cbValue cv = cb_emit_convert(p, rhs_vals[i], (*nres)[i]->type);
+					cb_store_addr(p, cb_local_to_addr(p, (*nres)[i]), cv);
+				}
+			}
 			ret_val = cb_pack_named_results(p, ret_type, nres);
+		} else if (stmt->ReturnStmt.results.count > 0) {
+			ret_val = cb_build_tuple_value(p, stmt->ReturnStmt.results, ret_type, use_sret_direct ? &p->sret_ptr : nullptr);
 		}
 
 		if (in_inline) {
@@ -1900,6 +1952,16 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 			}
 			cb_emit_defers(p, defer_floor, ast_token(stmt).pos);
 			cb_emit_jump(p, fr.return_block);
+		} else if (use_sret_direct) {
+			if (!(ret_val.kind == cbVal_Addr && ret_val.addr == p->sret_ptr)) {
+				cb_store_to_ptr(p, p->sret_ptr, ret_val, ret_type);
+			}
+			cb_emit_defers(p, defer_floor, ast_token(stmt).pos);
+			if (!p->block_terminated) {
+				cb_emit_alloca_cleanup(p);
+				cl_return(p->b, nullptr, 0);
+				p->block_terminated = true;
+			}
 		} else {
 			if (p->defers.count > defer_floor && ret_val.kind == cbVal_Addr && ret_val.type != nullptr && !cb_is_zero_sized(ret_val.type)) {
 				i64 sz = gb_max(1, type_size_of(ret_val.type));

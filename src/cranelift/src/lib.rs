@@ -268,6 +268,7 @@ struct CompiledFunc {
     relocs: Vec<ModuleReloc>,
     code_len: u32,
     srclocs: Vec<CompiledSrcLoc>,
+    winx64_unwind: Option<Vec<u8>>,
 }
 
 pub struct ClModule {
@@ -279,6 +280,10 @@ pub struct ClModule {
     debug_files: Vec<String>,
     debug_file_map: std::collections::HashMap<String, u32>,
     is_macho: bool,
+    is_coff: bool,
+    is_x86_64: bool,
+    tls_data_ids: std::collections::HashSet<u32>,
+    dllexport_syms: Vec<(String, bool)>,
     cache_dir: Option<PathBuf>,
     cache_config_hash: u64,
     decl_hash: FnvHasher,
@@ -356,19 +361,30 @@ pub unsafe extern "C" fn cl_module_new(
     let _ = flag_builder.set("is_pic", if is_pic { "true" } else { "false" });
     let _ = flag_builder.set("enable_alias_analysis", "true");
     let _ = flag_builder.set("enable_simd", "true");
+    let _ = flag_builder.set("enable_llvm_abi_extensions", "true");
+    let _ = flag_builder.set("enable_multi_ret_implicit_sret", "true");
     let _ = flag_builder.set(
         "preserve_frame_pointers",
         if preserve_frame_pointers { "true" } else { "false" },
     );
-    let _ = flag_builder.set("enable_probestack", "false");
     match triple.binary_format {
         target_lexicon::BinaryFormat::Macho => {
+            let _ = flag_builder.set("enable_probestack", "false");
             let _ = flag_builder.set("tls_model", "macho");
         }
         target_lexicon::BinaryFormat::Elf => {
+            let _ = flag_builder.set("enable_probestack", "false");
             let _ = flag_builder.set("tls_model", "elf_gd");
         }
-        _ => {}
+        target_lexicon::BinaryFormat::Coff => {
+            let _ = flag_builder.set("enable_probestack", "true");
+            let _ = flag_builder.set("probestack_strategy", "inline");
+            let _ = flag_builder.set("tls_model", "coff");
+            let _ = flag_builder.set("unwind_info", "true");
+        }
+        _ => {
+            let _ = flag_builder.set("enable_probestack", "false");
+        }
     }
 
     let isa_builder = match isa::lookup(triple.clone()) {
@@ -403,6 +419,8 @@ pub unsafe extern "C" fn cl_module_new(
     let default_cc = isa.default_call_conv();
 
     let is_macho = triple.binary_format == target_lexicon::BinaryFormat::Macho;
+    let is_coff = triple.binary_format == target_lexicon::BinaryFormat::Coff;
+    let is_x86_64 = triple.architecture == target_lexicon::Architecture::X86_64;
     let obj_builder = match ObjectBuilder::new(
         isa.clone(),
         mod_name,
@@ -426,6 +444,10 @@ pub unsafe extern "C" fn cl_module_new(
         debug_files: Vec::new(),
         debug_file_map: std::collections::HashMap::new(),
         is_macho,
+        is_coff,
+        is_x86_64,
+        tls_data_ids: std::collections::HashSet::new(),
+        dllexport_syms: Vec::new(),
         cache_dir: None,
         cache_config_hash: 0,
         decl_hash: FnvHasher::new(0),
@@ -466,6 +488,25 @@ pub unsafe extern "C" fn cl_module_register_debug_file(
     m.debug_files.push(s.clone());
     m.debug_file_map.insert(s, id);
     id
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cl_module_add_dllexport(
+    mod_ptr: *mut ClModule,
+    name_c: *const c_char,
+    is_data: bool,
+) {
+    let m = unsafe { &mut *mod_ptr };
+    let name = unsafe { cstr_to_str(name_c) };
+    if name.is_empty() {
+        return;
+    }
+    if m.cache_dir.is_some() {
+        m.decl_hash.write_u32(4);
+        m.decl_hash.write_str(name);
+        m.decl_hash.write_u32(is_data as u32);
+    }
+    m.dllexport_syms.push((name.to_string(), is_data));
 }
 
 #[unsafe(no_mangle)]
@@ -549,6 +590,7 @@ impl gimli::write::Writer for ObjectRelocWriter {
 fn emit_dwarf_debug_line(
     product: &mut cranelift_object::ObjectProduct,
     is_macho: bool,
+    is_x86_64: bool,
     debug_files: &[String],
     compiled_funcs: &[CompiledFunc],
 ) -> Result<(), String> {
@@ -570,7 +612,7 @@ fn emit_dwarf_debug_line(
         address_size: 8,
     };
     let line_encoding = LineEncoding {
-        minimum_instruction_length: 4,
+        minimum_instruction_length: if is_x86_64 { 1 } else { 4 },
         maximum_operations_per_instruction: 1,
         default_is_stmt: true,
         line_base: -5,
@@ -694,6 +736,7 @@ fn compile_pending_functions(
     isa: &Arc<dyn isa::TargetIsa>,
     pending: Vec<(FuncId, Function)>,
     collect_srclocs: bool,
+    collect_winx64_unwind: bool,
 ) -> Result<Vec<CompiledFunc>, String> {
     let total = pending.len();
     if total == 0 {
@@ -703,9 +746,16 @@ fn compile_pending_functions(
         ctx.clear();
         ctx.func = func;
         let fname = ctx.func.name.to_string();
-        let res = ctx
-            .compile(&**isa, ctrl_plane)
-            .map_err(|e| format!("define_function({}) [{}] failed: {e:?}", func_id.as_u32(), fname))?;
+        let res = match ctx.compile(&**isa, ctrl_plane) {
+            Ok(r) => r,
+            Err(e) => {
+                let msg = format!("define_function({}) [{}] failed: {e:?}", func_id.as_u32(), fname);
+                if std::env::var_os("ODIN_CB_DUMP_ERR").is_some() {
+                    eprintln!("=== FAILING CRANELIFT IR func_id={} ===\n{}", func_id.as_u32(), ctx.func.display());
+                }
+                return Err(msg);
+            }
+        };
         let alignment = res.buffer.min_alignment as u64;
         let compiled = ctx.compiled_code().unwrap();
         let buffer = &compiled.buffer;
@@ -745,6 +795,18 @@ fn compile_pending_functions(
         } else {
             Vec::new()
         };
+        let winx64_unwind = if collect_winx64_unwind {
+            match compiled.create_unwind_info(&**isa) {
+                Ok(Some(cranelift_codegen::isa::unwind::UnwindInfo::WindowsX64(info))) => {
+                    let mut ubytes = vec![0u8; info.emit_size()];
+                    info.emit(&mut ubytes);
+                    Some(ubytes)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
         ctx.clear();
         Ok(CompiledFunc {
             func_id,
@@ -753,6 +815,7 @@ fn compile_pending_functions(
             relocs,
             code_len,
             srclocs,
+            winx64_unwind,
         })
     };
 
@@ -783,7 +846,9 @@ fn compile_pending_functions(
 
     std::thread::scope(|scope| {
         for _ in 0..n_workers {
-            scope.spawn(|| {
+            let _ = std::thread::Builder::new()
+                .stack_size(8 * 1024 * 1024)
+                .spawn_scoped(scope, || {
                 let mut ctx = Context::new();
                 let mut ctrl_plane = ControlPlane::default();
                 loop {
@@ -873,8 +938,9 @@ pub unsafe extern "C" fn cl_module_finish_to_file(
         }
 
         let pending = std::mem::take(&mut m.pending_funcs);
-        let collect_srclocs = !m.debug_files.is_empty();
-        let compiled = compile_pending_functions(&m.isa, pending, collect_srclocs)?;
+        let collect_srclocs = !m.debug_files.is_empty() && !m.is_coff;
+        let collect_winx64_unwind = m.is_coff && m.is_x86_64;
+        let compiled = compile_pending_functions(&m.isa, pending, collect_srclocs, collect_winx64_unwind)?;
 
         for cf in &compiled {
             m.module
@@ -884,7 +950,88 @@ pub unsafe extern "C" fn cl_module_finish_to_file(
 
         let mut product = m.module.finish();
         if collect_srclocs {
-            emit_dwarf_debug_line(&mut product, m.is_macho, &m.debug_files, &compiled)?;
+            emit_dwarf_debug_line(&mut product, m.is_macho, m.is_x86_64, &m.debug_files, &compiled)?;
+        }
+        if collect_winx64_unwind {
+            let has_any_unwind = compiled.iter().any(|cf| cf.winx64_unwind.is_some());
+            if has_any_unwind {
+                let xdata_sec = product.object.add_section(
+                    Vec::new(),
+                    b".xdata".to_vec(),
+                    object::write::SectionKind::ReadOnlyData,
+                );
+                let pdata_sec = product.object.add_section(
+                    Vec::new(),
+                    b".pdata".to_vec(),
+                    object::write::SectionKind::ReadOnlyData,
+                );
+                let xdata_sym = product.object.section_symbol(xdata_sec);
+                let reloc_flags = object::RelocationFlags::Generic {
+                    kind: object::RelocationKind::ImageOffset,
+                    encoding: object::RelocationEncoding::Generic,
+                    size: 32,
+                };
+                for cf in &compiled {
+                    let Some(ref ubytes) = cf.winx64_unwind else { continue };
+                    let func_sym = product.function_symbol(cf.func_id);
+                    let xdata_off = product.object.append_section_data(xdata_sec, ubytes, 4);
+                    let pdata_off = product.object.append_section_data(pdata_sec, &[0u8; 12], 4);
+                    product
+                        .object
+                        .add_relocation(
+                            pdata_sec,
+                            object::write::Relocation {
+                                offset: pdata_off,
+                                symbol: func_sym,
+                                addend: 0,
+                                flags: reloc_flags,
+                            },
+                        )
+                        .map_err(|e| format!("pdata begin reloc failed: {e}"))?;
+                    product
+                        .object
+                        .add_relocation(
+                            pdata_sec,
+                            object::write::Relocation {
+                                offset: pdata_off + 4,
+                                symbol: func_sym,
+                                addend: cf.code_len as i64,
+                                flags: reloc_flags,
+                            },
+                        )
+                        .map_err(|e| format!("pdata end reloc failed: {e}"))?;
+                    product
+                        .object
+                        .add_relocation(
+                            pdata_sec,
+                            object::write::Relocation {
+                                offset: pdata_off + 8,
+                                symbol: xdata_sym,
+                                addend: xdata_off as i64,
+                                flags: reloc_flags,
+                            },
+                        )
+                        .map_err(|e| format!("pdata unwind reloc failed: {e}"))?;
+                }
+            }
+        }
+        if m.is_coff && !m.dllexport_syms.is_empty() {
+            let mut directives = String::new();
+            for (sym, is_data) in &m.dllexport_syms {
+                directives.push_str(" /EXPORT:");
+                directives.push_str(sym);
+                if *is_data {
+                    directives.push_str(",DATA");
+                }
+            }
+            let drectve = product.object.add_section(
+                Vec::new(),
+                b".drectve".to_vec(),
+                object::write::SectionKind::Linker,
+            );
+            product
+                .object
+                .append_section_data(drectve, directives.as_bytes(), 1);
         }
         let bytes = product
             .emit()
@@ -1005,6 +1152,9 @@ pub unsafe extern "C" fn cl_declare_data(
     let name = unsafe { cstr_to_str(name_c) };
     match m.module.declare_data(name, map_linkage(linkage), writable, tls) {
         Ok(id) => {
+            if tls {
+                m.tls_data_ids.insert(id.as_u32());
+            }
             if m.cache_dir.is_some() {
                 m.decl_hash.write_u32(2);
                 m.decl_hash.write_u32(id.as_u32());
@@ -1038,7 +1188,12 @@ pub unsafe extern "C" fn cl_define_data(
         let m = unsafe { &mut *mod_ptr };
         let mut desc = DataDescription::new();
         if zero_init {
-            desc.define_zeroinit(len);
+            if m.is_coff && m.tls_data_ids.contains(&data_id) {
+                // COFF has no UninitializedTls (.tbss) section; emit explicit zero bytes into .tls$.
+                desc.define(vec![0u8; len].into_boxed_slice());
+            } else {
+                desc.define_zeroinit(len);
+            }
         } else if len > 0 {
             let slice = unsafe { slice::from_raw_parts(bytes, len) };
             desc.define(slice.to_vec().into_boxed_slice());
