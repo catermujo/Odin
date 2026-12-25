@@ -1512,6 +1512,21 @@ apply_state_directive :: proc(p: ^Parser, node: ^ast.Node, tag: tokenizer.Token,
 		error(p, tag.pos, "#type_assert and #no_type_assert cannot be applied together")
 	}
 
+	if flag == .No_Vectorize {
+		#partial switch n in node.derived {
+		case ^ast.Block_Stmt, ^ast.If_Stmt, ^ast.When_Stmt,
+		     ^ast.For_Stmt, ^ast.Range_Stmt,
+		     ^ast.Switch_Stmt, ^ast.Type_Switch_Stmt,
+		     ^ast.With_Stmt:
+			// Okay
+		case ^ast.Bad_Stmt, ^ast.Bad_Decl, ^ast.Bad_Expr:
+			// Already reported
+		case:
+			error(p, tag.pos, "#no_vectorize may only be applied to the following statements: '{{}}', 'if', 'when', 'for', 'switch', 'with'")
+		}
+		return
+	}
+
 	#partial switch n in node.derived {
 	case ^ast.Block_Stmt, ^ast.If_Stmt, ^ast.When_Stmt,
 	     ^ast.For_Stmt, ^ast.Range_Stmt,
@@ -1698,7 +1713,7 @@ parse_stmt :: proc(p: ^Parser) -> ^ast.Stmt {
 		name := tag.text
 
 		switch name {
-		case "bounds_check", "no_bounds_check", "type_assert", "no_type_assert":
+		case "bounds_check", "no_bounds_check", "type_assert", "no_type_assert", "no_vectorize":
 			stmt := parse_stmt(p)
 			flag: ast.Node_State_Flag
 			switch name {
@@ -1706,6 +1721,7 @@ parse_stmt :: proc(p: ^Parser) -> ^ast.Stmt {
 			case "no_bounds_check": flag = .No_Bounds_Check
 			case "type_assert":     flag = .Type_Assert
 			case "no_type_assert":  flag = .No_Type_Assert
+			case "no_vectorize":    flag = .No_Vectorize
 			}
 			apply_state_directive(p, stmt, tag, flag)
 			return stmt
@@ -2769,7 +2785,7 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^ast.Expr {
 			te.expr = expr
 			return te
 
-		case "bounds_check", "no_bounds_check", "type_assert", "no_type_assert":
+		case "bounds_check", "no_bounds_check", "type_assert", "no_type_assert", "no_vectorize":
 			operand := parse_expr(p, lhs)
 			flag: ast.Node_State_Flag
 			switch name.text {
@@ -2777,6 +2793,7 @@ parse_operand :: proc(p: ^Parser, lhs: bool) -> ^ast.Expr {
 			case "no_bounds_check": flag = .No_Bounds_Check
 			case "type_assert":     flag = .Type_Assert
 			case "no_type_assert":  flag = .No_Type_Assert
+			case "no_vectorize":    flag = .No_Vectorize
 			}
 			apply_state_directive(p, operand, name, flag)
 			return operand

@@ -964,3 +964,61 @@ after :: proc() {}
 	parser.parse_file(&q, &bad)
 	testing.expect(t, bad.syntax_error_count > 0, "file-scope with should error")
 }
+
+@test
+test_parse_no_vectorize :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+
+	file := ast.File{
+		fullpath = "no_vectorize.odin",
+		src = `
+package main
+
+f :: proc(xs: []int) {
+	#no_vectorize for i := 0; i < len(xs); i += 1 {}
+	#no_vectorize for x in xs { _ = x }
+	#no_vectorize {}
+	#no_vectorize if len(xs) > 0 {}
+	#no_vectorize when true {}
+	#no_vectorize switch len(xs) { case 0: }
+	#no_vectorize with _ = 0 {}
+	#no_bounds_check #no_vectorize for i := 0; i < len(xs); i += 1 {}
+}
+`,
+	}
+
+	p := parser.default_parser()
+	p.err = proc(pos: tokenizer.Pos, format: string, args: ..any) {
+		message := fmt.tprintf(format, ..args)
+		log.errorf("%s(%d:%d): %s", pos.file, pos.line, pos.column, message)
+	}
+
+	ok := parser.parse_file(&p, &file)
+	testing.expect(t, ok, "bad parse")
+	testing.expect_value(t, file.syntax_error_count, 0)
+
+	proc_lit := file.decls[0].derived.(^ast.Value_Decl).values[0].derived.(^ast.Proc_Lit)
+	stmts := proc_lit.body.derived.(^ast.Block_Stmt).stmts
+	testing.expect_value(t, len(stmts), 8)
+	for stmt, i in stmts {
+		testing.expectf(t, .No_Vectorize in stmt.state_flags, "stmt %d missing .No_Vectorize", i)
+	}
+	testing.expect(t, .No_Bounds_Check in stmts[7].state_flags, "combined directive missing .No_Bounds_Check")
+
+	bad_cases := []struct {
+		name: string,
+		src:  string,
+	}{
+		{"return", "package main\nf :: proc() { #no_vectorize return }\n"},
+		{"assign", "package main\nf :: proc() { x := 0; #no_vectorize x = 1 }\n"},
+		{"duplicate", "package main\nf :: proc() { #no_vectorize #no_vectorize for {} }\n"},
+	}
+	for tc in bad_cases {
+		bad := ast.File{fullpath = tc.name, src = tc.src}
+		q := parser.default_parser()
+		q.err = proc(pos: tokenizer.Pos, format: string, args: ..any) {}
+		parser.parse_file(&q, &bad)
+		testing.expectf(t, bad.syntax_error_count > 0, "case %s should error", tc.name)
+	}
+}

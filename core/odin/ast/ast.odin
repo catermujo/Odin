@@ -41,6 +41,7 @@ Node_State_Flag :: enum {
 	No_Type_Assert,
 	Downcast_Assert,
 	No_Downcast_Assert,
+	No_Vectorize,
 }
 Node_State_Flags :: distinct bit_set[Node_State_Flag]
 
