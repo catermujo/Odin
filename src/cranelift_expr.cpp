@@ -3248,6 +3248,46 @@ gb_internal cbAddr cb_emit_addr_inner(cbProcedure *p, Ast *expr) {
 	return a;
 }
 
+gb_internal u32 cb_atomic_int_cl_type(Type *t, u32 *out_scalar_cl) {
+	u32 scl = cb_scalar_cl_type(t);
+	if (out_scalar_cl != nullptr) *out_scalar_cl = scl;
+	if (scl == CL_F32) return CL_I32;
+	if (scl == CL_F64) return CL_I64;
+	if (scl == CL_I8 || scl == CL_I16 || scl == CL_I32 || scl == CL_I64 || scl == CL_I128) return scl;
+	i64 sz = t != nullptr ? type_size_of(t) : 0;
+	switch (sz) {
+	case 1:  return CL_I8;
+	case 2:  return CL_I16;
+	case 4:  return CL_I32;
+	case 8:  return CL_I64;
+	case 16: return CL_I128;
+	default: return CL_I64;
+	}
+}
+
+gb_internal ClValue cb_to_atomic_int(cbProcedure *p, cbValue val, Type *vt, u32 int_cl) {
+	if (cb_scalar_cl_type(vt) != CL_VOID) {
+		ClValue s = cb_as_scalar(p, val);
+		u32 scl = cl_value_type(p->b, s);
+		if (scl == CL_F32 || scl == CL_F64) return cl_bitcast(p->b, int_cl, s);
+		if (scl != int_cl) return cb_coerce_int(p, s, scl, int_cl, false);
+		return s;
+	}
+	ClValue ptr = cb_value_to_ptr(p, val);
+	return cl_load(p->b, int_cl, ptr, 0, CL_MEM_NORMAL);
+}
+
+gb_internal cbValue cb_from_atomic_int(cbProcedure *p, ClValue raw, Type *vt, u32 int_cl) {
+	u32 scl = cb_scalar_cl_type(vt);
+	if (scl == CL_F32 || scl == CL_F64) return cb_scalar_value(cl_bitcast(p->b, scl, raw), vt);
+	if (scl != CL_VOID) return cb_scalar_value(raw, vt);
+	i64 sz = gb_max(1, type_size_of(vt));
+	i64 al = gb_max(1, type_align_of(vt));
+	ClValue tmp = cb_alloc_temp_ptr(p, sz, al);
+	cl_store(p->b, raw, tmp, 0, CL_MEM_NORMAL);
+	return cb_load_from_ptr(p, tmp, vt);
+}
+
 gb_internal cbValue cb_emit_builtin_call(cbProcedure *p, Ast *call_node, BuiltinProcId id) {
 	Slice<Ast *> args = call_node->CallExpr.args;
 	Type *res_t = call_node->tav.type;
@@ -4342,8 +4382,9 @@ gb_internal cbValue cb_emit_builtin_call(cbProcedure *p, Ast *call_node, Builtin
 	case BuiltinProc_atomic_load_explicit:
 		if (args.count >= 1) {
 			ClValue ptr = cb_as_scalar(p, cb_emit_expr(p, args[0]));
-			u32 cl = cb_scalar_cl_type(res_t);
-			return cb_scalar_value(cl_atomic_load(p->b, cl, ptr, CL_MEM_NORMAL), res_t);
+			u32 int_cl = cb_atomic_int_cl_type(res_t, nullptr);
+			ClValue raw = cl_atomic_load(p->b, int_cl, ptr, CL_MEM_NORMAL);
+			return cb_from_atomic_int(p, raw, res_t, int_cl);
 		}
 		break;
 	case BuiltinProc_atomic_store:
@@ -4353,7 +4394,9 @@ gb_internal cbValue cb_emit_builtin_call(cbProcedure *p, Ast *call_node, Builtin
 			Type *pt = args[0]->tav.type != nullptr ? base_type(args[0]->tav.type) : nullptr;
 			Type *vt = (pt != nullptr && pt->kind == Type_Pointer) ? pt->Pointer.elem : args[1]->tav.type;
 			cbValue val = cb_emit_convert(p, cb_emit_expr(p, args[1], vt), vt);
-			cl_atomic_store(p->b, cb_as_scalar(p, val), ptr, CL_MEM_NORMAL);
+			u32 int_cl = cb_atomic_int_cl_type(vt, nullptr);
+			ClValue raw = cb_to_atomic_int(p, val, vt, int_cl);
+			cl_atomic_store(p->b, raw, ptr, CL_MEM_NORMAL);
 			return cb_empty_value(res_t);
 		}
 		break;
@@ -4381,8 +4424,33 @@ gb_internal cbValue cb_emit_builtin_call(cbProcedure *p, Ast *call_node, Builtin
 			}
 			ClValue ptr = cb_as_scalar(p, cb_emit_expr(p, args[0]));
 			cbValue val = cb_emit_convert(p, cb_emit_expr(p, args[1], res_t), res_t);
-			u32 cl = cb_scalar_cl_type(res_t);
-			return cb_scalar_value(cl_atomic_rmw(p->b, cl, op, ptr, cb_as_scalar(p, val), CL_MEM_NORMAL), res_t);
+			u32 scl = CL_VOID;
+			u32 int_cl = cb_atomic_int_cl_type(res_t, &scl);
+			if ((scl == CL_F32 || scl == CL_F64) && (op == CL_ATOMIC_ADD || op == CL_ATOMIC_SUB)) {
+				ClValue rhs_f = cb_as_scalar(p, val);
+				ClValue init_i = cl_atomic_load(p->b, int_cl, ptr, CL_MEM_NORMAL);
+				ClVar cur_var = cl_declare_var(p->b, int_cl);
+				ClVar prev_var = cl_declare_var(p->b, int_cl);
+				cl_def_var(p->b, cur_var, init_i);
+				ClBlock loop_blk = cl_block_new(p->b);
+				ClBlock done_blk = cl_block_new(p->b);
+				cb_emit_jump(p, loop_blk);
+				cb_start_block(p, loop_blk);
+				ClValue cur_i = cl_use_var(p->b, cur_var);
+				ClValue cur_f = cl_bitcast(p->b, scl, cur_i);
+				ClValue next_f = (op == CL_ATOMIC_ADD) ? cl_fadd(p->b, cur_f, rhs_f) : cl_fsub(p->b, cur_f, rhs_f);
+				ClValue next_i = cl_bitcast(p->b, int_cl, next_f);
+				ClValue prev_i = cl_atomic_cas(p->b, ptr, cur_i, next_i, CL_MEM_NORMAL);
+				cl_def_var(p->b, prev_var, prev_i);
+				cl_def_var(p->b, cur_var, prev_i);
+				ClValue eq = cl_icmp(p->b, CL_ICC_EQ, prev_i, cur_i);
+				cb_emit_brif(p, eq, done_blk, loop_blk);
+				cb_start_block(p, done_blk);
+				return cb_scalar_value(cl_bitcast(p->b, scl, cl_use_var(p->b, prev_var)), res_t);
+			}
+			ClValue iv = cb_to_atomic_int(p, val, res_t, int_cl);
+			ClValue raw = cl_atomic_rmw(p->b, int_cl, op, ptr, iv, CL_MEM_NORMAL);
+			return cb_from_atomic_int(p, raw, res_t, int_cl);
 		}
 		break;
 	case BuiltinProc_atomic_compare_exchange_strong:
@@ -4393,17 +4461,30 @@ gb_internal cbValue cb_emit_builtin_call(cbProcedure *p, Ast *call_node, Builtin
 			ClValue ptr = cb_as_scalar(p, cb_emit_expr(p, args[0]));
 			Type *pt = args[0]->tav.type != nullptr ? base_type(args[0]->tav.type) : nullptr;
 			Type *vt = (pt != nullptr && pt->kind == Type_Pointer) ? pt->Pointer.elem : args[1]->tav.type;
-			ClValue expected = cb_as_scalar(p, cb_emit_convert(p, cb_emit_expr(p, args[1], vt), vt));
-			ClValue desired  = cb_as_scalar(p, cb_emit_convert(p, cb_emit_expr(p, args[2], vt), vt));
-			ClValue old = cl_atomic_cas(p->b, ptr, expected, desired, CL_MEM_NORMAL);
-			ClValue ok = cl_icmp(p->b, CL_ICC_EQ, old, expected);
-			cbValue out = {};
-			out.kind = cbVal_Scalars;
-			out.type = res_t;
-			out.scalars.count = 2;
-			out.scalars.vals[0] = old;
-			out.scalars.vals[1] = ok;
-			return out;
+			u32 int_cl = cb_atomic_int_cl_type(vt, nullptr);
+			ClValue exp_i = cb_to_atomic_int(p, cb_emit_convert(p, cb_emit_expr(p, args[1], vt), vt), vt, int_cl);
+			ClValue des_i = cb_to_atomic_int(p, cb_emit_convert(p, cb_emit_expr(p, args[2], vt), vt), vt, int_cl);
+			ClValue old_i = cl_atomic_cas(p->b, ptr, exp_i, des_i, CL_MEM_NORMAL);
+			ClValue ok = cl_icmp(p->b, CL_ICC_EQ, old_i, exp_i);
+			cbValue old_val = cb_from_atomic_int(p, old_i, vt, int_cl);
+			if (old_val.kind == cbVal_Scalar) {
+				cbValue out = {};
+				out.kind = cbVal_Scalars;
+				out.type = res_t;
+				out.scalars.count = 2;
+				out.scalars.vals[0] = old_val.scalar;
+				out.scalars.vals[1] = ok;
+				return out;
+			}
+			i64 rsz = gb_max(1, type_size_of(res_t));
+			i64 ral = gb_max(1, type_align_of(res_t));
+			ClValue out_ptr = cb_alloc_temp_ptr(p, rsz, ral);
+			cb_emit_memset_zero(p, out_ptr, rsz, ral);
+			i64 off0 = type_offset_of(res_t, 0);
+			i64 off1 = type_offset_of(res_t, 1);
+			cb_store_to_ptr(p, off0 == 0 ? out_ptr : cl_iadd(p->b, out_ptr, cl_iconst(p->b, CL_I64, off0)), old_val, vt);
+			cl_store(p->b, ok, off1 == 0 ? out_ptr : cl_iadd(p->b, out_ptr, cl_iconst(p->b, CL_I64, off1)), 0, CL_MEM_NORMAL);
+			return cbValue{cbVal_Addr, res_t, {out_ptr}};
 		}
 		break;
 	case BuiltinProc_simd_add:
