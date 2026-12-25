@@ -721,6 +721,7 @@ gb_internal lbValue lb_generate_anonymous_proc_lit(lbModule *m, Ast *expr, lbPro
 gb_internal bool lb_is_const(lbValue value);
 gb_internal bool lb_is_const_or_global(lbValue value);
 gb_internal bool lb_is_const_nil(lbValue value);
+gb_internal bool lb_try_build_const_global_expr(lbModule *m, Type *target_type, Ast *expr, lbConstContext cc, lbValue *out);
 gb_internal String lb_get_const_string(lbModule *m, lbValue value);
 
 gb_internal lbValue lb_generate_local_array(lbProcedure *p, Type *elem_type, i64 count, bool zero_init=true);

@@ -2391,7 +2391,26 @@ gb_internal WORKER_TASK_PROC(lb_llvm_module_verification_worker_proc) {
 
 gb_internal bool lb_init_global_var(lbModule *m, lbProcedure *p, Entity *e, Ast *init_expr, lbGlobalVariable &var) {
 	if (init_expr != nullptr)  {
-		lbValue init = lb_build_expr(p, init_expr);
+		lbValue init = {};
+		if (!is_type_any(e->type)) {
+			lbConstContext cc = {false, e->Variable.is_rodata, entity_variable_cold(e)->link_section};
+			lbValue const_init = {};
+			if (lb_try_build_const_global_expr(m, e->type, init_expr, cc, &const_init) &&
+			    const_init.value != nullptr && lb_is_const_or_global(const_init)) {
+				if (!var.is_initialized) {
+					if (is_type_proc(const_init.type) && !is_type_closure(const_init.type)) {
+						const_init.value = LLVMConstPointerCast(const_init.value, lb_type(p->module, const_init.type));
+					}
+					LLVMSetInitializer(var.var.value, const_init.value);
+					var.is_initialized = true;
+					if (e->Variable.is_rodata) {
+						LLVMSetGlobalConstant(var.var.value, true);
+					}
+					return true;
+				}
+			}
+		}
+		init = lb_build_expr(p, init_expr);
 		if (init.value == nullptr) {
 			LLVMTypeRef global_type = llvm_addr_type(p->module, var.var);
 			if (is_type_untyped_nil(init.type)) {

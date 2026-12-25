@@ -5988,6 +5988,16 @@ gb_internal lbValue lb_build_builtin_proc(lbProcedure *p, Ast *expr, TypeAndValu
 			return lb_emit_conv(p, res, t);
 		}
 
+	case BuiltinProc_assume:
+		{
+			lbValue cond = lb_emit_conv(p, lb_build_expr(p, ce->args[0]), t_llvm_bool);
+			if (!LLVMIsAConstantInt(cond.value)) {
+				LLVMValueRef args[1] = { cond.value };
+				lb_call_intrinsic(p, "llvm.assume", args, 1, nullptr, 0);
+			}
+			return {};
+		}
+
 	case BuiltinProc_likely:
 	case BuiltinProc_unlikely:
 		{

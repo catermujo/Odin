@@ -2820,3 +2820,329 @@ gb_internal lbValue lb_const_value(lbModule *m, Type *type, ExactValue value, Ty
 gb_internal lbValue lb_const_value(lbModule *m, Type *type, ExactValue value, lbConstContext cc) {
 	return lb_const_value(m, type, value, nullptr, cc, nullptr);
 }
+
+gb_internal bool lb_try_const_global_addr(lbModule *m, Ast *expr, LLVMValueRef *out_ptr, Type **out_type) {
+	expr = unparen_expr(expr);
+	if (expr == nullptr) {
+		return false;
+	}
+
+	switch (expr->kind) {
+	case Ast_Ident:
+	case Ast_SelectorExpr: {
+		if (expr->kind == Ast_SelectorExpr) {
+			ast_node(se, SelectorExpr, expr);
+			// Module-qualified global vs struct field access.
+			Entity *e = entity_of_node(expr);
+			if (e != nullptr && e->kind == Entity_Variable &&
+			    e->scope != nullptr && (e->scope->flags & (ScopeFlag_Global|ScopeFlag_File|ScopeFlag_Pkg)) != 0 &&
+			    (e->flags & EntityFlag_Using) == 0 && entity_variable_cold(e)->thread_local_model.len == 0) {
+				lbValue gv = lb_find_value_from_entity(m, e);
+				if (gv.value == nullptr || !LLVMIsConstant(gv.value)) {
+					return false;
+				}
+				*out_ptr = gv.value;
+				*out_type = type_deref(gv.type);
+				return true;
+			}
+			LLVMValueRef base_ptr = nullptr;
+			Type *base_type_val = nullptr;
+			if (!lb_try_const_global_addr(m, se->expr, &base_ptr, &base_type_val)) {
+				return false;
+			}
+			Type *bt = base_type(base_type_val);
+			if (bt->kind != Type_Struct || bt->Struct.is_raw_union || bt->Struct.soa_kind != StructSoa_None) {
+				return false;
+			}
+			Selection sel = lookup_field(bt, se->selector->Ident.interned, false);
+			if (sel.index.count == 0 || sel.indirect) {
+				return false;
+			}
+			LLVMValueRef ptr = base_ptr;
+			Type *cur_type = base_type_val;
+			for (isize i = 0; i < sel.index.count; i++) {
+				Type *cur_bt = base_type(cur_type);
+				if (cur_bt->kind != Type_Struct || cur_bt->Struct.is_raw_union) {
+					return false;
+				}
+				i32 llvm_idx = lb_convert_struct_index(m, cur_bt, cast(i32)sel.index[i]);
+				LLVMValueRef indices[2] = {
+					llvm_zero(m),
+					LLVMConstInt(lb_type(m, t_i32), llvm_idx, false),
+				};
+				ptr = LLVMConstInBoundsGEP2(lb_type(m, cur_bt), ptr, indices, 2);
+				cur_type = cur_bt->Struct.fields[sel.index[i]]->type;
+			}
+			*out_ptr = ptr;
+			*out_type = cur_type;
+			return true;
+		}
+		Entity *e = entity_of_node(expr);
+		if (e == nullptr || e->kind != Entity_Variable) {
+			return false;
+		}
+		if (e->scope == nullptr || (e->scope->flags & (ScopeFlag_Global|ScopeFlag_File|ScopeFlag_Pkg)) == 0) {
+			return false;
+		}
+		if ((e->flags & EntityFlag_Using) != 0 || entity_variable_cold(e)->thread_local_model.len != 0) {
+			return false;
+		}
+		lbValue gv = lb_find_value_from_entity(m, e);
+		if (gv.value == nullptr || !LLVMIsConstant(gv.value)) {
+			return false;
+		}
+		*out_ptr = gv.value;
+		*out_type = type_deref(gv.type);
+		return true;
+	}
+	case Ast_IndexExpr: {
+		ast_node(ie, IndexExpr, expr);
+		if (ie->index == nullptr || ie->index->tav.mode != Addressing_Constant) {
+			return false;
+		}
+		LLVMValueRef base_ptr = nullptr;
+		Type *base_type_val = nullptr;
+		if (!lb_try_const_global_addr(m, ie->expr, &base_ptr, &base_type_val)) {
+			return false;
+		}
+		Type *bt = base_type(base_type_val);
+		if (bt->kind != Type_Array && bt->kind != Type_EnumeratedArray) {
+			return false;
+		}
+		i64 count = bt->kind == Type_Array ? bt->Array.count : bt->EnumeratedArray.count;
+		i64 idx = exact_value_to_i64(ie->index->tav.value());
+		if (bt->kind == Type_EnumeratedArray) {
+			idx -= exact_value_to_i64(*bt->EnumeratedArray.min_value);
+		}
+		if (idx < 0 || idx >= count) {
+			return false;
+		}
+		LLVMValueRef indices[2] = {
+			llvm_zero(m),
+			LLVMConstInt(lb_type(m, t_int), idx, true),
+		};
+		*out_ptr = LLVMConstInBoundsGEP2(lb_type(m, base_type_val), base_ptr, indices, 2);
+		*out_type = bt->kind == Type_Array ? bt->Array.elem : bt->EnumeratedArray.elem;
+		return true;
+	}
+	}
+	return false;
+}
+
+gb_internal bool lb_try_build_const_global_expr(lbModule *m, Type *target_type, Ast *expr, lbConstContext cc, lbValue *out) {
+	expr = unparen_expr(expr);
+	if (expr == nullptr || target_type == nullptr) {
+		return false;
+	}
+	if (is_type_any(target_type)) {
+		return false;
+	}
+	if (is_type_untyped_nil(expr->tav.type)) {
+		*out = lb_const_nil(m, target_type);
+		return out->value != nullptr && LLVMIsConstant(out->value);
+	}
+	if (expr->tav.mode == Addressing_Constant && expr->tav.value().kind != ExactValue_Invalid) {
+		lbValue val = lb_const_value(m, target_type, expr->tav.value(), expr->tav.type, cc, expr);
+		if (val.value != nullptr && LLVMIsConstant(val.value)) {
+			*out = val;
+			return true;
+		}
+		return false;
+	}
+
+	if (expr->kind == Ast_SliceExpr && is_type_slice(target_type)) {
+		ast_node(se, SliceExpr, expr);
+		LLVMValueRef base_ptr = nullptr;
+		Type *base_type_val = nullptr;
+		if (!lb_try_const_global_addr(m, se->expr, &base_ptr, &base_type_val)) {
+			return false;
+		}
+		Type *bt = base_type(base_type_val);
+		if (bt->kind != Type_Array && bt->kind != Type_EnumeratedArray) {
+			return false;
+		}
+		i64 count = bt->kind == Type_Array ? bt->Array.count : bt->EnumeratedArray.count;
+		i64 lo = 0;
+		i64 hi = count;
+		if (se->low != nullptr) {
+			if (se->low->tav.mode != Addressing_Constant) {
+				return false;
+			}
+			lo = exact_value_to_i64(se->low->tav.value());
+		}
+		if (se->high != nullptr) {
+			if (se->high->tav.mode != Addressing_Constant) {
+				return false;
+			}
+			hi = exact_value_to_i64(se->high->tav.value());
+		}
+		if (lo < 0 || lo > hi || hi > count) {
+			return false;
+		}
+		LLVMValueRef indices[2] = {
+			llvm_zero(m),
+			LLVMConstInt(lb_type(m, t_int), lo, true),
+		};
+		LLVMValueRef elem_ptr = LLVMConstInBoundsGEP2(lb_type(m, base_type_val), base_ptr, indices, 2);
+		LLVMValueRef len_val = LLVMConstInt(lb_type(m, t_int), hi - lo, true);
+		*out = {};
+		out->type = target_type;
+		out->value = llvm_const_slice_with_type(m, target_type, elem_ptr, len_val);
+		return out->value != nullptr && LLVMIsConstant(out->value);
+	}
+
+	if (expr->kind == Ast_UnaryExpr && expr->UnaryExpr.op.kind == Token_And && is_type_pointer(target_type)) {
+		LLVMValueRef ptr = nullptr;
+		Type *addr_type = nullptr;
+		if (lb_try_const_global_addr(m, expr->UnaryExpr.expr, &ptr, &addr_type) && ptr != nullptr && LLVMIsConstant(ptr)) {
+			*out = {};
+			out->type = target_type;
+			out->value = ptr;
+			return true;
+		}
+		return false;
+	}
+
+	if (expr->kind == Ast_CompoundLit) {
+		ast_node(cl, CompoundLit, expr);
+		Type *bt = base_type(target_type);
+		if (cl->elems.count == 0) {
+			*out = lb_const_nil(m, target_type);
+			return out->value != nullptr && LLVMIsConstant(out->value);
+		}
+		if (bt->kind == Type_Array || bt->kind == Type_EnumeratedArray) {
+			Type *elem_type = bt->kind == Type_Array ? bt->Array.elem : bt->EnumeratedArray.elem;
+			isize count = cast(isize)(bt->kind == Type_Array ? bt->Array.count : bt->EnumeratedArray.count);
+			if (is_type_any(elem_type)) {
+				return false;
+			}
+			LLVMValueRef *values = gb_alloc_array(temporary_allocator(), LLVMValueRef, count);
+			gb_zero_size(values, count * gb_size_of(LLVMValueRef));
+			if (cl->elems[0]->kind == Ast_FieldValue) {
+				for (isize i = 0; i < cl->elems.count; i++) {
+					ast_node(fv, FieldValue, cl->elems[i]);
+					lbValue elem_val = {};
+					if (!lb_try_build_const_global_expr(m, elem_type, fv->value, cc, &elem_val)) {
+						return false;
+					}
+					if (is_ast_range(fv->field)) {
+						ast_node(re, BinaryExpr, fv->field);
+						if (re->left->tav.mode != Addressing_Constant || re->right->tav.mode != Addressing_Constant) {
+							return false;
+						}
+						i64 lo = exact_value_to_i64(re->left->tav.value());
+						i64 hi = exact_value_to_i64(re->right->tav.value());
+						if (re->op.kind != Token_RangeHalf) {
+							hi += 1;
+						}
+						if (bt->kind == Type_EnumeratedArray) {
+							i64 min_v = exact_value_to_i64(*bt->EnumeratedArray.min_value);
+							lo -= min_v;
+							hi -= min_v;
+						}
+						if (lo < 0 || hi > count) {
+							return false;
+						}
+						for (i64 k = lo; k < hi; k++) {
+							values[k] = elem_val.value;
+						}
+					} else {
+						if (fv->field->tav.mode != Addressing_Constant) {
+							return false;
+						}
+						i64 idx = exact_value_to_i64(fv->field->tav.value());
+						if (bt->kind == Type_EnumeratedArray) {
+							idx -= exact_value_to_i64(*bt->EnumeratedArray.min_value);
+						}
+						if (idx < 0 || idx >= count) {
+							return false;
+						}
+						values[idx] = elem_val.value;
+					}
+				}
+			} else {
+				if (cl->elems.count > count) {
+					return false;
+				}
+				for (isize i = 0; i < cl->elems.count; i++) {
+					lbValue elem_val = {};
+					if (!lb_try_build_const_global_expr(m, elem_type, cl->elems[i], cc, &elem_val)) {
+						return false;
+					}
+					values[i] = elem_val.value;
+				}
+			}
+			LLVMTypeRef elem_llvm_type = lb_type(m, elem_type);
+			for (isize i = 0; i < count; i++) {
+				if (values[i] == nullptr) {
+					values[i] = LLVMConstNull(elem_llvm_type);
+				}
+			}
+			*out = {};
+			out->type = target_type;
+			out->value = lb_build_constant_array_values(m, target_type, elem_type, count, values, cc);
+			return out->value != nullptr && LLVMIsConstant(out->value);
+		}
+		if (bt->kind == Type_Struct && !bt->Struct.is_raw_union && bt->Struct.soa_kind == StructSoa_None) {
+			TypeStruct *st = &bt->Struct;
+			isize field_count = st->fields.count;
+			LLVMTypeRef llvm_type = lb_type(m, target_type);
+			if (LLVMGetTypeKind(llvm_type) != LLVMStructTypeKind ||
+			    cast(isize)LLVMCountStructElementTypes(llvm_type) != field_count) {
+				return false;
+			}
+			LLVMValueRef *values = gb_alloc_array(temporary_allocator(), LLVMValueRef, field_count);
+			gb_zero_size(values, field_count * gb_size_of(LLVMValueRef));
+			if (cl->elems[0]->kind == Ast_FieldValue) {
+				for (isize i = 0; i < cl->elems.count; i++) {
+					ast_node(fv, FieldValue, cl->elems[i]);
+					Selection sel = lookup_field_value(bt, fv->field, false);
+					if (sel.indirect || sel.index.count != 1) {
+						return false;
+					}
+					isize idx = sel.index[0];
+					lbValue fv_val = {};
+					if (!lb_try_build_const_global_expr(m, st->fields[idx]->type, fv->value, cc, &fv_val)) {
+						return false;
+					}
+					i32 llvm_idx = lb_convert_struct_index(m, bt, cast(i32)idx);
+					if (llvm_idx < 0 || cast(isize)llvm_idx >= field_count) {
+						return false;
+					}
+					values[llvm_idx] = fv_val.value;
+				}
+			} else {
+				if (cl->elems.count > field_count) {
+					return false;
+				}
+				for (isize i = 0; i < cl->elems.count; i++) {
+					lbValue fv_val = {};
+					if (!lb_try_build_const_global_expr(m, st->fields[i]->type, cl->elems[i], cc, &fv_val)) {
+						return false;
+					}
+					i32 llvm_idx = lb_convert_struct_index(m, bt, cast(i32)i);
+					if (llvm_idx < 0 || cast(isize)llvm_idx >= field_count) {
+						return false;
+					}
+					values[llvm_idx] = fv_val.value;
+				}
+			}
+			for (isize i = 0; i < field_count; i++) {
+				LLVMTypeRef expected = LLVMStructGetTypeAtIndex(llvm_type, cast(unsigned)i);
+				if (values[i] == nullptr) {
+					values[i] = LLVMConstNull(expected);
+				} else if (LLVMTypeOf(values[i]) != expected) {
+					return false;
+				}
+			}
+			*out = {};
+			out->type = target_type;
+			out->value = LLVMIsLiteralStruct(llvm_type)
+				? LLVMConstStructInContext(m->ctx, values, cast(unsigned)field_count, LLVMIsPackedStruct(llvm_type))
+				: LLVMConstNamedStruct(llvm_type, values, cast(unsigned)field_count);
+			return out->value != nullptr && LLVMIsConstant(out->value);
+		}
+	}
+
+	return false;
+}

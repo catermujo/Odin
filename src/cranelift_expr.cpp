@@ -4205,6 +4205,8 @@ gb_internal cbValue cb_emit_builtin_call(cbProcedure *p, Ast *call_node, Builtin
 			return cb_empty_value(res_t);
 		}
 		break;
+	case BuiltinProc_assume:
+		return cb_empty_value(res_t);
 	case BuiltinProc_expect:
 	case BuiltinProc_likely:
 	case BuiltinProc_unlikely:

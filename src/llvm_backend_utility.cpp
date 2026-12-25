@@ -2259,6 +2259,41 @@ gb_internal lbValue lb_emit_struct_iv(lbProcedure *p, lbValue agg, lbValue field
 
 gb_internal lbValue lb_build_struct_value(lbProcedure *p, Type *type, lbValue *fields, isize count) {
 	LLVMTypeRef llvm_type = lb_type(p->module, type);
+	bool all_const = true;
+	for (isize i = 0; i < count; i++) {
+		if (fields[i].value == nullptr || !LLVMIsConstant(fields[i].value)) {
+			all_const = false;
+			break;
+		}
+	}
+	if (all_const && LLVMGetTypeKind(llvm_type) == LLVMStructTypeKind &&
+	    cast(isize)LLVMCountStructElementTypes(llvm_type) == count) {
+		LLVMValueRef *const_fields = gb_alloc_array(temporary_allocator(), LLVMValueRef, count);
+		bool types_match = true;
+		for (isize i = 0; i < count; i++) {
+			i32 mapped_index = lb_convert_struct_index(p->module, type, cast(i32)i);
+			if (mapped_index < 0 || cast(isize)mapped_index >= count) {
+				types_match = false;
+				break;
+			}
+			LLVMTypeRef expected = LLVMStructGetTypeAtIndex(llvm_type, cast(unsigned)mapped_index);
+			if (LLVMTypeOf(fields[i].value) != expected) {
+				types_match = false;
+				break;
+			}
+			const_fields[mapped_index] = fields[i].value;
+		}
+		if (types_match) {
+			lbValue agg = {};
+			agg.type = type;
+			if (LLVMIsLiteralStruct(llvm_type)) {
+				agg.value = LLVMConstStructInContext(p->module->ctx, const_fields, cast(unsigned)count, LLVMIsPackedStruct(llvm_type));
+			} else {
+				agg.value = LLVMConstNamedStruct(llvm_type, const_fields, cast(unsigned)count);
+			}
+			return agg;
+		}
+	}
 	lbValue agg = {};
 	// agg.value = LLVMGetPoison(llvm_type);
 	agg.value = LLVMConstNull(llvm_type);

@@ -153,6 +153,7 @@ BuiltinProc__atomic_end,
 	BuiltinProc_fixed_point_div_sat,
 
 	BuiltinProc_expect,
+	BuiltinProc_assume,
 	BuiltinProc_likely,
 	BuiltinProc_unlikely,
 
@@ -576,6 +577,7 @@ gb_global BuiltinProc builtin_procs[BuiltinProc_COUNT] = {
 	{STR_LIT("fixed_point_div_sat"), 3, false, Expr_Expr, BuiltinProcPkg_intrinsics},
 
 	{STR_LIT("expect"),   2, false, Expr_Expr, BuiltinProcPkg_intrinsics},
+	{STR_LIT("assume"),   1, false, Expr_Stmt, BuiltinProcPkg_intrinsics},
 	{STR_LIT("likely"),   1, false, Expr_Expr, BuiltinProcPkg_intrinsics},
 	{STR_LIT("unlikely"), 1, false, Expr_Expr, BuiltinProcPkg_intrinsics},
 

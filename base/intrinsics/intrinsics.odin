@@ -93,6 +93,9 @@ prefetch_write_data        :: proc(address: rawptr, #const locality: i32 /* 0..=
 
 // Compiler Hints
 expect   :: proc(val, expected_val: $T) -> T ---
+// Tells both the bounds-check prover and the optimizer that `cond` is always true at this point.
+// Behavior is undefined if `cond` evaluates to false at runtime.
+assume   :: proc(cond: bool) ---
 likely   :: proc(val: $T) -> T where type_is_boolean(T) ---
 unlikely :: proc(val: $T) -> T where type_is_boolean(T) ---
 

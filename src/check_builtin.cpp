@@ -7725,6 +7725,28 @@ gb_internal bool check_builtin_procedure(CheckerContext *c, Operand *operand, As
 		}
 		break;
 
+	case BuiltinProc_assume:
+		{
+			Operand x = {};
+			check_expr(c, &x, ce->args[0]);
+			if (x.mode == Addressing_Invalid) {
+				return false;
+			}
+			if (!is_type_boolean(x.type)) {
+				gbString xt = type_to_string(x.type);
+				error(x.expr, "Expected a boolean expression to '%.*s', got %s", LIT(builtin_name), xt);
+				gb_string_free(xt);
+				return false;
+			}
+			convert_to_typed(c, &x, t_bool);
+			if (x.mode == Addressing_Invalid) {
+				return false;
+			}
+			operand->mode = Addressing_NoValue;
+			operand->type = t_invalid;
+		}
+		break;
+
 	case BuiltinProc_likely:
 	case BuiltinProc_unlikely:
 		{
