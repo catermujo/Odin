@@ -403,10 +403,11 @@ gb_internal ClValue cb_zero_cl_value(cbProcedure *p, u32 cl_type) {
 
 gb_internal void cb_emit_memcpy(cbProcedure *p, ClValue dst, ClValue src, i64 size, i64 dst_align, i64 src_align) {
 	if (size <= 0) return;
-	u8 da = cast(u8)gb_clamp(dst_align, 1, 16);
-	u8 sa = cast(u8)gb_clamp(src_align, 1, 16);
-	while (da > 1 && cast(i64)da > size) da >>= 1;
-	while (sa > 1 && cast(i64)sa > size) sa >>= 1;
+	i64 max_a = size & -size;
+	i64 da_i = gb_min(gb_clamp(dst_align, 1, 16), max_a);
+	i64 sa_i = gb_min(gb_clamp(src_align, 1, 16), max_a);
+	u8 da = (da_i >= 1 && is_power_of_two(da_i)) ? cast(u8)da_i : 1;
+	u8 sa = (sa_i >= 1 && is_power_of_two(sa_i)) ? cast(u8)sa_i : 1;
 	if (size <= 64) {
 		cl_emit_small_memcpy(p->b, dst, src, cast(u64)size, da, sa);
 	} else {
@@ -417,8 +418,9 @@ gb_internal void cb_emit_memcpy(cbProcedure *p, ClValue dst, ClValue src, i64 si
 
 gb_internal void cb_emit_memset_zero(cbProcedure *p, ClValue dst, i64 size, i64 align) {
 	if (size <= 0) return;
-	u8 a = cast(u8)gb_clamp(align, 1, 16);
-	while (a > 1 && cast(i64)a > size) a >>= 1;
+	i64 max_a = size & -size;
+	i64 a_i = gb_min(gb_clamp(align, 1, 16), max_a);
+	u8 a = (a_i >= 1 && is_power_of_two(a_i)) ? cast(u8)a_i : 1;
 	if (size <= 64) {
 		cl_emit_small_memset(p->b, dst, 0, cast(u64)size, a);
 	} else {
@@ -484,6 +486,12 @@ gb_internal void cb_store_to_ptr(cbProcedure *p, ClValue ptr, cbValue v, Type *d
 	if (v.kind == cbVal_Scalars) {
 		cbFlatType ft = cb_flatten_type(t);
 		if (ft.ok && ft.count == v.scalars.count) {
+			i64 leaf_bytes = 0;
+			for (isize i = 0; i < ft.count; i++) leaf_bytes += cb_cl_type_size(ft.leaves[i].cl_type);
+			i64 tsz = type_size_of(t);
+			if (leaf_bytes < tsz) {
+				cb_emit_memset_zero(p, ptr, tsz, type_align_of(t));
+			}
 			for (isize i = 0; i < ft.count; i++) {
 				cl_store(p->b, v.scalars.vals[i], ptr, cast(i32)ft.leaves[i].byte_offset, CL_MEM_NORMAL);
 			}

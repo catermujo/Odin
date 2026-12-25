@@ -26,6 +26,8 @@ gb_internal void cb_init_proc(cbProcedure *p, cbGenerator *gen, Entity *e, Type 
 	cl_append_block_params_for_function_params(p->b, p->entry_block);
 	cb_start_block(p, p->entry_block);
 	cl_seal_block(p->b, p->entry_block);
+	bool is_rt_pkg = (e != nullptr && e->pkg != nullptr && e->pkg->kind == Package_Runtime);
+	p->downcast_assert = !is_rt_pkg && build_context.emit_downcast_assert;
 	if (e != nullptr && gen->emit_debug_lines) {
 		cb_set_srcloc(p, e->token.pos);
 	}
@@ -68,6 +70,13 @@ gb_internal bool cb_emit_proc_body_node(cbGenerator *gen, Entity *e, Type *type,
 
 	cbProcedure p = {};
 	cb_init_proc(&p, gen, e, type, name, sig, fid);
+	if (proc_lit->ProcLit.tags & ProcTag_no_downcast_assert) {
+		p.downcast_assert = false;
+	} else if (proc_lit->ProcLit.tags & ProcTag_downcast_assert) {
+		p.downcast_assert = true;
+	} else if (proc_lit->file() != nullptr && proc_lit->file()->pkg != nullptr && proc_lit->file()->pkg->kind == Package_Runtime) {
+		p.downcast_assert = false;
+	}
 
 	// SROA pre-pass
 	cb_collect_addr_taken(&p, proc_lit->ProcLit.body);
