@@ -436,6 +436,149 @@ gb_internal bool cb_try_emit_fixed_array_assign_loop(cbProcedure *p, TokenKind b
 	return true;
 }
 
+gb_internal bool cb_try_emit_runtime_array_assign_loop(cbProcedure *p, TokenKind bin_op, cbAddr dst, Ast *rhs_expr, Ast *stmt) {
+	if (dst.type == nullptr || rhs_expr == nullptr) return false;
+	Type *lbt = base_type(dst.type);
+	if (lbt == nullptr || (lbt->kind != Type_Slice && lbt->kind != Type_DynamicArray && lbt->kind != Type_FixedCapacityDynamicArray)) {
+		return false;
+	}
+	Type *elem_t = nullptr;
+	ClValue x_ptr = 0;
+	ClValue x_len = 0;
+	if (lbt->kind == Type_Slice) {
+		elem_t = lbt->Slice.elem;
+		cbValue lv = cb_load_addr(p, dst);
+		x_ptr = lv.scalars.vals[0];
+		x_len = lv.scalars.vals[1];
+	} else if (lbt->kind == Type_DynamicArray) {
+		elem_t = lbt->DynamicArray.elem;
+		if (dst.kind == cbAddr_Mem) {
+			x_ptr = cl_load(p->b, CL_I64, dst.ptr, 0, CL_MEM_NORMAL);
+			x_len = cl_load(p->b, CL_I64, dst.ptr, 8, CL_MEM_NORMAL);
+		} else {
+			cbValue lv = cb_load_addr(p, dst);
+			x_ptr = lv.scalars.vals[0];
+			x_len = lv.scalars.vals[1];
+		}
+	} else {
+		if (dst.kind != cbAddr_Mem) return false;
+		elem_t = lbt->FixedCapacityDynamicArray.elem;
+		x_ptr = dst.ptr;
+		x_len = cl_load(p->b, CL_I64, dst.ptr, cast(i32)type_offset_of(lbt, 1), CL_MEM_NORMAL);
+	}
+
+	Type *rhs_orig_t = rhs_expr->tav.type;
+	Type *rhs_bt = rhs_orig_t != nullptr ? base_type(type_deref(rhs_orig_t)) : nullptr;
+	bool rhs_is_container = rhs_bt != nullptr &&
+	    (rhs_bt->kind == Type_Array || rhs_bt->kind == Type_EnumeratedArray ||
+	     rhs_bt->kind == Type_Slice || rhs_bt->kind == Type_DynamicArray ||
+	     rhs_bt->kind == Type_FixedCapacityDynamicArray);
+	ExactValue rhs_ev = rhs_expr->tav.value();
+	bool rhs_is_broadcast_const = rhs_is_container &&
+	                              rhs_expr->tav.mode == Addressing_Constant &&
+	                              rhs_ev.kind != ExactValue_Invalid &&
+	                              rhs_ev.kind != ExactValue_Compound;
+
+	bool rhs_is_container_runtime = false;
+	ClValue y_ptr = 0;
+	ClValue y_len = 0;
+	Type *y_elem_t = elem_t;
+	cbValue elem_rhs = {};
+
+	if (rhs_is_container && !rhs_is_broadcast_const) {
+		cbValue rv = cb_emit_expr(p, rhs_expr);
+		Type *rbt = rv.type != nullptr ? base_type(rv.type) : rhs_bt;
+		if (rbt->kind == Type_Slice) {
+			y_ptr = rv.scalars.vals[0];
+			y_len = rv.scalars.vals[1];
+			y_elem_t = rbt->Slice.elem;
+		} else if (rbt->kind == Type_DynamicArray) {
+			if (rv.kind == cbVal_Scalars) {
+				y_ptr = rv.scalars.vals[0];
+				y_len = rv.scalars.vals[1];
+			} else {
+				ClValue ap = cb_value_to_ptr(p, rv);
+				y_ptr = cl_load(p->b, CL_I64, ap, 0, CL_MEM_NORMAL);
+				y_len = cl_load(p->b, CL_I64, ap, 8, CL_MEM_NORMAL);
+			}
+			y_elem_t = rbt->DynamicArray.elem;
+		} else if (rbt->kind == Type_FixedCapacityDynamicArray) {
+			ClValue ap = cb_value_to_ptr(p, rv);
+			y_ptr = ap;
+			y_len = cl_load(p->b, CL_I64, ap, cast(i32)type_offset_of(rbt, 1), CL_MEM_NORMAL);
+			y_elem_t = rbt->FixedCapacityDynamicArray.elem;
+		} else if (rbt->kind == Type_Array) {
+			y_ptr = cb_value_to_ptr(p, rv);
+			y_len = cl_iconst(p->b, CL_I64, rbt->Array.count);
+			y_elem_t = rbt->Array.elem;
+		} else if (rbt->kind == Type_EnumeratedArray) {
+			y_ptr = cb_value_to_ptr(p, rv);
+			y_len = cl_iconst(p->b, CL_I64, rbt->EnumeratedArray.count);
+			y_elem_t = rbt->EnumeratedArray.elem;
+		} else {
+			return false;
+		}
+		rhs_is_container_runtime = true;
+
+		if (!build_context.no_bounds_check && p->no_bounds_check_depth == 0) {
+			ClBlock ok_blk = cl_block_new(p->b);
+			ClBlock err_blk = cl_block_new(p->b);
+			cb_emit_brif(p, cl_icmp(p->b, CL_ICC_EQ, x_len, y_len), ok_blk, err_blk);
+			cb_start_block(p, err_blk);
+			if (Entity *err_fn = cb_find_runtime_proc(p->gen, "array_len_mismatch_error")) {
+				TokenPos pos = ast_token(rhs_expr != nullptr ? rhs_expr : stmt).pos;
+				String fpath = get_file_path_string(pos.file_id);
+				ClDataId fdid = cb_intern_string_literal(p->gen, fpath);
+				ClGlobalValue fgv = cl_import_data(p->gen->mod, p->func, fdid);
+				ClFuncRef eref = cb_import_proc(p, err_fn);
+				ClValue eargs[6] = {
+					cl_symbol_value(p->b, CL_I64, fgv),
+					cl_iconst(p->b, CL_I64, fpath.len),
+					cl_iconst(p->b, CL_I32, pos.line),
+					cl_iconst(p->b, CL_I32, pos.column),
+					x_len,
+					y_len,
+				};
+				cl_call(p->b, eref, eargs, 6, nullptr, 0);
+			}
+			cl_trap(p->b, 2);
+			p->block_terminated = true;
+			cb_start_block(p, ok_blk);
+		}
+	} else if (rhs_is_broadcast_const) {
+		elem_rhs = cb_emit_const_value(p, rhs_ev, elem_t);
+	} else {
+		cbValue rv = cb_emit_expr(p, rhs_expr);
+		bool is_shift = (bin_op == Token_Shl || bin_op == Token_Shr);
+		bool is_untyped = rhs_expr->tav.type != nullptr && is_type_untyped(rhs_expr->tav.type);
+		elem_rhs = (!is_shift || is_untyped) ? cb_emit_convert(p, rv, elem_t) : rv;
+	}
+
+	i64 elem_sz = type_size_of(elem_t);
+	i64 y_elem_sz = type_size_of(y_elem_t);
+	ClVar idx_v = cl_declare_var(p->b, CL_I64);
+	cl_def_var(p->b, idx_v, cl_iconst(p->b, CL_I64, 0));
+	ClBlock hdr = cl_block_new(p->b);
+	ClBlock body = cl_block_new(p->b);
+	ClBlock done = cl_block_new(p->b);
+	cb_emit_jump(p, hdr);
+	cb_start_block(p, hdr);
+	ClValue idx = cl_use_var(p->b, idx_v);
+	cb_emit_brif(p, cl_icmp(p->b, CL_ICC_SLT, idx, x_len), body, done);
+	cb_start_block(p, body);
+	ClValue xp = cl_iadd(p->b, x_ptr, cl_imul(p->b, idx, cl_iconst(p->b, CL_I64, elem_sz)));
+	cbValue lv = cb_load_from_ptr(p, xp, elem_t);
+	cbValue rv = rhs_is_container_runtime
+	    ? cb_load_from_ptr(p, cl_iadd(p->b, y_ptr, cl_imul(p->b, idx, cl_iconst(p->b, CL_I64, y_elem_sz))), y_elem_t)
+	    : elem_rhs;
+	cbValue res = cb_emit_binary_op(p, bin_op, lv, rv, elem_t);
+	cb_store_to_ptr(p, xp, cb_emit_convert(p, res, elem_t), elem_t);
+	cl_def_var(p->b, idx_v, cl_iadd(p->b, idx, cl_iconst(p->b, CL_I64, 1)));
+	cb_emit_jump(p, hdr);
+	cb_start_block(p, done);
+	return true;
+}
+
 gb_internal cbLoopTarget *cb_find_loop_target(cbProcedure *p, Ast *label, bool is_continue) {
 	isize min_idx = p->inline_frames.count > 0 ? p->inline_frames[p->inline_frames.count - 1].loop_depth : 0;
 	if (label == nullptr) {
@@ -852,6 +995,9 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 			// Compound assignment: +=, -=, *=, /=, etc.
 			cbAddr dst = cb_emit_addr(p, lhs[0]);
 			TokenKind bin_op = cast(TokenKind)(cast(i32)op + (Token_Add - Token_AddEq));
+			if (cb_try_emit_runtime_array_assign_loop(p, bin_op, dst, rhs[0], stmt)) {
+				break;
+			}
 			if (cb_try_emit_fixed_array_assign_loop(p, bin_op, dst, rhs[0])) {
 				break;
 			}
