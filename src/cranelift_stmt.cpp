@@ -70,12 +70,17 @@ gb_internal void cb_emit_defer_item(cbProcedure *p, cbDefer const &d) {
 	p->context_copy_defer_count = prev_defer_cnt;
 }
 
-gb_internal void cb_emit_defers(cbProcedure *p, isize to_defer_depth) {
+gb_internal void cb_emit_defers(cbProcedure *p, isize to_defer_depth, TokenPos branch_pos) {
+	TokenPos prev_branch_pos = p->branch_location_pos;
+	if (branch_pos.line > 0) {
+		p->branch_location_pos = branch_pos;
+	}
 	isize saved_count = p->defers.count;
 	for (isize i = saved_count - 1; i >= to_defer_depth; i--) {
 		cbDefer d = p->defers[i];
 		cb_emit_defer_item(p, d);
 	}
+	p->branch_location_pos = prev_branch_pos;
 }
 
 gb_internal void cb_pop_defers_to_scope(cbProcedure *p, isize scope_depth) {
@@ -250,7 +255,20 @@ gb_internal void cb_unpack_multi_assign_rhs(cbProcedure *p, Slice<Ast *> rhs, Ar
 	}
 	for (isize i = 0; i < rhs.count; i++) {
 		Type *hint = (lhs_types != nullptr && i < lhs_count) ? lhs_types[i] : nullptr;
-		array_add(out, cb_emit_expr(p, rhs[i], hint));
+		cbValue rv = cb_emit_expr(p, rhs[i], hint);
+		// Eagerly snapshot address-backed RHS values before evaluating later RHS expressions
+		// so side effects (e.g. `a, _ = b, bump(&b)`) cannot mutate an already-read value.
+		if (rhs.count > 1 && i + 1 < rhs.count && rv.kind == cbVal_Addr && rv.type != nullptr) {
+			i64 sz = type_size_of(rv.type);
+			i64 al = gb_max(1, type_align_of(rv.type));
+			if (sz > 0) {
+				ClStackSlot tmp = cl_create_stack_slot(p->b, cast(u32)sz, cb_align_shift(al));
+				ClValue tmp_ptr = cl_stack_addr(p->b, CL_I64, tmp, 0);
+				cb_emit_memcpy(p, tmp_ptr, rv.addr, sz, al, al);
+				rv.addr = tmp_ptr;
+			}
+		}
+		array_add(out, rv);
 	}
 }
 
@@ -399,7 +417,27 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 			Entity *e = entity_of_node(nm);
 			if (e == nullptr || e->kind != Entity_Variable) continue;
 			bool is_uninit = (i < vals.count && vals[i] != nullptr && vals[i]->kind == Ast_Uninit);
-			cbLocal *loc = cb_create_local(p, e, e->type, false, !is_uninit);
+			auto cb_has_padding = [](auto &self, Type *pt) -> bool {
+				if (pt == nullptr) return false;
+				pt = base_type(pt);
+				if (pt->kind == Type_Struct) {
+					i64 off = 0;
+					for (isize fi = 0; fi < pt->Struct.fields.count; fi++) {
+						Type *ft = pt->Struct.fields[fi]->type;
+						i64 fa = gb_max(1, type_align_of(ft));
+						i64 aligned = align_formula_isize(off, fa);
+						if (aligned > off) return true;
+						if (self(self, ft)) return true;
+						off = aligned + type_size_of(ft);
+					}
+					return type_size_of(pt) > off;
+				}
+				if (pt->kind == Type_Array) return self(self, pt->Array.elem);
+				if (pt->kind == Type_Union) return true;
+				return false;
+			};
+			bool zero_init = !is_uninit || cb_has_padding(cb_has_padding, e->type);
+			cbLocal *loc = cb_create_local(p, e, e->type, false, zero_init);
 			if (i < rhs_vals.count && !is_uninit) {
 				cbValue rv = cb_emit_convert(p, rhs_vals[i], e->type);
 				cb_store_addr(p, cb_local_to_addr(p, loc), rv);
@@ -509,18 +547,57 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 				}
 			}
 
-			// Compute all non-blank LHS addresses before storing so aliasing doesn't interfere.
+			// Compute all non-blank LHS addresses (or map target info) before storing so aliasing doesn't interfere.
+			struct cbMapTarget {
+				bool    is_map;
+				ClValue map_ptr;
+				Type   *map_type;
+				cbValue key;
+				Ast    *node;
+			};
 			Array<cbAddr> lhs_addrs = {};
+			Array<cbMapTarget> map_targets = {};
 			array_init(&lhs_addrs, temporary_allocator());
+			array_init(&map_targets, temporary_allocator());
 			for (isize i = 0; i < lhs.count; i++) {
+				cbMapTarget mt = {};
 				if (lhs[i]->kind == Ast_Ident && lhs[i]->Ident.token.string == "_") {
 					cbAddr blank = {};
 					array_add(&lhs_addrs, blank);
-				} else {
-					array_add(&lhs_addrs, cb_emit_addr(p, lhs[i]));
+					array_add(&map_targets, mt);
+					continue;
 				}
+				if (lhs[i]->kind == Ast_IndexExpr) {
+					Ast *base_expr = lhs[i]->IndexExpr.expr;
+					Type *mbt = base_expr->tav.type != nullptr ? base_type(base_expr->tav.type) : nullptr;
+					bool map_is_ptr = false;
+					if (mbt != nullptr && mbt->kind == Type_Pointer) {
+						Type *pe = base_type(mbt->Pointer.elem);
+						if (pe != nullptr && pe->kind == Type_Map) {
+							mbt = pe;
+							map_is_ptr = true;
+						}
+					}
+					if (mbt != nullptr && mbt->kind == Type_Map) {
+						mt.is_map = true;
+						mt.map_ptr = map_is_ptr ? cb_as_scalar(p, cb_emit_expr(p, base_expr)) : cb_addr_to_ptr(p, cb_emit_addr(p, base_expr));
+						mt.map_type = mbt;
+						mt.key = cb_emit_expr(p, lhs[i]->IndexExpr.index, mbt->Map.key);
+						mt.node = lhs[i];
+						cbAddr blank = {};
+						array_add(&lhs_addrs, blank);
+						array_add(&map_targets, mt);
+						continue;
+					}
+				}
+				array_add(&lhs_addrs, cb_emit_addr(p, lhs[i]));
+				array_add(&map_targets, mt);
 			}
 			for (isize i = 0; i < lhs.count && i < rhs_vals.count; i++) {
+				if (map_targets[i].is_map) {
+					cb_emit_map_set(p, map_targets[i].map_ptr, map_targets[i].map_type, map_targets[i].key, rhs_vals[i], map_targets[i].node);
+					continue;
+				}
 				if (lhs_addrs[i].kind == cbAddr_Invalid) continue;
 				cbValue rv = cb_emit_convert(p, rhs_vals[i], lhs_addrs[i].type);
 				cb_store_addr(p, lhs_addrs[i], rv);
@@ -795,33 +872,126 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 				cb_start_block(p, step_blk);
 				cl_def_var(p->b, iv, cl_iadd(p->b, cur, cl_iconst(p->b, CL_I64, 1)));
 				cb_emit_jump(p, cond_blk);
-			} else if (bt != nullptr && bt->kind == Type_BitSet) {
-				u32 bcl = cb_scalar_cl_type(bt);
-				ClValue sv = cb_as_scalar(p, cb_emit_expr(p, rexpr));
-				ClVar bv = cl_declare_var(p->b, bcl);
-				cl_def_var(p->b, bv, sv);
-				Type *elem_t = bt->BitSet.elem;
+			} else if (bt != nullptr && (bt->kind == Type_BitSet || (bt->kind == Type_Pointer && base_type(bt->Pointer.elem)->kind == Type_BitSet))) {
+				bool is_ptr = (bt->kind == Type_Pointer);
+				Type *bs = is_ptr ? base_type(bt->Pointer.elem) : bt;
+				Type *elem_t = bs->BitSet.elem;
+				u32 ecl = cb_scalar_cl_type(elem_t);
 				cbLocal *v0_loc = (val0 != nullptr && entity_of_node(val0) != nullptr) ? cb_create_local(p, entity_of_node(val0), elem_t) : nullptr;
 				cbLocal *v1_loc = (val1 != nullptr && entity_of_node(val1) != nullptr) ? cb_create_local(p, entity_of_node(val1), entity_of_node(val1)->type) : nullptr;
 				ClVar cnt = cl_declare_var(p->b, CL_I64);
 				cl_def_var(p->b, cnt, cl_iconst(p->b, CL_I64, 0));
-				cb_emit_jump(p, cond_blk);
-				cb_start_block(p, cond_blk);
-				ClValue cur = cl_use_var(p->b, bv);
-				cb_emit_brif(p, cl_icmp(p->b, CL_ICC_NE, cur, cl_iconst(p->b, bcl, 0)), body_blk, exit_blk);
-				cb_start_block(p, body_blk);
-				ClValue bit = cl_ctz(p->b, cur);
-				ClValue bit64 = cb_coerce_int(p, bit, cl_value_type(p->b, bit), CL_I64, false);
-				ClValue elem_v = cl_iadd(p->b, bit64, cl_iconst(p->b, CL_I64, bt->BitSet.lower));
-				u32 ecl = cb_scalar_cl_type(elem_t);
-				if (v0_loc != nullptr) cb_store_addr(p, cb_local_to_addr(p, v0_loc), cb_scalar_value(cb_coerce_int(p, elem_v, CL_I64, ecl, cb_is_signed_type(elem_t)), elem_t));
-				if (v1_loc != nullptr) cb_store_addr(p, cb_local_to_addr(p, v1_loc), cb_scalar_value(cl_use_var(p->b, cnt), t_int));
-				cb_emit_stmt(p, stmt->RangeStmt.body);
-				if (!p->block_terminated) cb_emit_jump(p, step_blk);
-				cb_start_block(p, step_blk);
-				cl_def_var(p->b, bv, cl_band(p->b, cur, cl_isub(p->b, cur, cl_iconst(p->b, bcl, 1))));
-				cl_def_var(p->b, cnt, cl_iadd(p->b, cl_use_var(p->b, cnt), cl_iconst(p->b, CL_I64, 1)));
-				cb_emit_jump(p, cond_blk);
+				i64 total_bits = bs->BitSet.upper - bs->BitSet.lower + 1;
+				u32 bcl = cb_scalar_cl_type(bs);
+				if (bcl != CL_VOID) {
+					cbValue rv = cb_emit_expr(p, rexpr);
+					ClValue sv = is_ptr ? cl_load(p->b, bcl, cb_as_scalar(p, rv), 0, CL_MEM_NORMAL) : cb_as_scalar(p, rv);
+					u32 sv_cl = cl_value_type(p->b, sv);
+					if (sv_cl != CL_VOID && sv_cl != bcl) sv = cb_coerce_int(p, sv, sv_cl, bcl, false);
+					i64 wbits = cb_cl_type_size(bcl) * 8;
+					if (total_bits > 0 && total_bits < wbits) {
+						u64 lo_m = (total_bits >= 64) ? ~0ull : ((1ull << total_bits) - 1ull);
+						u64 hi_m = (total_bits <= 64) ? 0ull : ((total_bits >= 128) ? ~0ull : ((1ull << (total_bits - 64)) - 1ull));
+						ClValue mask = (bcl == CL_I128) ? cl_iconst128(p->b, lo_m, hi_m) : cl_iconst(p->b, bcl, cast(i64)lo_m);
+						sv = cl_band(p->b, sv, mask);
+					}
+					ClVar bv = cl_declare_var(p->b, bcl);
+					cl_def_var(p->b, bv, sv);
+					cb_emit_jump(p, cond_blk);
+					cb_start_block(p, cond_blk);
+					ClValue cur = cl_use_var(p->b, bv);
+					cb_emit_brif(p, cl_icmp(p->b, CL_ICC_NE, cur, cl_iconst(p->b, bcl, 0)), body_blk, exit_blk);
+					cb_start_block(p, body_blk);
+					ClValue bit64 = 0;
+					ClValue next_cur = 0;
+					if (reverse) {
+						ClValue lz = cl_clz(p->b, cur);
+						ClValue lz64 = cb_coerce_int(p, lz, cl_value_type(p->b, lz), CL_I64, false);
+						bit64 = cl_isub(p->b, cl_iconst(p->b, CL_I64, wbits - 1), lz64);
+						ClValue sh = cl_ireduce(p->b, bcl == CL_I8 ? CL_I8 : CL_I32, bit64);
+						next_cur = cl_band(p->b, cur, cl_bnot(p->b, cl_ishl(p->b, cl_iconst(p->b, bcl, 1), sh)));
+					} else {
+						ClValue bit = cl_ctz(p->b, cur);
+						bit64 = cb_coerce_int(p, bit, cl_value_type(p->b, bit), CL_I64, false);
+						next_cur = cl_band(p->b, cur, cl_isub(p->b, cur, cl_iconst(p->b, bcl, 1)));
+					}
+					ClValue elem_v = cl_iadd(p->b, bit64, cl_iconst(p->b, CL_I64, bs->BitSet.lower));
+					if (v0_loc != nullptr) cb_store_addr(p, cb_local_to_addr(p, v0_loc), cb_scalar_value(cb_coerce_int(p, elem_v, CL_I64, ecl, cb_is_signed_type(elem_t)), elem_t));
+					if (v1_loc != nullptr) cb_store_addr(p, cb_local_to_addr(p, v1_loc), cb_scalar_value(cl_use_var(p->b, cnt), t_int));
+					cb_emit_stmt(p, stmt->RangeStmt.body);
+					if (!p->block_terminated) cb_emit_jump(p, step_blk);
+					cb_start_block(p, step_blk);
+					cl_def_var(p->b, bv, next_cur);
+					cl_def_var(p->b, cnt, cl_iadd(p->b, cl_use_var(p->b, cnt), cl_iconst(p->b, CL_I64, 1)));
+					cb_emit_jump(p, cond_blk);
+				} else {
+					// Array-backed bit_set iteration (forward and #reverse)
+					Type *ut = base_type(bs->BitSet.underlying);
+					i64 wcount = ut->Array.count;
+					Type *wt = ut->Array.elem;
+					u32 wcl = cb_scalar_cl_type(wt);
+					i64 wsz = type_size_of(wt);
+					i64 wbits = wsz * 8;
+					cbValue rv = cb_emit_expr(p, rexpr);
+					ClValue base_ptr = is_ptr ? cb_as_scalar(p, rv) : cb_value_to_ptr(p, rv);
+					ClVar wi_var = cl_declare_var(p->b, CL_I64);
+					ClVar wb_var = cl_declare_var(p->b, wcl);
+					cl_def_var(p->b, wi_var, cl_iconst(p->b, CL_I64, reverse ? wcount - 1 : 0));
+					cl_def_var(p->b, wb_var, cl_iconst(p->b, wcl, 0));
+					ClBlock word_hdr = cl_block_new(p->b);
+					ClBlock word_load = cl_block_new(p->b);
+					ClBlock word_next = cl_block_new(p->b);
+					// Jump to word_hdr first to load word 0 (or last word)
+					cb_emit_jump(p, word_hdr);
+					cb_start_block(p, word_hdr);
+					ClValue wi = cl_use_var(p->b, wi_var);
+					ClValue w_ok = reverse
+						? cl_icmp(p->b, CL_ICC_SGE, wi, cl_iconst(p->b, CL_I64, 0))
+						: cl_icmp(p->b, CL_ICC_SLT, wi, cl_iconst(p->b, CL_I64, wcount));
+					cb_emit_brif(p, w_ok, word_load, exit_blk);
+					cb_start_block(p, word_load);
+					ClValue wptr = cl_iadd(p->b, base_ptr, cl_imul(p->b, wi, cl_iconst(p->b, CL_I64, wsz)));
+					ClValue wval = cl_load(p->b, wcl, wptr, 0, CL_MEM_NORMAL);
+					i64 rem_bits = total_bits - (wcount - 1) * wbits;
+					if (rem_bits > 0 && rem_bits < wbits) {
+						ClValue is_last = cl_icmp(p->b, CL_ICC_EQ, wi, cl_iconst(p->b, CL_I64, wcount - 1));
+						u64 lo_m = (rem_bits >= 64) ? ~0ull : ((1ull << rem_bits) - 1ull);
+						u64 hi_m = (rem_bits <= 64) ? 0ull : ((rem_bits >= 128) ? ~0ull : ((1ull << (rem_bits - 64)) - 1ull));
+						ClValue mask = (wcl == CL_I128) ? cl_iconst128(p->b, lo_m, hi_m) : cl_iconst(p->b, wcl, cast(i64)lo_m);
+						wval = cl_select(p->b, is_last, cl_band(p->b, wval, mask), wval);
+					}
+					cl_def_var(p->b, wb_var, wval);
+					cb_emit_jump(p, cond_blk);
+					cb_start_block(p, cond_blk);
+					ClValue cur = cl_use_var(p->b, wb_var);
+					cb_emit_brif(p, cl_icmp(p->b, CL_ICC_NE, cur, cl_iconst(p->b, wcl, 0)), body_blk, word_next);
+					cb_start_block(p, word_next);
+					cl_def_var(p->b, wi_var, reverse ? cl_isub(p->b, wi, cl_iconst(p->b, CL_I64, 1)) : cl_iadd(p->b, wi, cl_iconst(p->b, CL_I64, 1)));
+					cb_emit_jump(p, word_hdr);
+					cb_start_block(p, body_blk);
+					ClValue bit64 = 0;
+					ClValue next_cur = 0;
+					if (reverse) {
+						ClValue lz = cl_clz(p->b, cur);
+						ClValue lz64 = cb_coerce_int(p, lz, cl_value_type(p->b, lz), CL_I64, false);
+						bit64 = cl_isub(p->b, cl_iconst(p->b, CL_I64, wbits - 1), lz64);
+						ClValue sh = cl_ireduce(p->b, wcl == CL_I8 ? CL_I8 : CL_I32, bit64);
+						next_cur = cl_band(p->b, cur, cl_bnot(p->b, cl_ishl(p->b, cl_iconst(p->b, wcl, 1), sh)));
+					} else {
+						ClValue bit = cl_ctz(p->b, cur);
+						bit64 = cb_coerce_int(p, bit, cl_value_type(p->b, bit), CL_I64, false);
+						next_cur = cl_band(p->b, cur, cl_isub(p->b, cur, cl_iconst(p->b, wcl, 1)));
+					}
+					ClValue elem_v = cl_iadd(p->b, cl_iadd(p->b, bit64, cl_imul(p->b, wi, cl_iconst(p->b, CL_I64, wbits))), cl_iconst(p->b, CL_I64, bs->BitSet.lower));
+					if (v0_loc != nullptr) cb_store_addr(p, cb_local_to_addr(p, v0_loc), cb_scalar_value(cb_coerce_int(p, elem_v, CL_I64, ecl, cb_is_signed_type(elem_t)), elem_t));
+					if (v1_loc != nullptr) cb_store_addr(p, cb_local_to_addr(p, v1_loc), cb_scalar_value(cl_use_var(p->b, cnt), t_int));
+					cb_emit_stmt(p, stmt->RangeStmt.body);
+					if (!p->block_terminated) cb_emit_jump(p, step_blk);
+					cb_start_block(p, step_blk);
+					cl_def_var(p->b, wb_var, next_cur);
+					cl_def_var(p->b, cnt, cl_iadd(p->b, cl_use_var(p->b, cnt), cl_iconst(p->b, CL_I64, 1)));
+					cb_emit_jump(p, cond_blk);
+				}
 			} else if (rexpr->kind == Ast_CallExpr && rexpr->tav.type != nullptr &&
 			           base_type(rexpr->tav.type)->kind == Type_Tuple &&
 			           base_type(rexpr->tav.type)->Tuple.variables.count >= 2 &&
@@ -1413,7 +1583,7 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 			cb_errorf(p->gen, "cranelift: unresolved branch target");
 			return;
 		}
-		cb_emit_defers(p, lt->defer_depth);
+		cb_emit_defers(p, lt->defer_depth, ast_token(stmt).pos);
 		if (tk == Token_break) cb_emit_jump(p, lt->break_block);
 		else if (tk == Token_continue) cb_emit_jump(p, lt->continue_block);
 		break;
@@ -1437,10 +1607,10 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 			if (fr.ret_local != nullptr) {
 				cb_store_addr(p, cb_local_to_addr(p, fr.ret_local), ret_val);
 			}
-			cb_emit_defers(p, defer_floor);
+			cb_emit_defers(p, defer_floor, ast_token(stmt).pos);
 			cb_emit_jump(p, fr.return_block);
 		} else {
-			cb_emit_defers(p, defer_floor);
+			cb_emit_defers(p, defer_floor, ast_token(stmt).pos);
 			cb_emit_return_values(p, ret_val);
 		}
 		break;

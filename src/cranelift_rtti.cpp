@@ -502,6 +502,7 @@ gb_internal u8 cb_struct_field_flags(Entity *f) {
 	u8 flags = 0;
 	if (f->flags & EntityFlag_Using) flags |= 1 << 0;
 	if (f->flags & EntityFlag_Subtype) flags |= 1 << 1;
+	if (f->flags & EntityFlag_SoaSplit) flags |= 1 << 2;
 	return flags;
 }
 

@@ -262,7 +262,8 @@ gb_internal cbLocal *cb_create_local(cbProcedure *p, Entity *e, Type *t, bool fo
 		if (e != nullptr) map_set(&p->locals, e, loc);
 		return loc;
 	}
-	bool addr_taken = force_slot || (e != nullptr && ptr_set_exists(&p->addr_taken, e));
+	i64 custom_al = (e != nullptr && e->kind == Entity_Variable) ? cast(i64)entity_variable_cold(e)->custom_align : 0;
+	bool addr_taken = force_slot || custom_al > 0 || (e != nullptr && ptr_set_exists(&p->addr_taken, e));
 	if (!addr_taken) {
 		cbFlatType ft = cb_flatten_type(t);
 		if (ft.ok && ft.count > 0) {
@@ -278,6 +279,7 @@ gb_internal cbLocal *cb_create_local(cbProcedure *p, Entity *e, Type *t, bool fo
 	}
 	i64 sz = gb_max(1, type_size_of(t));
 	i64 al = gb_max(1, type_align_of(t));
+	if (custom_al > 0) al = gb_max(al, custom_al);
 	if (al > 16) {
 		// Over-aligned local (>16B): allocate padded 16B-aligned slot and store aligned pointer in a Ref var.
 		ClStackSlot slot = cl_create_stack_slot(p->b, cast(u32)(sz + al - 1), 4);
