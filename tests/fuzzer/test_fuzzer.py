@@ -61,6 +61,9 @@ class FuzzerEndToEndTest(unittest.TestCase):
             Feature.CORE | Feature.WHERE_SIMD,
             Feature.CORE | Feature.ARRAY_PROG,
             Feature.CORE | Feature.MATRIX_OPS,
+            Feature.CORE | Feature.OPT_BCE_SIMD,
+            Feature.CORE | Feature.EXOTIC_ABI,
+            Feature.CORE | Feature.ITER_ALLOCA,
         )
         for feat in cases:
             for seed in (1, 2, 3):
@@ -122,6 +125,9 @@ class FuzzerEndToEndTest(unittest.TestCase):
             Feature.WHERE_SIMD,
             Feature.ARRAY_PROG,
             Feature.MATRIX_OPS,
+            Feature.OPT_BCE_SIMD,
+            Feature.EXOTIC_ABI,
+            Feature.ITER_ALLOCA,
         ):
             for seed in range(1, 5):
                 with self.subTest(feature=feat, seed=seed):
@@ -225,6 +231,28 @@ class FuzzerEndToEndTest(unittest.TestCase):
             Outcome.PASS,
             msg=f"{res.detail}\n---stderr---\n{res.stderr}\n---src---\n{prog.render()}",
         )
+
+    def test_new_mixins_valid_and_sabotage(self) -> None:
+        for feat in (Feature.OPT_BCE_SIMD, Feature.EXOTIC_ABI, Feature.ITER_ALLOCA):
+            for seed in range(1, 9):
+                with self.subTest(feature=feat, seed=seed, sabotage=False):
+                    prog = generate_program(seed=seed, features=Feature.CORE | feat, sabotage=False)
+                    res = self._eval(prog, diff_opt=True)
+                    self.assertEqual(
+                        res.outcome,
+                        Outcome.PASS,
+                        msg=f"{res.detail}\n---stderr---\n{res.stderr}\n---src---\n{prog.render()}",
+                    )
+            for seed in range(1, 9):
+                with self.subTest(feature=feat, seed=seed, sabotage=True):
+                    prog = generate_program(seed=seed, features=Feature.CORE | feat, sabotage=True)
+                    self.assertEqual(prog.expected, Expected.ERROR)
+                    res = self._eval(prog, diff_opt=False)
+                    self.assertEqual(
+                        res.outcome,
+                        Outcome.PASS,
+                        msg=f"sabotage={prog.sabotage_kind} {res.detail}\n---stderr---\n{res.stderr}\n---src---\n{prog.render()}",
+                    )
 
     def test_shrink_source_reduces_synthetic_failure(self) -> None:
         lines = ["package main", ""]

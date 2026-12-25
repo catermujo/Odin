@@ -26,6 +26,9 @@ class Feature(Flag):
     WHERE_SIMD = auto()
     ARRAY_PROG = auto()
     MATRIX_OPS = auto()
+    OPT_BCE_SIMD = auto()
+    EXOTIC_ABI = auto()
+    ITER_ALLOCA = auto()
 
     ALL = (
         CORE
@@ -48,6 +51,9 @@ class Feature(Flag):
         | WHERE_SIMD
         | ARRAY_PROG
         | MATRIX_OPS
+        | OPT_BCE_SIMD
+        | EXOTIC_ABI
+        | ITER_ALLOCA
     )
 
 
@@ -71,6 +77,9 @@ NON_CORE_FEATURES: tuple[Feature, ...] = (
     Feature.WHERE_SIMD,
     Feature.ARRAY_PROG,
     Feature.MATRIX_OPS,
+    Feature.OPT_BCE_SIMD,
+    Feature.EXOTIC_ABI,
+    Feature.ITER_ALLOCA,
 )
 
 _FEATURE_NAMES: dict[str, Feature] = {
@@ -94,6 +103,9 @@ _FEATURE_NAMES: dict[str, Feature] = {
     "where_simd": Feature.WHERE_SIMD,
     "array_prog": Feature.ARRAY_PROG,
     "matrix_ops": Feature.MATRIX_OPS,
+    "opt_bce_simd": Feature.OPT_BCE_SIMD,
+    "exotic_abi": Feature.EXOTIC_ABI,
+    "iter_alloca": Feature.ITER_ALLOCA,
     "all": Feature.ALL,
 }
 

@@ -495,6 +495,257 @@ def _setup_features(ctx: GenCtx, root_scope: Scope) -> list[str]:
     if Feature.MATRIX_OPS in ctx.enabled:
         ctx.program.imports.add("base:intrinsics")
 
+    if Feature.OPT_BCE_SIMD in ctx.enabled:
+        ctx.program.imports.add("base:intrinsics")
+        ctx.program.imports.add("core:simd")
+        ctx.program.decls.append(
+            "\n".join(
+                [
+                    "_OBS_Rec :: struct { data: []u8, ptr: ^u8, tag: u32 }",
+                    "",
+                    "@(rodata, private=\"file\")",
+                    "_obs_a := [8]u8{10, 20, 30, 40, 50, 60, 70, 80}",
+                    "",
+                    "@(rodata, private=\"file\")",
+                    "_obs_b := [6]u8{3, 5, 7, 11, 13, 17}",
+                    "",
+                    "@(rodata, private=\"file\")",
+                    "_obs_tbl := [2][3][]u8{",
+                    "\t{_obs_a[:], _obs_a[2:6], nil},",
+                    "\t{_obs_b[:], _obs_b[:3], _obs_a[4:]},",
+                    "}",
+                    "",
+                    "@(rodata, private=\"file\")",
+                    "_obs_rec := _OBS_Rec{",
+                    "\tdata = _obs_a[1:],",
+                    "\tptr  = &_obs_a[3],",
+                    "\ttag  = 42,",
+                    "}",
+                    "",
+                    "_obs_sum_assume :: proc(src: []u8, w: int) -> int {",
+                    "\tintrinsics.assume(w >= 0)",
+                    "\tintrinsics.assume(len(src) >= w + 3)",
+                    "\tacc := 0",
+                    "\tfor x in 0 ..< w {",
+                    "\t\tacc += int(src[x]) + int(src[x + 3])",
+                    "\t}",
+                    "\treturn acc",
+                    "}",
+                    "",
+                    "_obs_loop_bce :: proc(src: []u8, base, n: int) -> int {",
+                    "\tacc := 0",
+                    "\tfor i in 1 ..< n {",
+                    "\t\tacc += int(src[i - 1]) + int(src[base + i + 1])",
+                    "\t}",
+                    "\treturn acc",
+                    "}",
+                    "",
+                    "_obs_loop_inclusive_break :: proc(src: []int, last, lim: int) -> int {",
+                    "\tacc := 0",
+                    "\tfor i in 0 ..= last {",
+                    "\t\tacc += src[i]",
+                    "\t}",
+                    "\tfor i in 0 ..< lim {",
+                    "\t\tif i == 2 { break }",
+                    "\t\tacc += src[i]",
+                    "\t}",
+                    "\treturn acc",
+                    "}",
+                    "",
+                    "_obs_no_vec :: proc(cdf: []u16, split, n: int, rate: u32) -> int {",
+                    "\ti := 0",
+                    "\t#no_vectorize for ; i < split; i += 1 {",
+                    "\t\tcdf[i] += u16((32768 - u32(cdf[i])) >> rate)",
+                    "\t}",
+                    "\t#no_vectorize for ; i < n; i += 1 {",
+                    "\t\tcdf[i] -= u16(u32(cdf[i]) >> rate)",
+                    "\t}",
+                    "\tacc := 0",
+                    "\t#no_vectorize {",
+                    "\t\tfor v, idx in cdf {",
+                    "\t\t\tacc += int(v) + idx",
+                    "\t\t}",
+                    "\t}",
+                    "\treturn acc",
+                    "}",
+                    "",
+                    "_obs_simd_widen_narrow :: proc(a, b: int) -> int {",
+                    "\tx := i16((a & 0x3ff) - 200)",
+                    "\ty := i16((b & 0x3ff) - 100)",
+                    "\ts16 := #simd[8]i16{x, -1, 0, 127, 128, 255, y, 1000}",
+                    "\tu8_sat := simd.saturating_cast(#simd[8]u8, s16)",
+                    "\ti8_sat := simd.saturating_cast(#simd[8]i8, s16)",
+                    "\tlo := #simd[4]i32{-10, i32(a & 0x7fff), 30000, 70000}",
+                    "\thi := #simd[4]i32{1, i32(b & 0x7fff), 65536, -5}",
+                    "\tn16 := simd.narrow_saturating(#simd[8]u16, lo, hi)",
+                    "\twlo := simd.widen_lo(#simd[4]i32, s16)",
+                    "\twhi := simd.widen_hi(#simd[4]i32, s16)",
+                    "\tua := #simd[4]u8{u8(a & 0xff), 100, 255, 0}",
+                    "\tub := #simd[4]u8{u8(b & 0xff), 200, 2, 255}",
+                    "\twm := simd.widening_mul(#simd[4]u16, ua, ub)",
+                    "\twa := simd.widening_add(#simd[4]u16, ua, ub)",
+                    "\tws := simd.widening_sub(#simd[4]i16, ua, ub)",
+                    "\treturn int(simd.reduce_add_ordered(u8_sat)) + int(simd.reduce_add_ordered(i8_sat)) +",
+                    "\t       int(simd.reduce_add_ordered(n16)) + int(simd.reduce_add_ordered(wlo + whi)) +",
+                    "\t       int(simd.reduce_add_ordered(wm + wa)) + int(simd.reduce_add_ordered(ws))",
+                    "}",
+                    "",
+                    "_obs_slice_compound :: proc(dst, src: []i32, k: i32) -> int {",
+                    "\td := dst",
+                    "\td += 1",
+                    "\td *= 2",
+                    "\td += k",
+                    "\td += src",
+                    "\tacc := 0",
+                    "\tfor v in d { acc += int(v) }",
+                    "\treturn acc",
+                    "}",
+                ]
+            )
+        )
+
+    if Feature.EXOTIC_ABI in ctx.enabled:
+        ctx.program.imports.add("base:intrinsics")
+        ctx.program.decls.append(
+            "\n".join(
+                [
+                    "_EA_Align32 :: struct #align(32) { x: u64, y: u64, z: u64, w: u64 }",
+                    "_EA_Raw :: struct #raw_union { u: u64, f: f64, lo: [2]u32 }",
+                    "_EA_Packed :: struct #packed { tag: u8, val: u32, wide: u64 }",
+                    "_EA_Flag :: enum u8 { A, B, C, D, E, F, G, H }",
+                    "_EA_Set :: bit_set[_EA_Flag; [4]u64]",
+                    "_EA_Small_Set :: bit_set[_EA_Flag; u64]",
+                    "_EA_Eq_Struct :: struct { a: u8, b: i64, c: bool }",
+                    "_EA_Eq_Union :: union { int, bool, _EA_Eq_Struct }",
+                    "_EA_Eq_NoNil :: union #no_nil { i32, _EA_Eq_Struct }",
+                    "",
+                    "_EA_NEG_I128 :: -i128(0x123456789abcdef0_1122334455667788)",
+                    "",
+                    "_ea_make_align32 :: #force_no_inline proc(a, b: int) -> _EA_Align32 {",
+                    "\tlocal: _EA_Align32",
+                    "\tlocal.x = u64(a) + 1",
+                    "\tlocal.y = u64(b) + 2",
+                    "\tlocal.z = local.x ~ local.y",
+                    "\tlocal.w = local.x + local.y",
+                    "\treturn local",
+                    "}",
+                    "",
+                    "_ea_read_by_ptr :: #force_no_inline proc(#by_ptr v: _EA_Align32, k: int) -> int {",
+                    "\treturn int(v.x + v.y + v.z + v.w) + k",
+                    "}",
+                    "",
+                    "_ea_ret_f16 :: #force_no_inline proc(x: f16) -> f16 {",
+                    "\treturn x",
+                    "}",
+                    "",
+                    "_ea_i128_ops :: #force_no_inline proc(a, b: int) -> int {",
+                    "\tsh := uint((a & 15) + 1)",
+                    "\tn: i128 = _EA_NEG_I128 + i128(a)",
+                    "\td: i128 = i128(((b & 0xff) | 1) * 7)",
+                    "\tq := n / d",
+                    "\tr := n % d",
+                    "\tu: u128 = (u128(a & 0xff) << sh) | u128(0xfedcba9876543210)",
+                    "\tud: u128 = u128((b & 0x3f) | 3)",
+                    "\tuq := u / ud",
+                    "\tur := u % ud",
+                    "\treturn int(q & 0xffff) + int(r & 0xffff) + int(uq & 0xffff) + int(ur & 0xffff)",
+                    "}",
+                    "",
+                    "_ea_atomic_ops :: #force_no_inline proc(af: ^f32, ad: ^f64, ap: ^_EA_Small_Set, a, b: int) -> int {",
+                    "\tintrinsics.atomic_store(af, f32(b & 0x3f))",
+                    "\told_f, ok_f := intrinsics.atomic_compare_exchange_strong(af, f32(b & 0x3f), f32(2.5))",
+                    "\tad^ = f64(intrinsics.atomic_load(af))",
+                    "\t_ = intrinsics.atomic_exchange(ad, ad^ + 3.0)",
+                    "\tcur_p := intrinsics.atomic_load(ap)",
+                    "\told_p, ok_p := intrinsics.atomic_compare_exchange_strong(ap, cur_p, _EA_Small_Set{.B, .D})",
+                    "\treturn int(old_f) + int(ok_f) + int(intrinsics.atomic_load(ad)) + card(old_p) + card(ap^) + int(ok_p)",
+                    "}",
+                    "",
+                    "_ea_scalars :: #force_no_inline proc(a, b: int) -> int {",
+                    "\th1 := f16((a & 0x1f) + 1)",
+                    "\th2 := _ea_ret_f16(h1 + f16(0.5))",
+                    "\tc1 := complex64(complex(f32(a & 0xf), f32(b & 0xf)))",
+                    "\tc2 := complex64(complex(f32(2), f32(-1)))",
+                    "\tc3 := c1 * c2 + c1",
+                    "\ts1: string16 = \"abCD\"",
+                    "\ts2: string16 = \"abCD\"",
+                    "\ts3: string16 = \"abXY\"",
+                    "\teq := int(s1 == s2) + int(s1 != s3)",
+                    "\treturn int(h2 * 2) + int(real(c3)) + int(imag(c3)) + len(s1) + int(s1[2]) + eq",
+                    "}",
+                ]
+            )
+        )
+
+    if Feature.ITER_ALLOCA in ctx.enabled:
+        ctx.program.imports.add("base:intrinsics")
+        ctx.program.decls.append(
+            "\n".join(
+                [
+                    "_IA_Iter :: struct { cur, end, step: int }",
+                    "_ia_log: int",
+                    "",
+                    "_ia_next :: proc(it: ^_IA_Iter) -> (val: int, ok: bool) {",
+                    "\tif it.cur >= it.end { return 0, false }",
+                    "\tval = it.cur",
+                    "\tit.cur += it.step",
+                    "\treturn val, true",
+                    "}",
+                    "",
+                    "_ia_next_idx :: proc(it: ^_IA_Iter) -> (val: int, idx: int, ok: bool) {",
+                    "\tif it.cur >= it.end { return 0, 0, false }",
+                    "\tval = it.cur * 3 + 1",
+                    "\tidx = it.cur",
+                    "\tit.cur += it.step",
+                    "\treturn val, idx, true",
+                    "}",
+                    "",
+                    "_ia_def_none_end :: proc() { _ia_log = _ia_log * 3 + 5 }",
+                    "@(deferred_none=_ia_def_none_end)",
+                    "_ia_def_none_begin :: proc(x: int) { _ia_log += x + 1 }",
+                    "",
+                    "_ia_def_out_end :: proc(res: int) { _ia_log += res * 2 }",
+                    "@(deferred_out=_ia_def_out_end)",
+                    "_ia_def_out_begin :: proc(x: int) -> int { _ia_log += 3; return x + 7 }",
+                    "",
+                    "_ia_def_in_ptr_end :: proc(p: ^^int, k: ^int) { p^^ += k^ + 11 }",
+                    "@(deferred_in_by_ptr=_ia_def_in_ptr_end)",
+                    "_ia_def_in_ptr_begin :: proc(p: ^int, k: int) { p^ += k }",
+                    "",
+                    "_ia_def_in_out_ptr_end :: proc(p: ^^int, k: ^int, res: ^int) { p^^ += k^ + res^ }",
+                    "@(deferred_in_out_by_ptr=_ia_def_in_out_ptr_end)",
+                    "_ia_def_in_out_ptr_begin :: proc(p: ^int, k: int) -> int { return p^ + k + 5 }",
+                    "",
+                    "_IA_Vec :: struct { x, y: i32 }",
+                    "_IA_Meta :: struct { tag: i32, flags: u32 }",
+                    "_IA_Split :: struct { #soa_split pos: _IA_Vec, using meta: _IA_Meta }",
+                    "",
+                    "@(disabled=true)",
+                    "_ia_disabled_add :: proc(p: ^int) { p^ += 99 }",
+                    "",
+                    "@(disabled=false)",
+                    "_ia_enabled_add :: proc(p: ^int) { p^ += 1 }",
+                    "",
+                    "_ia_alloca_sum :: #force_no_inline proc(n, seed: int) -> int {",
+                    "\tacc := 0",
+                    "\tfor i in 0 ..< n {",
+                    "\t\tsz := (i + 1) * 16",
+                    "\t\tbuf := intrinsics.alloca(sz, 16)",
+                    "\t\tbuf[0] = u8((seed + i) & 0xff)",
+                    "\t\tbuf[sz - 1] = u8((seed * 3 + i) & 0xff)",
+                    "\t\t{",
+                    "\t\t\tinner_buf := intrinsics.alloca(8, 8)",
+                    "\t\t\tinner_buf[0] = buf[0] + buf[sz - 1]",
+                    "\t\t\tacc += int(inner_buf[0])",
+                    "\t\t}",
+                    "\t\tacc += int(buf[0]) + int(buf[sz - 1])",
+                    "\t}",
+                    "\treturn acc",
+                    "}",
+                ]
+            )
+        )
+
     # Seed one simple global and one Pair struct for core.
     ctx.program.decls.append("Pair :: struct { a: int, b: int }")
     ctx.program.decls.append("_g_acc: int = 3")
@@ -1352,6 +1603,185 @@ def _gen_matrix_ops_stmt(ctx: GenCtx, scope: Scope, indent: int) -> list[str]:
     ]
 
 
+def _gen_opt_bce_simd_stmt(ctx: GenCtx, scope: Scope, indent: int) -> list[str]:
+    pad = "\t" * indent
+    e1 = gen_int_expr(ctx, scope)
+    e2 = gen_int_expr(ctx, scope)
+    variant = ctx.rng.choice(("rodata_slice", "assume_bce", "no_vectorize", "simd_widen_narrow", "slice_compound"))
+
+    if variant == "rodata_slice":
+        return [
+            f"{pad}if _obs_tbl[0][2] == nil {{",
+            f"{pad}\t_mix(len(_obs_tbl[0][0]) + int(_obs_tbl[0][0][0]) + int(_obs_tbl[0][1][1]) +",
+            f"{pad}\t     int(_obs_tbl[1][0][2]) + int(_obs_tbl[1][2][0]) + int(_obs_rec.data[0]) +",
+            f"{pad}\t     int(_obs_rec.ptr^) + int(_obs_rec.tag))",
+            f"{pad}}}",
+        ]
+    if variant == "assume_bce":
+        buf = ctx.fresh("obuf")
+        iarr = ctx.fresh("oiarr")
+        n = ctx.fresh("on")
+        return [
+            f"{pad}{buf} := [12]u8{{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12}}",
+            f"{pad}{buf}[0] = u8(({e1}) & 0xff)",
+            f"{pad}{iarr} := [5]int{{1, 2, 3, 4, ({e2}) & 0xff}}",
+            f"{pad}{n} := 4",
+            f"{pad}_mix(_obs_sum_assume({buf}[:], {n}) + _obs_loop_bce({buf}[:], 3, 5) + _obs_loop_inclusive_break({iarr}[:], 4, 10))",
+        ]
+    if variant == "no_vectorize":
+        cdf = ctx.fresh("ocdf")
+        rate = ctx.fresh("orate")
+        return [
+            f"{pad}{cdf} := [8]u16{{1000, 2000, 3000, 4000, 5000, 6000, 7000, u16(({e1}) & 0x7fff)}}",
+            f"{pad}{rate} := u32(({e2}) & 3) + 1",
+            f"{pad}_mix(_obs_no_vec({cdf}[:], 3, 7, {rate}))",
+        ]
+    if variant == "simd_widen_narrow":
+        return [f"{pad}_mix(_obs_simd_widen_narrow({e1}, {e2}))"]
+    da = ctx.fresh("osda")
+    sa = ctx.fresh("ossa")
+    return [
+        f"{pad}{da} := [4]i32{{i32(({e1}) & 0xff), 2, 3, i32(({e2}) & 0xff)}}",
+        f"{pad}{sa} := [4]i32{{5, -2, 7, 1}}",
+        f"{pad}_mix(_obs_slice_compound({da}[:], {sa}[:], i32(({e1}) & 0x1f)))",
+    ]
+
+
+def _gen_exotic_abi_stmt(ctx: GenCtx, scope: Scope, indent: int) -> list[str]:
+    pad = "\t" * indent
+    e1 = gen_int_expr(ctx, scope)
+    e2 = gen_int_expr(ctx, scope)
+    variant = ctx.rng.choice(
+        ("i128_u128", "f16_c64_s16", "align32_by_ptr", "raw_packed", "bit_set_ptr_in", "atomic_float_agg", "eq_struct_union")
+    )
+
+    if variant == "i128_u128":
+        return [f"{pad}_mix(_ea_i128_ops({e1}, {e2}))"]
+    if variant == "f16_c64_s16":
+        return [f"{pad}_mix(_ea_scalars({e1}, {e2}))"]
+    if variant == "align32_by_ptr":
+        v = ctx.fresh("eav")
+        return [
+            f"{pad}{v} := _ea_make_align32({e1}, {e2})",
+            f"{pad}_mix(_ea_read_by_ptr({v}, ({e1}) & 0xf))",
+        ]
+    if variant == "raw_packed":
+        ru = ctx.fresh("earu")
+        pk = ctx.fresh("eapk")
+        return [
+            f"{pad}{ru}: _EA_Raw",
+            f"{pad}{ru}.lo = [2]u32{{u32(({e1}) & 0xffff), u32(({e2}) & 0xffff)}}",
+            f"{pad}{pk} := _EA_Packed{{tag = u8(({e1}) & 0xff), val = u32(({e2}) & 0xffff), wide = {ru}.u}}",
+            f"{pad}_mix(int({pk}.tag) + int({pk}.val) + int({pk}.wide & 0xffff))",
+        ]
+    if variant == "bit_set_ptr_in":
+        s1 = ctx.fresh("eas1")
+        s2 = ctx.fresh("eas2")
+        p1 = ctx.fresh("eap1")
+        k = ctx.fresh("eak")
+        return [
+            f"{pad}{s1} := _EA_Set{{.A, .C, .E}}",
+            f"{pad}{s2} := _EA_Set{{.C, .E}}",
+            f"{pad}{p1} := &{s1}",
+            f"{pad}{k} := _EA_Flag((({e1}) & 7))",
+            f"{pad}_mix(int(.A in {p1}) + int(.B not_in {p1}) + int({k} in {p1}) + int({s2} <= {s1}) + card({s1} | _EA_Set{{.G}}))",
+        ]
+    if variant == "atomic_float_agg":
+        af = ctx.fresh("eaaf")
+        ad = ctx.fresh("eaad")
+        ap = ctx.fresh("eaap")
+        return [
+            f"{pad}{af}: f32 = f32(({e1}) & 0x3f)",
+            f"{pad}{ad}: f64 = 0",
+            f"{pad}{ap} := _EA_Small_Set{{.A, .C}}",
+            f"{pad}_mix(_ea_atomic_ops(&{af}, &{ad}, &{ap}, {e1}, {e2}))",
+        ]
+    es1 = ctx.fresh("eaes1")
+    es2 = ctx.fresh("eaes2")
+    eu1 = ctx.fresh("eaeu1")
+    eu2 = ctx.fresh("eaeu2")
+    eu3 = ctx.fresh("eaeu3")
+    en1 = ctx.fresh("eaen1")
+    en2 = ctx.fresh("eaen2")
+    return [
+        f"{pad}{es1} := _EA_Eq_Struct{{a = u8(({e1}) & 0xff), b = i64({e2}), c = true}}",
+        f"{pad}{es2} := _EA_Eq_Struct{{a = u8(({e1}) & 0xff), b = i64({e2}), c = true}}",
+        f"{pad}{eu1}: _EA_Eq_Union = {es1}",
+        f"{pad}{eu2}: _EA_Eq_Union = {es2}",
+        f"{pad}{eu3}: _EA_Eq_Union = nil",
+        f"{pad}{en1}: _EA_Eq_NoNil = {es1}",
+        f"{pad}{en2}: _EA_Eq_NoNil = i32(({e1}) & 0xff)",
+        f"{pad}_mix(int({es1} == {es2}) + int({eu1} == {eu2}) + int({eu1} != {eu3}) + int({eu3} == nil) + int({en1} != {en2}))",
+    ]
+
+
+def _gen_iter_alloca_stmt(ctx: GenCtx, scope: Scope, indent: int) -> list[str]:
+    pad = "\t" * indent
+    e1 = gen_int_expr(ctx, scope)
+    e2 = gen_int_expr(ctx, scope)
+    variant = ctx.rng.choice(("iter_range", "unroll_for", "dyn_alloca", "deferred_forms", "soa_split_using", "disabled_trigger"))
+
+    if variant == "iter_range":
+        it1 = ctx.fresh("it")
+        it2 = ctx.fresh("itx")
+        v = ctx.fresh("iv")
+        vi = ctx.fresh("ivi")
+        return [
+            f"{pad}{it1} := _IA_Iter{{cur = 0, end = 5, step = 1}}",
+            f"{pad}for {v} in _ia_next(&{it1}) {{ _mix({v}) }}",
+            f"{pad}{it2} := _IA_Iter{{cur = 0, end = 6, step = 2}}",
+            f"{pad}for {v}, {vi} in _ia_next_idx(&{it2}) {{ _mix({v} + {vi} + ({e1})) }}",
+        ]
+    if variant == "unroll_for":
+        arr = ctx.fresh("uarr")
+        v = ctx.fresh("uv")
+        i = ctx.fresh("ui")
+        return [
+            f"{pad}{arr} := [5]int{{{e1}, {e2}, 3, 7, 11}}",
+            f"{pad}#unroll(2, tail=.Unrolled) for {v}, {i} in {arr} {{",
+            f"{pad}\t_mix({v} + {i})",
+            f"{pad}}}",
+            f"{pad}#unroll(2, tail=.Loop) for {i} in 0 ..< 5 {{",
+            f"{pad}\t_mix({arr}[{i}])",
+            f"{pad}}}",
+        ]
+    if variant == "dyn_alloca":
+        return [f"{pad}_mix(_ia_alloca_sum((({e1}) & 3) + 1, {e2}))"]
+    if variant == "deferred_forms":
+        p = ctx.fresh("iap")
+        r = ctx.fresh("iar")
+        return [
+            f"{pad}{p} := {e1}",
+            f"{pad}{{",
+            f"{pad}\t_ia_def_none_begin({e1})",
+            f"{pad}\t{r} := _ia_def_out_begin({e2})",
+            f"{pad}\t_ia_def_in_ptr_begin(&{p}, ({e1}) & 0x1f)",
+            f"{pad}\t_ = _ia_def_in_out_ptr_begin(&{p}, ({e2}) & 0x1f)",
+            f"{pad}\t_mix({r})",
+            f"{pad}}}",
+            f"{pad}_mix({p} + _ia_log)",
+        ]
+    if variant == "soa_split_using":
+        sd = ctx.fresh("iasd")
+        return [
+            f"{pad}{sd}: #soa[3]_IA_Split",
+            f"{pad}{sd}[0] = _IA_Split{{pos = _IA_Vec{{x = i32(({e1}) & 0xff), y = 2}}, meta = _IA_Meta{{tag = 5, flags = 1}}}}",
+            f"{pad}{sd}[1] = _IA_Split{{pos = _IA_Vec{{x = 3, y = i32(({e2}) & 0xff)}}, meta = _IA_Meta{{tag = 7, flags = 2}}}}",
+            f"{pad}{sd}.pos.x[2] = 9",
+            f"{pad}_mix(int({sd}.pos.x[0] + {sd}.pos.y[1] + {sd}.pos.x[2] + {sd}[0].tag) + int({sd}[1].meta.flags))",
+        ]
+    dv = ctx.fresh("iadv")
+    return [
+        f"{pad}#assert(true, #trigger_location)",
+        f"{pad}#assert(true, \"ok\", #trigger_location)",
+        f"{pad}when false {{ #panic(\"never\", #trigger_location) }}",
+        f"{pad}{dv} := ({e1}) & 0xff",
+        f"{pad}_ia_disabled_add(&{dv})",
+        f"{pad}_ia_enabled_add(&{dv})",
+        f"{pad}_mix({dv} + int(rawptr(_ia_disabled_add) != nil))",
+    ]
+
+
 def _maybe_inject_sabotage(ctx: GenCtx, scope: Scope, indent: int) -> list[str] | None:
     if ctx.sabotage_done or ctx.sabotage_target is None:
         return None
@@ -1652,6 +2082,75 @@ def _maybe_inject_sabotage(ctx: GenCtx, scope: Scope, indent: int) -> list[str] 
             f"{pad}_ = {m1} * {m2}",
         ]
 
+    if target == Feature.OPT_BCE_SIMD:
+        ctx.sabotage_done = True
+        ctx.program.expected = Expected.ERROR
+        choice = ctx.rng.choice(("assume_non_bool", "rodata_non_const", "slice_compound_bad_rhs"))
+        ctx.program.sabotage_kind = f"opt_bce_simd:{choice}"
+        if choice == "assume_non_bool":
+            ctx.program.expected_substr = "Expected a boolean expression to 'assume'"
+            return [f"{pad}intrinsics.assume(1)"]
+        if choice == "rodata_non_const":
+            ctx.program.expected_substr = "Variables declared with @(rodata) must have constant initialization"
+            ctx.program.decls.append(
+                "\n".join(
+                    [
+                        "_obs_rt_seed: int = 7",
+                        "@(rodata)",
+                        "_obs_bad_ro: int = _obs_rt_seed",
+                    ]
+                )
+            )
+            return [f"{pad}_mix(_obs_bad_ro)"]
+        ctx.program.expected_substr = "requires RHS assignable to"
+        arr = ctx.fresh("obsbad")
+        return [
+            f"{pad}{arr} := [2]i32{{1, 2}}",
+            f"{pad}{arr}[:] += \"bad\"",
+        ]
+
+    if target == Feature.EXOTIC_ABI:
+        ctx.sabotage_done = True
+        ctx.program.expected = Expected.ERROR
+        choice = ctx.rng.choice(("raw_union_eq", "bit_set_mismatch"))
+        ctx.program.sabotage_kind = f"exotic_abi:{choice}"
+        if choice == "raw_union_eq":
+            ctx.program.expected_substr = "is not simply comparable"
+            r1 = ctx.fresh("earb1")
+            r2 = ctx.fresh("earb2")
+            return [
+                f"{pad}{r1}: _EA_Raw",
+                f"{pad}{r2}: _EA_Raw",
+                f"{pad}_mix(int({r1} == {r2}))",
+            ]
+        ctx.program.expected_substr = "Cannot convert untyped value '1' to '_EA_Flag'"
+        s1 = ctx.fresh("easb1")
+        return [
+            f"{pad}{s1} := _EA_Set{{.A}}",
+            f"{pad}_mix(int(1 in {s1}))",
+        ]
+
+    if target == Feature.ITER_ALLOCA:
+        ctx.sabotage_done = True
+        ctx.program.expected = Expected.ERROR
+        choice = ctx.rng.choice(("trigger_location_outside", "deferred_none_params"))
+        ctx.program.sabotage_kind = f"iter_alloca:{choice}"
+        if choice == "trigger_location_outside":
+            ctx.program.expected_substr = "#trigger_location may only be used as an argument to '#assert' or '#panic'"
+            loc = ctx.fresh("ialoc")
+            return [f"{pad}{loc} := #trigger_location", f"{pad}_ = {loc}"]
+        ctx.program.expected_substr = "must have no input parameters"
+        ctx.program.decls.append(
+            "\n".join(
+                [
+                    "_ia_bad_none_end :: proc(x: int) { _ = x }",
+                    "@(deferred_none=_ia_bad_none_end)",
+                    "_ia_bad_none_begin :: proc() {}",
+                ]
+            )
+        )
+        return [f"{pad}_ia_bad_none_begin()"]
+
     return None
 
 
@@ -1705,6 +2204,12 @@ def gen_block(ctx: GenCtx, scope: Scope, stmts_budget: int, indent: int = 1) -> 
             lines.extend(_gen_array_prog_stmt(ctx, scope, indent))
         elif chosen == Feature.MATRIX_OPS:
             lines.extend(_gen_matrix_ops_stmt(ctx, scope, indent))
+        elif chosen == Feature.OPT_BCE_SIMD:
+            lines.extend(_gen_opt_bce_simd_stmt(ctx, scope, indent))
+        elif chosen == Feature.EXOTIC_ABI:
+            lines.extend(_gen_exotic_abi_stmt(ctx, scope, indent))
+        elif chosen == Feature.ITER_ALLOCA:
+            lines.extend(_gen_iter_alloca_stmt(ctx, scope, indent))
     return lines
 
 
@@ -1728,6 +2233,9 @@ def _sabotage_candidates(features: Feature) -> list[Feature]:
         Feature.WHERE_SIMD,
         Feature.ARRAY_PROG,
         Feature.MATRIX_OPS,
+        Feature.OPT_BCE_SIMD,
+        Feature.EXOTIC_ABI,
+        Feature.ITER_ALLOCA,
     )
     return [f for f in supported if f in features]
 

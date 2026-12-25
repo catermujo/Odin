@@ -145,7 +145,7 @@ def build_parser() -> argparse.ArgumentParser:
             "Comma-separated features: core,lambda,with,no_copy,escape,guarded_by,"
             "downcast,optional_ok,soa,parapoly,when_tags,bit_field,or_return,"
             "union_switch,using_distinct,proc_group,defer_cf,where_simd,"
-            "array_prog,matrix_ops,all."
+            "array_prog,matrix_ops,opt_bce_simd,exotic_abi,iter_alloca,all."
         ),
     )
     parser.add_argument(
