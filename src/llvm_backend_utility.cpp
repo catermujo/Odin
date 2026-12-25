@@ -298,10 +298,17 @@ gb_internal lbValue lb_emit_min_max(lbProcedure *p, Type *t, lbValue x, lbValue 
 		LLVMValueRef args[2] = {x.value, y.value};
 		LLVMTypeRef types[1] = {lb_type(p->module, t)};
 
+#if LLVM_VERSION_MAJOR >= 20
+		// NOTE(bill): IEEE 754-2019 minimumNumber/maximumNumber selects the non-NaN operand
+		// and orders -0.0 < +0.0. Also avoids an LLVM 22 LoopVectorizePass bug where mixed-width
+		// llvm.minnum/llvm.maxnum reductions in the same loop emit a mismatched-type fcmp uno.
+		char const *intrinsic_name = want_min ? "llvm.minimumnum" : "llvm.maximumnum";
+#else
 		// NOTE(bill): If either operand is a NaN, returns NaN. Otherwise returns the selected argument.
 		// -0.0 is considered to be less than +0.0 for this intrinsic.
 		// These semantics are specified by IEEE 754-2008.
 		char const *intrinsic_name = want_min ? "llvm.minnum" : "llvm.maxnum";
+#endif
 		LLVMValueRef v = lb_call_intrinsic(p, intrinsic_name, args, gb_count_of(args), types, gb_count_of(types));
 		return {v, t};
 	}
