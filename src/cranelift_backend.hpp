@@ -194,6 +194,8 @@ struct cbProcedure {
 	Array<Entity *>      inline_stack;
 	isize                scope_depth;
 	i32                  no_bounds_check_depth;
+	bool                 downcast_assert;
+	TokenPos             curr_pos;
 	isize                inlined_stmts;
 	bool                 in_global_init;
 	TokenPos             branch_location_pos;
