@@ -831,9 +831,15 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 			u32 vcl = cb_scalar_cl_type(vt);
 			if (vcl == CL_VOID) vcl = CL_I64;
 			bool is_sig = cb_is_signed_type(vt);
+			bool reread_hi = (!reverse && rexpr->BinaryExpr.right->tav.mode != Addressing_Constant);
+			bool has_tail_check = (stmt->RangeStmt.unroll_args.count > 0 && unroll_n > 1 && unroll_tail == OdinUnrollTail_None);
 			ClValue lo = cb_as_scalar(p, cb_emit_convert(p, cb_emit_expr(p, rexpr->BinaryExpr.left, vt), vt));
-			ClValue hi = cb_as_scalar(p, cb_emit_convert(p, cb_emit_expr(p, rexpr->BinaryExpr.right, vt), vt));
-			if (stmt->RangeStmt.unroll_args.count > 0 && unroll_n > 1 && unroll_tail == OdinUnrollTail_None) {
+			ClValue hi = 0;
+			bool hi_prefetched = (!reread_hi || has_tail_check);
+			if (hi_prefetched) {
+				hi = cb_as_scalar(p, cb_emit_convert(p, cb_emit_expr(p, rexpr->BinaryExpr.right, vt), vt));
+			}
+			if (has_tail_check) {
 				ClValue lo64 = cb_coerce_int(p, lo, vcl, CL_I64, is_sig);
 				ClValue hi64 = cb_coerce_int(p, hi, vcl, CL_I64, is_sig);
 				ClValue diff = cl_isub(p->b, hi64, lo64);
@@ -848,7 +854,9 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 			cl_def_var(p->b, iv, reverse ? (inclusive ? hi : cl_isub(p->b, hi, cl_iconst(p->b, vcl, 1))) : lo);
 			ClVar done_v = cl_declare_var(p->b, CL_I8);
 			cl_def_var(p->b, done_v, cl_iconst(p->b, CL_I8, 0));
-			if (inclusive) {
+			ClVar bound_v = cl_declare_var(p->b, vcl);
+			cl_def_var(p->b, bound_v, hi_prefetched ? hi : cl_iconst(p->b, vcl, 0));
+			if (inclusive && !reread_hi) {
 				// Guard empty inclusive range (lo > hi) while allowing full-width wraparound (e.g. u8(0)..=255).
 				ClValue empty_inc = cl_icmp(p->b, is_sig ? CL_ICC_SGT : CL_ICC_UGT, lo, hi);
 				cl_def_var(p->b, done_v, empty_inc);
@@ -863,7 +871,32 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 			cb_start_block(p, cond_blk);
 			ClValue cur = cl_use_var(p->b, iv);
 			ClValue cmp = 0;
-			if (inclusive) {
+			if (reread_hi) {
+				ClValue bound = 0;
+				if (has_tail_check) {
+					// Reuse the prefetched initial bound on iteration 0 so side-effecting bounds match plain loops.
+					ClBlock fetch_blk = cl_block_new(p->b);
+					ClBlock have_blk = cl_block_new(p->b);
+					ClValue is_first = cl_icmp(p->b, CL_ICC_EQ, cl_use_var(p->b, cnt), cl_iconst(p->b, CL_I64, 0));
+					cb_emit_brif(p, is_first, have_blk, fetch_blk);
+					cb_start_block(p, fetch_blk);
+					ClValue nb = cb_as_scalar(p, cb_emit_convert(p, cb_emit_expr(p, rexpr->BinaryExpr.right, vt), vt));
+					cl_def_var(p->b, bound_v, nb);
+					cb_emit_jump(p, have_blk);
+					cb_start_block(p, have_blk);
+					bound = cl_use_var(p->b, bound_v);
+				} else {
+					bound = cb_as_scalar(p, cb_emit_convert(p, cb_emit_expr(p, rexpr->BinaryExpr.right, vt), vt));
+					cl_def_var(p->b, bound_v, bound);
+				}
+				if (inclusive) {
+					ClValue not_done = cl_icmp(p->b, CL_ICC_EQ, cl_use_var(p->b, done_v), cl_iconst(p->b, CL_I8, 0));
+					ClValue in_range = cl_icmp(p->b, is_sig ? CL_ICC_SLE : CL_ICC_ULE, cur, bound);
+					cmp = cl_band(p->b, not_done, in_range);
+				} else {
+					cmp = cl_icmp(p->b, is_sig ? CL_ICC_SLT : CL_ICC_ULT, cur, bound);
+				}
+			} else if (inclusive) {
 				cmp = cl_icmp(p->b, CL_ICC_EQ, cl_use_var(p->b, done_v), cl_iconst(p->b, CL_I8, 0));
 			} else {
 				u32 cc = reverse ? (is_sig ? CL_ICC_SGE : CL_ICC_UGE) : (is_sig ? CL_ICC_SLT : CL_ICC_ULT);
@@ -880,7 +913,8 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 
 			cb_start_block(p, step_blk);
 			if (inclusive) {
-				ClValue at_end = cl_icmp(p->b, CL_ICC_EQ, cur, reverse ? lo : hi);
+				ClValue end_v = reread_hi ? cl_use_var(p->b, bound_v) : (reverse ? lo : hi);
+				ClValue at_end = cl_icmp(p->b, CL_ICC_EQ, cur, end_v);
 				cl_def_var(p->b, done_v, at_end);
 			}
 			ClValue next_i = reverse ? cl_isub(p->b, cur, cl_iconst(p->b, vcl, 1)) : cl_iadd(p->b, cur, cl_iconst(p->b, vcl, 1));
@@ -903,6 +937,7 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 				p->loops[p->loops.count - 1].continue_block = iter_next;
 				if (v0_loc != nullptr) cb_store_addr(p, cb_local_to_addr(p, v0_loc), cb_emit_const_value(p, field->Constant.value, et));
 				if (v1_loc != nullptr) cb_store_addr(p, cb_local_to_addr(p, v1_loc), cb_scalar_value(cl_iconst(p->b, CL_I64, fi), t_int));
+				emit_store_lane(cl_iconst(p->b, CL_I64, i));
 				cb_emit_stmt(p, stmt->RangeStmt.body);
 				if (!p->block_terminated) cb_emit_jump(p, iter_next);
 				cb_start_block(p, iter_next);
@@ -1177,8 +1212,7 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 				cb_emit_stmt(p, stmt->RangeStmt.body);
 				if (!p->block_terminated) cb_emit_jump(p, cond_blk);
 			} else if (bt != nullptr && bt->kind == Type_Struct && bt->Struct.soa_kind != StructSoa_None) {
-				Type *elem_t = base_type(bt->Struct.soa_elem);
-				isize nf = elem_t->kind == Type_Struct ? elem_t->Struct.fields.count : elem_t->Array.count;
+				isize nf = soa_field_count(bt);
 				ClValue sp = rexpr_is_ptr ? cb_as_scalar(p, cb_emit_expr(p, rexpr)) : cb_addr_to_ptr(p, cb_emit_addr(p, rexpr));
 				ClValue count_val = (bt->Struct.soa_kind == StructSoa_Fixed)
 					? cl_iconst(p->b, CL_I64, bt->Struct.soa_count)
@@ -1359,14 +1393,30 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 			ClValue count_val = cl_iconst(p->b, CL_I64, 0);
 			Type *elem_t = t_u8;
 			i64 enum_idx_offset = 0;
+			cbAddr soa_arr_addr = {};
+			bool is_soa_split_arr = false;
 			if (bt != nullptr && bt->kind == Type_Array) {
 				elem_t = bt->Array.elem;
-				ClValue ap = rexpr_is_ptr ? cb_as_scalar(p, cb_emit_expr(p, rexpr)) : cb_addr_to_ptr(p, cb_emit_addr(p, rexpr));
 				count_val = cl_iconst(p->b, CL_I64, bt->Array.count);
-				i64 asz = gb_max(1, type_size_of(bt)), aal = gb_max(1, type_align_of(bt));
-				ClValue zptr = cb_alloc_temp_ptr(p, asz, aal);
-				cb_emit_memset_zero(p, zptr, asz, aal);
-				data_ptr = cl_select(p->b, cl_icmp(p->b, CL_ICC_EQ, ap, cl_iconst(p->b, CL_I64, 0)), zptr, ap);
+				if (!rexpr_is_ptr) {
+					cbAddr ra = cb_emit_addr(p, rexpr);
+					if (ra.kind == cbAddr_SoaElem) {
+						soa_arr_addr = ra;
+						is_soa_split_arr = true;
+					} else {
+						ClValue ap = cb_addr_to_ptr(p, ra);
+						i64 asz = gb_max(1, type_size_of(bt)), aal = gb_max(1, type_align_of(bt));
+						ClValue zptr = cb_alloc_temp_ptr(p, asz, aal);
+						cb_emit_memset_zero(p, zptr, asz, aal);
+						data_ptr = cl_select(p->b, cl_icmp(p->b, CL_ICC_EQ, ap, cl_iconst(p->b, CL_I64, 0)), zptr, ap);
+					}
+				} else {
+					ClValue ap = cb_as_scalar(p, cb_emit_expr(p, rexpr));
+					i64 asz = gb_max(1, type_size_of(bt)), aal = gb_max(1, type_align_of(bt));
+					ClValue zptr = cb_alloc_temp_ptr(p, asz, aal);
+					cb_emit_memset_zero(p, zptr, asz, aal);
+					data_ptr = cl_select(p->b, cl_icmp(p->b, CL_ICC_EQ, ap, cl_iconst(p->b, CL_I64, 0)), zptr, ap);
+				}
 			} else if (bt != nullptr && bt->kind == Type_EnumeratedArray) {
 				elem_t = bt->EnumeratedArray.elem;
 				ClValue ap = rexpr_is_ptr ? cb_as_scalar(p, cb_emit_expr(p, rexpr)) : cb_addr_to_ptr(p, cb_emit_addr(p, rexpr));
@@ -1463,7 +1513,16 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 			cb_emit_brif(p, cmp, body_blk, exit_blk);
 
 			cb_start_block(p, body_blk);
-			ClValue ep = cl_iadd(p->b, data_ptr, cl_imul(p->b, cur, cl_iconst(p->b, CL_I64, esz)));
+			ClValue ep = 0;
+			if (is_soa_split_arr) {
+				Type *soa_t = base_type(soa_arr_addr.soa_struct_type);
+				for (i64 k = 0; k < bt->Array.count; k++) {
+					ClValue kp = cb_soa_col_elem_ptr(p, soa_t, soa_arr_addr.ptr, soa_arr_addr.soa_col_offset + cast(i32)k, soa_arr_addr.soa_idx, elem_t);
+					ep = (k == 0) ? kp : cl_select(p->b, cl_icmp(p->b, CL_ICC_EQ, cur, cl_iconst(p->b, CL_I64, k)), kp, ep);
+				}
+			} else {
+				ep = cl_iadd(p->b, data_ptr, cl_imul(p->b, cur, cl_iconst(p->b, CL_I64, esz)));
+			}
 			if (v0_loc != nullptr) {
 				if (by_ref) {
 					cl_def_var(p->b, v0_loc->vars[0], ep);

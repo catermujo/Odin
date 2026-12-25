@@ -246,9 +246,18 @@ gb_internal void cb_collect_addr_taken(cbProcedure *p, Ast *node) {
 		cb_collect_addr_taken(p, node->WithStmt.opener);
 		cb_collect_addr_taken(p, node->WithStmt.body);
 		break;
-	case Ast_ProcLit:
-		// Nested proc literals have their own SROA frame.
+	case Ast_ProcLit: {
+		// Nested proc literals have their own SROA frame, but by-ref captures take the outer variable's address.
+		Type *bt = node->tav.type != nullptr ? base_type(node->tav.type) : nullptr;
+		if (bt != nullptr && bt->kind == Type_Proc && bt->Proc.is_closure) {
+			for (Entity *shadow : bt->Proc.captures) {
+				if (shadow != nullptr && (shadow->flags & EntityFlag_CaptureByRef) != 0 && shadow->aliased_of != nullptr) {
+					ptr_set_add(&p->addr_taken, shadow->aliased_of);
+				}
+			}
+		}
 		break;
+	}
 	default:
 		break;
 	}

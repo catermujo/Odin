@@ -340,6 +340,9 @@ void cl_atomic_store(ClBuilder *b, ClValue val, ClValue addr, uint32_t mem_flags
 ClValue cl_atomic_rmw(ClBuilder *b, uint32_t ty, uint32_t op, ClValue addr, ClValue val, uint32_t mem_flags);
 ClValue cl_atomic_cas(ClBuilder *b, ClValue addr, ClValue expected, ClValue replacement, uint32_t mem_flags);
 void cl_fence(ClBuilder *b);
+ClValue cl_get_frame_pointer(ClBuilder *b, uint32_t ty);
+ClValue cl_get_stack_pointer(ClBuilder *b, uint32_t ty);
+ClValue cl_get_return_address(ClBuilder *b, uint32_t ty);
 
 /* Control flow & Calls */
 void cl_jump(ClBuilder *b, ClBlock target, const ClValue *args, size_t arg_count);

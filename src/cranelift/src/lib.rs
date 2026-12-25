@@ -1884,6 +1884,33 @@ pub unsafe extern "C" fn cl_fence(b: *mut ClBuilder) {
     unsafe { (*b).as_mut() }.ins().fence();
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cl_get_frame_pointer(b: *mut ClBuilder, ty: u32) -> u32 {
+    let cl_ty = map_type(ty).unwrap();
+    unsafe { (*b).as_mut() }
+        .ins()
+        .get_frame_pointer(cl_ty)
+        .as_u32()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cl_get_stack_pointer(b: *mut ClBuilder, ty: u32) -> u32 {
+    let cl_ty = map_type(ty).unwrap();
+    unsafe { (*b).as_mut() }
+        .ins()
+        .get_stack_pointer(cl_ty)
+        .as_u32()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cl_get_return_address(b: *mut ClBuilder, ty: u32) -> u32 {
+    let cl_ty = map_type(ty).unwrap();
+    unsafe { (*b).as_mut() }
+        .ins()
+        .get_return_address(cl_ty)
+        .as_u32()
+}
+
 /* -------------------------------------------------------------------------- */
 /* Control Flow & Calls                                                       */
 /* -------------------------------------------------------------------------- */
