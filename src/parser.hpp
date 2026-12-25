@@ -410,6 +410,7 @@ enum StateFlag : u16 {
 	StateFlag_no_type_assert  = 1<<3,
 	StateFlag_downcast_assert    = 1<<8,
 	StateFlag_no_downcast_assert = 1<<9,
+	StateFlag_no_vectorize       = 1<<10,
 
 	StateFlag_bounds_check_proven = 1<<4, // the bounds check of this index or slice expression itself passes, see check_escape.cpp
 

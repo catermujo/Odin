@@ -15289,6 +15289,10 @@ gb_internal ExprKind check_expr_base_internal(CheckerContext *c, Operand *o, Ast
 			out &= ~StateFlag_no_downcast_assert;
 		}
 
+		if (in & StateFlag_no_vectorize) {
+			out |= StateFlag_no_vectorize;
+		}
+
 		c->state_flags = out;
 	}
 

@@ -4182,6 +4182,7 @@ gb_internal void lb_release_procedure_codegen_memory(lbProcedure *p) {
 	array_free(&p->blocks);                  gb_zero_item(&p->blocks);
 	array_free(&p->branch_blocks);           gb_zero_item(&p->branch_blocks);
 	map_destroy(&p->direct_parameters);      gb_zero_item(&p->direct_parameters);
+	ptr_set_destroy(&p->bce_verified_exprs); gb_zero_item(&p->bce_verified_exprs);
 	array_free(&p->multi_assign_copy_slots); gb_zero_item(&p->multi_assign_copy_slots);
 	array_free(&p->raw_input_parameters);    gb_zero_item(&p->raw_input_parameters);
 	array_free(&p->variadic_reuses);         gb_zero_item(&p->variadic_reuses);

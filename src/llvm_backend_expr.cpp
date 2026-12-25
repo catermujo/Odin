@@ -4945,6 +4945,10 @@ gb_internal lbValue lb_build_expr(lbProcedure *p, Ast *expr) {
 			out &= ~StateFlag_downcast_assert;
 		}
 
+		if (in & StateFlag_no_vectorize) {
+			out |= StateFlag_no_vectorize;
+		}
+
 		p->state_flags = out;
 	}
 
@@ -5963,7 +5967,8 @@ gb_internal lbValue lb_build_soa_index_expr(lbProcedure *p, AstIndexExpr *ie) {
 
 gb_internal lbAddr lb_build_addr_index_expr(lbProcedure *p, Ast *expr) {
 	ast_node(ie, IndexExpr, expr);
-	bool proven = (expr->state_flags & StateFlag_bounds_check_proven) != 0; // see check_escape.cpp
+	bool proven = (expr->state_flags & StateFlag_bounds_check_proven) != 0 ||
+	              (p->bce_verified_exprs.count > 0 && ptr_set_exists(&p->bce_verified_exprs, expr)); // see check_escape.cpp / lb_try_build_versioned_range_interval
 
 	Type *t = base_type(type_of_expr(ie->expr));
 

@@ -2502,9 +2502,28 @@ gb_internal Ast *parse_check_directive_for_statement(Ast *s, Token const &tag_to
 			syntax_error(tag_token, "#downcast_assert and #no_downcast_assert cannot be applied together");
 		}
 		break;
+	case StateFlag_no_vectorize:
+		break;
 	}
 
 	switch (state_flag) {
+	case StateFlag_no_vectorize:
+		switch (s->kind) {
+		case Ast_BlockStmt:
+		case Ast_IfStmt:
+		case Ast_WhenStmt:
+		case Ast_ForStmt:
+		case Ast_RangeStmt:
+		case Ast_SwitchStmt:
+		case Ast_TypeSwitchStmt:
+		case Ast_WithStmt:
+			// Okay
+			break;
+		default:
+			syntax_error(tag_token, "#no_vectorize may only be applied to the following statements: '{}', 'if', 'when', 'for', 'switch', 'with'");
+			break;
+		}
+		break;
 	case StateFlag_bounds_check:
 	case StateFlag_no_bounds_check:
 	case StateFlag_type_assert:
@@ -3282,6 +3301,9 @@ gb_internal Ast *parse_operand(AstFile *f, bool lhs) {
 		} else if (name.string == "no_bounds_check") {
 			Ast *operand = parse_expr(f, lhs);
 			return parse_check_directive_for_statement(operand, name, StateFlag_no_bounds_check);
+		} else if (name.string == "no_vectorize") {
+			Ast *operand = parse_expr(f, lhs);
+			return parse_check_directive_for_statement(operand, name, StateFlag_no_vectorize);
 		} else if (name.string == "type_assert") {
 			Ast *operand = parse_expr(f, lhs);
 			return parse_check_directive_for_statement(operand, name, StateFlag_type_assert);
@@ -6468,6 +6490,9 @@ gb_internal Ast *parse_stmt(AstFile *f) {
 		} else if (tag == "no_bounds_check") {
 			s = parse_stmt(f);
 			return parse_check_directive_for_statement(s, name, StateFlag_no_bounds_check);
+		} else if (tag == "no_vectorize") {
+			s = parse_stmt(f);
+			return parse_check_directive_for_statement(s, name, StateFlag_no_vectorize);
 		} else if (tag == "type_assert") {
 			s = parse_stmt(f);
 			return parse_check_directive_for_statement(s, name, StateFlag_type_assert);

@@ -97,7 +97,9 @@ gb_internal u64 lb_get_metadata_custom_u64(lbModule *m, LLVMValueRef v_ref, Stri
 }
 
 enum lbLoopHint {
+	lbLoopHint_None,
 	lbLoopHint_NoUnroll,            // no unrolling or interleaving
+	lbLoopHint_NoVectorize,         // no vectorization or interleaving
 	lbLoopHint_NoUnrollOrVectorize,
 };
 
@@ -121,14 +123,19 @@ gb_internal void lb_emit_loop_back_edge(lbProcedure *p, lbBlock *header, lbLoopH
 	} else {
 		lb_emit_jump(p, header);
 	}
+	if (hint == lbLoopHint_None) {
+		return;
+	}
 
 	LLVMContextRef ctx = p->module->ctx;
 	LLVMMetadataRef self = LLVMTemporaryMDNode(ctx, nullptr, 0);
 	LLVMMetadataRef ops[4] = {self};
 	isize n = 1;
-	ops[n++] = lb_loop_property(ctx, str_lit("llvm.loop.unroll.disable"), nullptr);
+	if (hint == lbLoopHint_NoUnroll || hint == lbLoopHint_NoUnrollOrVectorize) {
+		ops[n++] = lb_loop_property(ctx, str_lit("llvm.loop.unroll.disable"), nullptr);
+	}
 	ops[n++] = lb_loop_property(ctx, str_lit("llvm.loop.interleave.count"), LLVMConstInt(LLVMInt32TypeInContext(ctx), 1, false));
-	if (hint == lbLoopHint_NoUnrollOrVectorize) {
+	if (hint == lbLoopHint_NoVectorize || hint == lbLoopHint_NoUnrollOrVectorize) {
 		ops[n++] = lb_loop_property(ctx, str_lit("llvm.loop.vectorize.enable"), LLVMConstInt(LLVMInt1TypeInContext(ctx), 0, false));
 	}
 	// Referring to itself makes the loop ID distinct making no two loops share one

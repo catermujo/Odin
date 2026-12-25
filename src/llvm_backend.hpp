@@ -497,6 +497,7 @@ struct lbProcedure {
 	lbTargetList *   target_list;
 	PtrMap<Entity *, lbValue> direct_parameters;
 	PtrSet<LLVMValueRef>      parameter_storage; // nothing writes it once the procedure is entered
+	PtrSet<Ast *>             bce_verified_exprs; // index exprs proven safe by loop bounds-check versioning
 	bool             in_multi_assignment;
 	Array<lbMultiAssignCopySlot> multi_assign_copy_slots;
 	Array<LLVMValueRef> raw_input_parameters;
