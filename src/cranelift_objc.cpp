@@ -367,36 +367,211 @@ gb_internal cbValue cb_handle_objc_auto_send(cbProcedure *p, Ast *call_node, Ent
 	return cb_emit_objc_msgsend_call(p, data, objc_super_orig_type != nullptr, args, call_node->tav.type);
 }
 
+gb_internal bool cb_is_object_objc_block(Type *type, Type *block_base_type) {
+	if (block_base_type == nullptr || type == nullptr) return false;
+	Type *base = base_type(type_deref(type));
+	if (base == nullptr || base->kind != Type_Struct) return false;
+	while (is_type_polymorphic_record_specialized(base)) {
+		if (base->Struct.polymorphic_parent == nullptr) break;
+		base = base->Struct.polymorphic_parent;
+		if (base == block_base_type) return true;
+		base = base_type(base);
+		if (base == nullptr || base->kind != Type_Struct) break;
+	}
+	return false;
+}
+
 gb_internal cbValue cb_handle_objc_block(cbProcedure *p, Ast *expr) {
-	// Support non-capturing global ObjC blocks (e.g. `intrinsics.objc_block(fn)`).
+	// Apple Block ABI lowering for `intrinsics.objc_block(captures..., handler)`.
 	ast_node(ce, CallExpr, expr);
-	if (ce->args.count != 1) {
-		cb_errorf(p->gen, "cranelift: objc_block with captures is not yet implemented");
+	GB_ASSERT(ce->args.count > 0);
+	isize capture_arg_count = ce->args.count - 1;
+	Ast *handler_expr = unparen_expr(ce->args[capture_arg_count]);
+
+	Entity *callee = entity_of_node(handler_expr);
+	bool is_anon = false;
+	Type *proc_type = nullptr;
+	if (callee != nullptr && callee->kind == Entity_Procedure) {
+		proc_type = callee->type;
+	} else if (handler_expr != nullptr && handler_expr->kind == Ast_ProcLit) {
+		is_anon = true;
+		proc_type = handler_expr->tav.type;
+	} else {
+		cb_errorf(p->gen, "cranelift: objc_block requires a procedure identifier or literal");
 		return cb_zero_value(p, expr->tav.type);
 	}
-	Entity *callee = entity_of_node(ce->args[0]);
-	if (callee == nullptr || callee->kind != Entity_Procedure) {
-		cb_errorf(p->gen, "cranelift: objc_block currently requires a procedure identifier");
+	Type *bt = proc_type != nullptr ? base_type(proc_type) : nullptr;
+	if (bt == nullptr || bt->kind != Type_Proc) {
+		cb_errorf(p->gen, "cranelift: objc_block handler must be a procedure");
+		return cb_zero_value(p, expr->tav.type);
+	}
+	if (bt->Proc.param_count < capture_arg_count || bt->Proc.result_count > 1) {
+		cb_errorf(p->gen, "cranelift: unsupported objc_block handler signature");
 		return cb_zero_value(p, expr->tav.type);
 	}
 	p->gen->has_objc_usage = true;
 
+	bool has_odin_ctx = (bt->Proc.calling_convention == ProcCC_Odin);
+	bool is_global = (capture_arg_count == 0 && !has_odin_ctx);
+	isize block_forward_args = bt->Proc.param_count - capture_arg_count;
+
+	cbProcSig *csig = nullptr;
+	ClFuncId target_fid = CL_INVALID_ID;
+	if (is_anon) {
+		target_fid = cb_declare_anon_proc(p->gen, handler_expr, proc_type);
+		if (target_fid == CL_INVALID_ID) {
+			return cb_zero_value(p, expr->tav.type);
+		}
+		csig = cb_compute_proc_sig(p->gen, proc_type, false, false, bt->Proc.c_vararg);
+	} else {
+		cb_declare_proc(p->gen, callee);
+		csig = *map_get(&p->gen->proc_sigs, callee);
+	}
+
+	// Evaluate and convert captures to the handler's trailing parameter types.
+	Array<cbValue> captured_values = {};
+	array_init(&captured_values, temporary_allocator(), 0, capture_arg_count);
+	Array<Type *> cap_types = {};
+	array_init(&cap_types, temporary_allocator(), 0, capture_arg_count);
+	Array<isize> objc_captures = {};
+	array_init(&objc_captures, temporary_allocator());
+
+	for (isize i = 0; i < capture_arg_count; i++) {
+		cbValue cv = cb_emit_expr(p, ce->args[i]);
+		Type *target_t = cv.type;
+		if (bt->Proc.params != nullptr && block_forward_args + i < bt->Proc.params->Tuple.variables.count) {
+			target_t = bt->Proc.params->Tuple.variables[block_forward_args + i]->type;
+			cv = cb_emit_convert(p, cv, target_t);
+		}
+		array_add(&captured_values, cv);
+		array_add(&cap_types, target_t);
+		if (is_type_pointer(target_t) && is_type_objc_object(target_t)) {
+			array_add(&objc_captures, i);
+		}
+	}
+	bool has_objc_fields = (objc_captures.count > 0);
+
+	// Compute Block ABI literal layout:
+	//   +0  isa        (ptr)
+	//   +8  flags      (i32)
+	//   +12 reserved   (i32)
+	//   +16 invoke     (ptr)
+	//   +24 descriptor (ptr)
+	//   [...] optional Odin context
+	//   [...] captured args
+	i64 offset = 32;
+	i64 max_align = 8;
+	i64 ctx_offset = 0;
+	i64 ctx_size = 0;
+	i64 ctx_align = 8;
+	if (has_odin_ctx) {
+		ctx_size = gb_max(1, type_size_of(t_context));
+		ctx_align = gb_max(1, type_align_of(t_context));
+		offset = align_formula(offset, ctx_align);
+		ctx_offset = offset;
+		offset += ctx_size;
+		if (ctx_align > max_align) max_align = ctx_align;
+	}
+	Array<i64> capture_offsets = {};
+	array_init(&capture_offsets, temporary_allocator(), 0, capture_arg_count);
+	for (isize i = 0; i < capture_arg_count; i++) {
+		i64 sz = gb_max(1, type_size_of(cap_types[i]));
+		i64 al = gb_max(1, type_align_of(cap_types[i]));
+		offset = align_formula(offset, al);
+		array_add(&capture_offsets, offset);
+		offset += sz;
+		if (al > max_align) max_align = al;
+	}
+	i64 block_size = align_formula(offset, max_align);
+
 	char *err = nullptr;
-	ClDataId isa_did = cl_declare_data(p->gen->mod, "_NSConcreteGlobalBlock", CL_LINKAGE_IMPORT, false, false, &err);
+	char const *isa_sym = is_global ? "_NSConcreteGlobalBlock" : "_NSConcreteStackBlock";
+	ClDataId isa_did = cl_declare_data(p->gen->mod, isa_sym, CL_LINKAGE_IMPORT, false, false, &err);
 	if (isa_did == CL_INVALID_ID) {
-		cb_report_error("cl_declare_data(_NSConcreteGlobalBlock) failed", err);
+		cb_report_error("cl_declare_data(NSConcrete*Block) failed", err);
 		p->gen->had_error = true;
 		return cb_zero_value(p, expr->tav.type);
 	}
 
-	// Build ObjC block invoker wrapper: (block_ptr, args...) -> ret
-	Type *bt = base_type(callee->type);
+	// Copy and dispose helper procedures when any captured field is an ObjC object or block.
+	ClFuncId copy_fid = CL_INVALID_ID;
+	ClFuncId dispose_fid = CL_INVALID_ID;
+	if (has_objc_fields) {
+		const i32 BLOCK_FIELD_IS_OBJECT = 3;
+		const i32 BLOCK_FIELD_IS_BLOCK  = 7;
+		Type *block_base_type = find_core_type(p->gen->info->checker, str_lit("Objc_Block"));
+
+		// Copy helper: (dst: rawptr, src: rawptr) -> void
+		Type *copy_param_types[2] = {t_rawptr, t_rawptr};
+		Type *copy_ptup = alloc_type_tuple_from_field_types(copy_param_types, 2, false, true);
+		Type *copy_type = alloc_type_proc(nullptr, copy_ptup, 2, nullptr, 0, false, ProcCC_CDecl);
+		cbProcSig *copy_sig = cb_compute_proc_sig(p->gen, copy_type, false, true, false);
+		gbString copy_name = gb_string_make(permanent_allocator(), "__$objc_block_copy_helper_");
+		copy_name = gb_string_append_fmt(copy_name, "%llu", cast(unsigned long long)(++p->gen->anon_counter));
+		copy_fid = cl_declare_func(p->gen->mod, copy_name, CL_LINKAGE_LOCAL, copy_sig->cl_sig, &err);
+
+		{
+			cbProcedure cp = {};
+			cb_init_proc(&cp, p->gen, nullptr, copy_type, make_string_c(copy_name), copy_sig, copy_fid);
+			ClValue dst_ptr = cl_block_param(cp.b, cp.entry_block, 0);
+			ClValue src_ptr = cl_block_param(cp.b, cp.entry_block, 1);
+			u32 assign_ptypes[3] = {CL_I64, CL_I64, CL_I32};
+			for (isize idx : objc_captures) {
+				i64 off = capture_offsets[idx];
+				bool is_blk = cb_is_object_objc_block(cap_types[idx], block_base_type);
+				ClValue dst_field = off == 0 ? dst_ptr : cl_iadd(cp.b, dst_ptr, cl_iconst(cp.b, CL_I64, off));
+				ClValue src_field = off == 0 ? src_ptr : cl_iadd(cp.b, src_ptr, cl_iconst(cp.b, CL_I64, off));
+				ClValue src_val = cl_load(cp.b, CL_I64, src_field, 0, CL_MEM_NORMAL);
+				ClValue assign_args[3] = {
+					dst_field,
+					src_val,
+					cl_iconst(cp.b, CL_I32, is_blk ? BLOCK_FIELD_IS_BLOCK : BLOCK_FIELD_IS_OBJECT),
+				};
+				cb_objc_call_runtime(&cp, "_Block_object_assign", assign_ptypes, assign_args, 3, CL_VOID);
+			}
+			cl_return(cp.b, nullptr, 0);
+			cp.block_terminated = true;
+			cb_finish_proc(&cp);
+		}
+
+		// Dispose helper: (src: rawptr) -> void
+		Type *disp_param_types[1] = {t_rawptr};
+		Type *disp_ptup = alloc_type_tuple_from_field_types(disp_param_types, 1, false, true);
+		Type *disp_type = alloc_type_proc(nullptr, disp_ptup, 1, nullptr, 0, false, ProcCC_CDecl);
+		cbProcSig *disp_sig = cb_compute_proc_sig(p->gen, disp_type, false, true, false);
+		gbString disp_name = gb_string_make(permanent_allocator(), "__$objc_block_dispose_helper_");
+		disp_name = gb_string_append_fmt(disp_name, "%llu", cast(unsigned long long)(++p->gen->anon_counter));
+		dispose_fid = cl_declare_func(p->gen->mod, disp_name, CL_LINKAGE_LOCAL, disp_sig->cl_sig, &err);
+
+		{
+			cbProcedure dp = {};
+			cb_init_proc(&dp, p->gen, nullptr, disp_type, make_string_c(disp_name), disp_sig, dispose_fid);
+			ClValue src_ptr = cl_block_param(dp.b, dp.entry_block, 0);
+			u32 dispose_ptypes[2] = {CL_I64, CL_I32};
+			for (isize idx : objc_captures) {
+				i64 off = capture_offsets[idx];
+				bool is_blk = cb_is_object_objc_block(cap_types[idx], block_base_type);
+				ClValue src_field = off == 0 ? src_ptr : cl_iadd(dp.b, src_ptr, cl_iconst(dp.b, CL_I64, off));
+				ClValue src_val = cl_load(dp.b, CL_I64, src_field, 0, CL_MEM_NORMAL);
+				ClValue dispose_args[2] = {
+					src_val,
+					cl_iconst(dp.b, CL_I32, is_blk ? BLOCK_FIELD_IS_BLOCK : BLOCK_FIELD_IS_OBJECT),
+				};
+				cb_objc_call_runtime(&dp, "_Block_object_dispose", dispose_ptypes, dispose_args, 2, CL_VOID);
+			}
+			cl_return(dp.b, nullptr, 0);
+			dp.block_terminated = true;
+			cb_finish_proc(&dp);
+		}
+	}
+
+	// Build ObjC block invoker wrapper: (block_ptr, forward_args...) -> ret
 	Array<Type *> inv_params = {};
-	array_init(&inv_params, temporary_allocator());
+	array_init(&inv_params, temporary_allocator(), 0, block_forward_args + 1);
 	array_add(&inv_params, t_rawptr);
 	if (bt->Proc.params != nullptr) {
-		for (Entity *pe : bt->Proc.params->Tuple.variables) {
-			array_add(&inv_params, pe->type);
+		for (isize i = 0; i < block_forward_args; i++) {
+			array_add(&inv_params, bt->Proc.params->Tuple.variables[i]->type);
 		}
 	}
 	Type *inv_ptup = alloc_type_tuple();
@@ -425,60 +600,134 @@ gb_internal cbValue cb_handle_objc_block(cbProcedure *p, Ast *expr) {
 			wp.has_sret = true;
 			wp.sret_ptr = cl_block_param(wp.b, wp.entry_block, cast(size_t)(pidx++));
 		}
-		// Skip block_ptr param (index 0)
+		ClValue block_ptr = cl_block_param(wp.b, wp.entry_block, cast(size_t)(pidx));
 		pidx += inv_sig->params[0].cl_count;
 
 		Array<ClValue> cargs = {};
 		array_init(&cargs, temporary_allocator());
-		cb_declare_proc(p->gen, callee);
-		cbProcSig *csig = *map_get(&p->gen->proc_sigs, callee);
 		ClValue inner_sret = 0;
 		if (csig->has_sret) {
-			inner_sret = wp.has_sret ? wp.sret_ptr : cb_alloc_temp_ptr(&wp, type_size_of(csig->ret.type), type_align_of(csig->ret.type));
+			if (wp.has_sret && are_types_identical(inv_sig->ret.type, csig->ret.type)) {
+				inner_sret = wp.sret_ptr;
+			} else {
+				inner_sret = cb_alloc_temp_ptr(&wp, gb_max(1, type_size_of(csig->ret.type)), gb_max(1, type_align_of(csig->ret.type)));
+			}
 			array_add(&cargs, inner_sret);
 		}
-		for (isize i = 1; i < inv_sig->params.count; i++) {
-			for (isize j = 0; j < inv_sig->params[i].cl_count; j++) {
-				array_add(&cargs, cl_block_param(wp.b, wp.entry_block, cast(size_t)(pidx++)));
+		// Forward block invocation arguments.
+		for (isize i = 0; i < block_forward_args; i++) {
+			cbAbiArg const &iarg = inv_sig->params[i + 1];
+			ClValue raw_arg[CB_MAX_ODIN_DIRECT_LEAVES] = {};
+			isize acount = 0;
+			ClValue indirect_ptr = 0;
+			if (iarg.kind == cbAbi_Indirect) {
+				indirect_ptr = cl_block_param(wp.b, wp.entry_block, cast(size_t)(pidx++));
+			} else if (iarg.kind != cbAbi_Ignore) {
+				for (isize j = 0; j < iarg.cl_count; j++) {
+					raw_arg[acount++] = cl_block_param(wp.b, wp.entry_block, cast(size_t)(pidx++));
+				}
 			}
+			cbValue v = cb_unpack_value_from_abi(&wp, iarg, raw_arg, acount, indirect_ptr);
+			cb_pack_value_for_abi(&wp, v, csig->params[i], &cargs);
+		}
+		// Load captured values from the block literal.
+		for (isize k = 0; k < capture_arg_count; k++) {
+			i64 off = capture_offsets[k];
+			ClValue cptr = off == 0 ? block_ptr : cl_iadd(wp.b, block_ptr, cl_iconst(wp.b, CL_I64, off));
+			cbValue cv = cb_load_from_ptr(&wp, cptr, cap_types[k]);
+			cb_pack_value_for_abi(&wp, cv, csig->params[block_forward_args + k], &cargs);
 		}
 		if (csig->has_context) {
-			ClValue ctx_ptr = cb_alloc_temp_ptr(&wp, gb_max(1, type_size_of(t_context)), 8);
-			cb_emit_memset_zero(&wp, ctx_ptr, type_size_of(t_context), 8);
-			if (Entity *init_ctx = cb_find_runtime_proc(p->gen, "__init_context")) {
-				ClFuncRef iref = cb_import_proc(&wp, init_ctx);
-				cl_call(wp.b, iref, &ctx_ptr, 1, nullptr, 0);
+			ClValue ctx_ptr = 0;
+			if (has_odin_ctx) {
+				ctx_ptr = ctx_offset == 0 ? block_ptr : cl_iadd(wp.b, block_ptr, cl_iconst(wp.b, CL_I64, ctx_offset));
+			} else {
+				ctx_ptr = cb_alloc_temp_ptr(&wp, gb_max(1, type_size_of(t_context)), 8);
+				cb_emit_memset_zero(&wp, ctx_ptr, type_size_of(t_context), 8);
+				if (Entity *init_ctx = cb_find_runtime_proc(p->gen, "__init_context")) {
+					ClFuncRef iref = cb_import_proc(&wp, init_ctx);
+					cl_call(wp.b, iref, &ctx_ptr, 1, nullptr, 0);
+				}
 			}
 			array_add(&cargs, ctx_ptr);
 		}
-		ClFuncRef cref = cb_import_proc(&wp, callee);
+		ClFuncRef cref = is_anon ? cl_import_func(p->gen->mod, wp.func, target_fid) : cb_import_proc(&wp, callee);
 		ClValue raw_res[CB_MAX_ODIN_DIRECT_LEAVES] = {};
 		size_t nres = cl_call(wp.b, cref, cargs.data, cast(size_t)cargs.count, raw_res, CB_MAX_ODIN_DIRECT_LEAVES);
-		if (inv_sig->has_sret) {
-			cl_return(wp.b, nullptr, 0);
-		} else {
-			cl_return(wp.b, raw_res, nres);
-		}
-		wp.block_terminated = true;
+		cbValue ret_val = cb_unpack_value_from_abi(&wp, csig->ret, raw_res, cast(isize)nres, inner_sret);
+		cb_emit_return_values(&wp, ret_val);
 		cb_finish_proc(&wp);
 	}
 
-	// Static block descriptor { reserved: u64 = 0, size: u64 = 32 }
-	u64 desc_bytes[2] = {0, 32};
-	ClDataId desc_did = cb_intern_rodata_blob(p->gen, desc_bytes, 16, 8, nullptr, 0, "__$objc_block_desc_");
+	// Descriptor: { reserved: u64 = 0, size: u64 = block_size [, copy_helper, dispose_helper] }
+	ClDataId desc_did = CL_INVALID_ID;
+	if (has_objc_fields) {
+		u64 desc_bytes[4] = {0, cast(u64)block_size, 0, 0};
+		ClDataReloc desc_relocs[2] = {
+			{16, CL_RELOC_FUNC, copy_fid, 0},
+			{24, CL_RELOC_FUNC, dispose_fid, 0},
+		};
+		desc_did = cb_intern_rodata_blob(p->gen, desc_bytes, 32, 8, desc_relocs, 2, "__$objc_block_desc_");
+	} else {
+		u64 desc_bytes[2] = {0, cast(u64)block_size};
+		desc_did = cb_intern_rodata_blob(p->gen, desc_bytes, 16, 8, nullptr, 0, "__$objc_block_desc_");
+	}
 
-	// Static global block literal { isa, flags, reserved, invoke, descriptor }
-	u8 lit_bytes[32] = {};
-	i32 flags = (1 << 28); // BLOCK_IS_GLOBAL
-	gb_memmove(lit_bytes + 8, &flags, 4);
-	ClDataReloc relocs[3] = {
-		{0,  CL_RELOC_DATA, isa_did, 0},
-		{16, CL_RELOC_FUNC, inv_fid, 0},
-		{24, CL_RELOC_DATA, desc_did, 0},
-	};
-	ClDataId lit_did = cb_intern_rodata_blob(p->gen, lit_bytes, 32, 8, relocs, 3, "__$objc_block_lit_");
-	ClGlobalValue lit_gv = cl_import_data(p->gen->mod, p->func, lit_did);
-	return cb_scalar_value(cl_symbol_value(p->b, CL_I64, lit_gv), expr->tav.type);
+	const i32 BLOCK_HAS_COPY_DISPOSE = (1 << 25);
+	const i32 BLOCK_IS_GLOBAL        = (1 << 28);
+	i32 raw_flags = is_global ? BLOCK_IS_GLOBAL : 0;
+	if (has_objc_fields) {
+		raw_flags |= BLOCK_HAS_COPY_DISPOSE;
+	}
+
+	if (is_global) {
+		// Static global block literal { isa, flags, reserved, invoke, descriptor }
+		u8 lit_bytes[32] = {};
+		gb_memmove(lit_bytes + 8, &raw_flags, 4);
+		ClDataReloc relocs[3] = {
+			{0,  CL_RELOC_DATA, isa_did, 0},
+			{16, CL_RELOC_FUNC, inv_fid, 0},
+			{24, CL_RELOC_DATA, desc_did, 0},
+		};
+		ClDataId lit_did = cb_intern_rodata_blob(p->gen, lit_bytes, 32, 8, relocs, 3, "__$objc_block_lit_");
+		ClGlobalValue lit_gv = cl_import_data(p->gen->mod, p->func, lit_did);
+		return cb_scalar_value(cl_symbol_value(p->b, CL_I64, lit_gv), expr->tav.type);
+	}
+
+	// Stack block literal allocated in caller's frame.
+	ClValue block_ptr = cb_alloc_temp_ptr(p, block_size, max_align);
+	cb_emit_memset_zero(p, block_ptr, block_size, max_align);
+
+	ClGlobalValue isa_gv = cl_import_data(p->gen->mod, p->func, isa_did);
+	ClValue isa_val = cl_symbol_value(p->b, CL_I64, isa_gv);
+	ClFuncRef inv_ref = cl_import_func(p->gen->mod, p->func, inv_fid);
+	ClValue inv_ptr = cl_func_addr(p->b, CL_I64, inv_ref);
+	ClGlobalValue desc_gv = cl_import_data(p->gen->mod, p->func, desc_did);
+	ClValue desc_ptr = cl_symbol_value(p->b, CL_I64, desc_gv);
+
+	cl_store(p->b, isa_val, block_ptr, 0, CL_MEM_NORMAL);
+	cl_store(p->b, cl_iconst(p->b, CL_I32, raw_flags), block_ptr, 8, CL_MEM_NORMAL);
+	cl_store(p->b, cl_iconst(p->b, CL_I32, 0), block_ptr, 12, CL_MEM_NORMAL);
+	cl_store(p->b, inv_ptr, block_ptr, 16, CL_MEM_NORMAL);
+	cl_store(p->b, desc_ptr, block_ptr, 24, CL_MEM_NORMAL);
+
+	if (has_odin_ctx) {
+		ClValue ctx_dst = cl_iadd(p->b, block_ptr, cl_iconst(p->b, CL_I64, ctx_offset));
+		if (p->has_context) {
+			cb_emit_memcpy(p, ctx_dst, p->context_ptr, ctx_size, ctx_align, ctx_align);
+		} else if (Entity *init_ctx = cb_find_runtime_proc(p->gen, "__init_context")) {
+			ClFuncRef iref = cb_import_proc(p, init_ctx);
+			cl_call(p->b, iref, &ctx_dst, 1, nullptr, 0);
+		}
+	}
+
+	for (isize i = 0; i < capture_arg_count; i++) {
+		i64 off = capture_offsets[i];
+		ClValue dst = cl_iadd(p->b, block_ptr, cl_iconst(p->b, CL_I64, off));
+		cb_store_to_ptr(p, dst, captured_values[i], cap_types[i]);
+	}
+
+	return cb_scalar_value(block_ptr, expr->tav.type);
 }
 
 gb_internal String cb_get_objc_type_encoding(Type *t, isize pointer_depth = 0) {
