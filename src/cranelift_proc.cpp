@@ -178,7 +178,17 @@ gb_internal bool cb_emit_proc_body_node(cbGenerator *gen, Entity *e, Type *type,
 }
 
 gb_internal bool cb_emit_proc_body(cbGenerator *gen, Entity *e) {
-	if (e->Procedure.is_foreign || (e->flags & EntityFlag_Disabled) != 0) return true;
+	if (e->Procedure.is_foreign) return true;
+	if ((e->flags & EntityFlag_Disabled) != 0) {
+		// Disabled procedures skip body checking; emit a no-op stub when their value is taken.
+		ClFuncId fid = cb_declare_proc(gen, e);
+		cbProcSig *sig = *map_get(&gen->proc_sigs, e);
+		String name = cb_entity_name(gen, e);
+		cbProcedure p = {};
+		cb_init_proc(&p, gen, e, e->type, name, sig, fid);
+		cb_emit_return_values(&p, cb_empty_value(nullptr));
+		return cb_finish_proc(&p);
+	}
 	DeclInfo *decl = decl_info_of_entity(e);
 	if (decl == nullptr || decl->proc_lit == nullptr || decl->proc_lit->ProcLit.body == nullptr) {
 		return true;

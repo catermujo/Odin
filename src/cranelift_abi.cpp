@@ -546,7 +546,6 @@ gb_internal ClGlobalValue cb_import_global(cbProcedure *p, Entity *e) {
 gb_internal void cb_queue_proc(cbGenerator *gen, Entity *e) {
 	if (e == nullptr || e->kind != Entity_Procedure) return;
 	if (e->Procedure.is_foreign) return;
-	if ((e->flags & EntityFlag_Disabled) != 0) return;
 	if (ptr_set_update(&gen->queued_procs, e)) return;
 	array_add(&gen->proc_queue, e);
 }
