@@ -6009,8 +6009,29 @@ gb_internal cbValue cb_emit_call(cbProcedure *p, Ast *call_node, Type *type_hint
 	Ast *proc_expr = unparen_expr(call_node->CallExpr.proc);
 
 	if (proc_expr != nullptr && proc_expr->kind == Ast_BasicDirective) {
-		if (proc_expr->BasicDirective.name.string == "load_directory") {
+		String dname = proc_expr->BasicDirective.name.string;
+		if (dname == "load_directory") {
 			return cb_emit_load_directory(p, call_node, call_node->tav.type);
+		}
+		if (dname == "location") {
+			String procedure = p->entity != nullptr ? p->entity->token.string : p->name;
+			TokenPos pos = ast_token(proc_expr).pos;
+			if (call_node->CallExpr.args.count > 0) {
+				Ast *ident = unselector_expr(call_node->CallExpr.args[0]);
+				if (ident != nullptr && ident->kind == Ast_Ident) {
+					Entity *e = entity_of_node(ident);
+					if (e != nullptr) {
+						DeclInfo *parent_proc_decl = e->parent_proc_decl.load(std::memory_order_relaxed);
+						if (parent_proc_decl != nullptr && parent_proc_decl->entity != nullptr) {
+							procedure = parent_proc_decl->entity.load()->token.string;
+						} else {
+							procedure = str_lit("");
+						}
+						pos = e->token.pos;
+					}
+				}
+			}
+			return cb_emit_source_code_location(p, procedure, pos);
 		}
 	}
 
