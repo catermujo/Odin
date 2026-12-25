@@ -8,6 +8,8 @@ gb_internal Entity *cb_unwrap_addr_entity(Ast *expr) {
 			expr = expr->SelectorExpr.expr;
 		} else if (expr->kind == Ast_IndexExpr) {
 			expr = expr->IndexExpr.expr;
+		} else if (expr->kind == Ast_TypeAssertion) {
+			expr = expr->TypeAssertion.expr;
 		} else {
 			break;
 		}
@@ -228,6 +230,10 @@ gb_internal void cb_collect_addr_taken(cbProcedure *p, Ast *node) {
 	case Ast_TypeCast:
 		cb_collect_addr_taken(p, node->TypeCast.expr);
 		break;
+	case Ast_TypeAssertion:
+		cb_mark_addr_taken(p, node->TypeAssertion.expr);
+		cb_collect_addr_taken(p, node->TypeAssertion.expr);
+		break;
 	case Ast_AutoCast:
 		cb_collect_addr_taken(p, node->AutoCast.expr);
 		break;
@@ -235,6 +241,10 @@ gb_internal void cb_collect_addr_taken(cbProcedure *p, Ast *node) {
 		if (node->WhenStmt.is_cond_determined) {
 			cb_collect_addr_taken(p, node->WhenStmt.determined_cond ? node->WhenStmt.body : node->WhenStmt.else_stmt);
 		}
+		break;
+	case Ast_WithStmt:
+		cb_collect_addr_taken(p, node->WithStmt.opener);
+		cb_collect_addr_taken(p, node->WithStmt.body);
 		break;
 	case Ast_ProcLit:
 		// Nested proc literals have their own SROA frame.
@@ -368,6 +378,8 @@ gb_internal isize cb_count_stmts(Ast *node, isize limit) {
 			}
 		}
 		return 1;
+	case Ast_WithStmt:
+		return 1 + cb_count_stmts(node->WithStmt.opener, limit) + cb_count_stmts(node->WithStmt.body, limit);
 	default:
 		return 1;
 	}

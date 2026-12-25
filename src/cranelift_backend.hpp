@@ -124,6 +124,8 @@ struct cbDefer {
 	Entity *deferred_proc;
 	ClVar   deferred_arg_vars[CB_MAX_ODIN_DIRECT_LEAVES];
 	isize   deferred_arg_count;
+	bool    saved_has_context;
+	ClValue saved_context_ptr;
 };
 
 struct cbLoopTarget {
@@ -145,6 +147,8 @@ struct cbInlineFrame {
 	isize                loop_depth;
 	bool                 has_prev_context;
 	ClValue              prev_context;
+	bool                 prev_ctx_is_param;
+	isize                prev_ctx_copy_defer_count;
 	Array<cbLocal *>     named_results;
 	PtrMap<Entity *, cbLocal *> saved_locals;
 };
@@ -170,6 +174,8 @@ struct cbProcedure {
 
 	bool    has_context;
 	ClValue context_ptr;
+	bool    context_is_param;
+	isize   context_copy_defer_count;
 	bool    mutates_context;
 	bool    has_sret;
 	ClValue sret_ptr;
@@ -218,6 +224,7 @@ struct cbGenerator : LinkerData {
 
 	// Declarations
 	PtrMap<Entity *, ClFuncId>    func_ids;
+	PtrMap<Ast *, ClFuncId>       anon_proc_ids;
 	PtrMap<Entity *, ClDataId>    data_ids;
 	PtrMap<Entity *, cbProcSig *> proc_sigs;
 	PtrMap<Entity *, String>      entity_names;
@@ -239,11 +246,12 @@ struct cbGenerator : LinkerData {
 	Entity                   *args_entity;
 	ClDataId                 *type_info_ids;
 	isize                     type_info_count;
+	PtrMap<u64, isize>        type_info_slot_by_hash;
 	u64                       rodata_counter;
-	PtrMap<Type *, ClDataId>  map_cell_info_ids;
-	PtrMap<Type *, ClDataId>  map_info_ids;
-	PtrMap<Type *, ClFuncId>  equal_proc_ids;
-	PtrMap<Type *, ClFuncId>  hasher_proc_ids;
+	PtrMap<u64, ClDataId>     map_cell_info_ids;
+	PtrMap<u64, ClDataId>     map_info_ids;
+	PtrMap<u64, ClFuncId>     equal_proc_ids;
+	PtrMap<u64, ClFuncId>     hasher_proc_ids;
 
 	// Startup/cleanup & Darwin Objective-C state
 	ClFuncId                  startup_id;
@@ -256,7 +264,7 @@ struct cbGenerator : LinkerData {
 	StringMap<ClDataId>       objc_class_globals;
 	Array<String>             objc_class_names;
 	StringMap<Type *>         objc_class_impl_types;
-	PtrMap<Type *, ClDataId>  objc_ivar_globals;
+	PtrMap<u64, ClDataId>     objc_ivar_globals;
 	Array<Type *>             objc_ivar_types;
 
 	// Debug line file table cache (Odin file_id -> Cranelift debug file_id)
@@ -305,6 +313,7 @@ gb_internal String cb_entity_name(cbGenerator *gen, Entity *e);
 gb_internal void   cb_add_foreign_library(cbGenerator *gen, Entity *lib);
 gb_internal cbProcSig *cb_compute_proc_sig(cbGenerator *gen, Type *proc_type, bool is_foreign, bool is_export, bool is_c_vararg);
 gb_internal ClFuncId cb_declare_proc(cbGenerator *gen, Entity *e);
+gb_internal ClFuncId cb_declare_anon_proc(cbGenerator *gen, Ast *proc_lit, Type *proc_type);
 gb_internal ClDataId cb_declare_global(cbGenerator *gen, Entity *e);
 gb_internal ClFuncRef cb_import_proc(cbProcedure *p, Entity *e);
 gb_internal ClGlobalValue cb_import_global(cbProcedure *p, Entity *e);
@@ -338,15 +347,18 @@ gb_internal bool     cb_try_inline_call(cbProcedure *p, Ast *call_node, Entity *
 
 // Expressions (cranelift_expr.cpp)
 gb_internal cbValue cb_emit_expr(cbProcedure *p, Ast *expr, Type *type_hint = nullptr);
+gb_internal cbValue cb_emit_param_value(cbProcedure *p, Type *param_type, ParameterValue *pv, Ast *call_node);
 gb_internal cbValue cb_emit_comp_lit(cbProcedure *p, Ast *expr, Type *type_hint = nullptr);
 gb_internal cbAddr  cb_emit_addr(cbProcedure *p, Ast *expr);
 gb_internal cbValue cb_emit_convert(cbProcedure *p, cbValue val, Type *dst_type);
+gb_internal cbValue cb_broadcast_elem_to_array(cbProcedure *p, cbValue elem_val, Type *arr_type);
 gb_internal cbValue cb_emit_binary_op(cbProcedure *p, TokenKind op, cbValue lhs, cbValue rhs, Type *result_type);
 gb_internal cbValue cb_emit_call(cbProcedure *p, Ast *call_node, Type *type_hint = nullptr);
 gb_internal void    cb_emit_bounds_check(cbProcedure *p, ClValue idx, ClValue len, Ast *node);
 
 // Statements (cranelift_stmt.cpp)
 gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt);
+gb_internal void cb_ensure_writable_context(cbProcedure *p);
 gb_internal void cb_emit_defers(cbProcedure *p, isize to_defer_depth);
 gb_internal void cb_emit_return_values(cbProcedure *p, cbValue val);
 gb_internal void cb_start_block(cbProcedure *p, ClBlock blk);

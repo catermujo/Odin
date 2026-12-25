@@ -20,14 +20,34 @@ gb_internal void cb_emit_brif(cbProcedure *p, ClValue cond, ClBlock then_blk, Cl
 	p->block_terminated = true;
 }
 
+gb_internal void cb_ensure_writable_context(cbProcedure *p) {
+	if (!p->has_context || p->context_is_param || p->context_copy_defer_count < p->defers.count) {
+		i64 ctx_sz = t_context != nullptr ? gb_max(1, type_size_of(t_context)) : 128;
+		ClStackSlot ctx_slot = cl_create_stack_slot(p->b, cast(u32)ctx_sz, 3);
+		ClValue local_ctx = cl_stack_addr(p->b, CL_I64, ctx_slot, 0);
+		if (p->has_context) cb_emit_memcpy(p, local_ctx, p->context_ptr, ctx_sz, 8, 8);
+		else cb_emit_memset_zero(p, local_ctx, ctx_sz, 8);
+		p->has_context = true;
+		p->context_ptr = local_ctx;
+		p->context_is_param = false;
+		p->context_copy_defer_count = p->defers.count;
+	}
+}
+
 gb_internal void cb_emit_defer_item(cbProcedure *p, cbDefer const &d) {
+	bool prev_has_ctx = p->has_context;
+	ClValue prev_ctx = p->context_ptr;
+	bool prev_is_param = p->context_is_param;
+	isize prev_defer_cnt = p->context_copy_defer_count;
+	p->has_context = d.saved_has_context;
+	p->context_ptr = d.saved_context_ptr;
+	p->context_is_param = true;
+
 	if (d.deferred_arg_count == -1) {
 		u32 free_params[1] = {CL_I64};
 		ClValue ptr = cl_use_var(p->b, d.deferred_arg_vars[0]);
 		cb_objc_call_runtime(p, "free", free_params, &ptr, 1, CL_VOID);
-		return;
-	}
-	if (d.deferred_proc != nullptr) {
+	} else if (d.deferred_proc != nullptr) {
 		ClFuncRef dref = cb_import_proc(p, d.deferred_proc);
 		cbProcSig *dsig = *map_get(&p->gen->proc_sigs, d.deferred_proc);
 		Array<ClValue> args = {};
@@ -40,11 +60,14 @@ gb_internal void cb_emit_defer_item(cbProcedure *p, cbDefer const &d) {
 		}
 		ClValue raw_res[CB_MAX_ODIN_DIRECT_LEAVES] = {};
 		cl_call(p->b, dref, args.data, cast(size_t)args.count, raw_res, CB_MAX_ODIN_DIRECT_LEAVES);
-		return;
-	}
-	if (d.stmt != nullptr) {
+	} else if (d.stmt != nullptr) {
 		cb_emit_stmt(p, d.stmt);
 	}
+
+	p->has_context = prev_has_ctx;
+	p->context_ptr = prev_ctx;
+	p->context_is_param = prev_is_param;
+	p->context_copy_defer_count = prev_defer_cnt;
 }
 
 gb_internal void cb_emit_defers(cbProcedure *p, isize to_defer_depth) {
@@ -281,26 +304,11 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 	case Ast_BlockStmt: {
 		p->scope_depth++;
 		isize my_depth = p->scope_depth;
-		bool block_mut_ctx = false;
-		for (Ast *s : stmt->BlockStmt.stmts) {
-			if (s != nullptr && s->kind == Ast_AssignStmt) {
-				for (Ast *l : s->AssignStmt.lhs) {
-					if (cb_is_context_root(l)) { block_mut_ctx = true; break; }
-				}
-			}
-			if (block_mut_ctx) break;
-		}
 		bool has_prev_ctx = p->has_context;
 		ClValue prev_ctx = p->context_ptr;
-		if (block_mut_ctx) {
-			i64 ctx_sz = t_context != nullptr ? gb_max(1, type_size_of(t_context)) : 128;
-			ClStackSlot ctx_slot = cl_create_stack_slot(p->b, cast(u32)ctx_sz, 3);
-			ClValue local_ctx = cl_stack_addr(p->b, CL_I64, ctx_slot, 0);
-			if (p->has_context) cb_emit_memcpy(p, local_ctx, p->context_ptr, ctx_sz, 8, 8);
-			else cb_emit_memset_zero(p, local_ctx, ctx_sz, 8);
-			p->has_context = true;
-			p->context_ptr = local_ctx;
-		}
+		bool prev_ctx_is_param = p->context_is_param;
+		isize prev_ctx_defer_count = p->context_copy_defer_count;
+		p->context_is_param = true;
 		bool has_label = (stmt->BlockStmt.label != nullptr);
 		ClBlock label_exit = 0;
 		if (has_label) {
@@ -318,15 +326,17 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 			cb_emit_stmt(p, s);
 			if (p->block_terminated) break;
 		}
+		cb_pop_defers_to_scope(p, my_depth);
 		if (has_label) {
 			if (!p->block_terminated) cb_emit_jump(p, label_exit);
 			cb_start_block(p, label_exit);
 			array_pop(&p->loops);
 		}
-		cb_pop_defers_to_scope(p, my_depth);
 		p->scope_depth--;
 		p->has_context = has_prev_ctx;
 		p->context_ptr = prev_ctx;
+		p->context_is_param = prev_ctx_is_param;
+		p->context_copy_defer_count = prev_ctx_defer_count;
 		break;
 	}
 
@@ -335,7 +345,7 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 		break;
 
 	case Ast_DeferStmt: {
-		cbDefer d = {stmt->DeferStmt.stmt, p->scope_depth, p->inline_frames.count};
+		cbDefer d = {stmt->DeferStmt.stmt, p->scope_depth, p->inline_frames.count, nullptr, {}, 0, p->has_context, p->context_ptr};
 		array_add(&p->defers, d);
 		break;
 	}
@@ -403,8 +413,15 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 		Slice<Ast *> lhs = stmt->AssignStmt.lhs;
 		Slice<Ast *> rhs = stmt->AssignStmt.rhs;
 
-		// Special case: map element assignment `m[k] = v` (with ^map auto-deref)
-		if (op == Token_Eq && lhs.count == 1 && lhs[0]->kind == Ast_IndexExpr) {
+		for (Ast *l : lhs) {
+			if (cb_is_context_root(l)) {
+				cb_ensure_writable_context(p);
+				break;
+			}
+		}
+
+		// Special case: map element assignment `m[k] = v` and compound assignment `m[k] += v` (with ^map auto-deref)
+		if (lhs.count == 1 && lhs[0]->kind == Ast_IndexExpr) {
 			Ast *base_expr = lhs[0]->IndexExpr.expr;
 			Type *bt = base_expr->tav.type != nullptr ? base_type(base_expr->tav.type) : nullptr;
 			bool map_is_ptr = false;
@@ -418,8 +435,51 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 			if (bt != nullptr && bt->kind == Type_Map) {
 				ClValue mptr = map_is_ptr ? cb_as_scalar(p, cb_emit_expr(p, base_expr)) : cb_addr_to_ptr(p, cb_emit_addr(p, base_expr));
 				cbValue key = cb_emit_expr(p, lhs[0]->IndexExpr.index, bt->Map.key);
-				cbValue val = cb_emit_expr(p, rhs[0], bt->Map.value);
-				cb_emit_map_set(p, mptr, bt, key, val, lhs[0]);
+				if (op == Token_Eq) {
+					cbValue val = cb_emit_expr(p, rhs[0], bt->Map.value);
+					cb_emit_map_set(p, mptr, bt, key, val, lhs[0]);
+				} else if (op == Token_CmpAndEq || op == Token_CmpOrEq) {
+					ClValue val_ptr = cb_emit_map_get_ptr(p, mptr, bt, key);
+					ClValue present = cl_icmp(p->b, CL_ICC_NE, val_ptr, cl_iconst(p->b, CL_I64, 0));
+					ClVar cur_var = cl_declare_var(p->b, CL_I8);
+					cl_def_var(p->b, cur_var, cl_iconst(p->b, CL_I8, 0));
+					ClBlock pres_blk = cl_block_new(p->b);
+					ClBlock after_load = cl_block_new(p->b);
+					cb_emit_brif(p, present, pres_blk, after_load);
+					cb_start_block(p, pres_blk);
+					cl_def_var(p->b, cur_var, cb_ensure_i1_bool(p, cb_as_scalar(p, cb_load_from_ptr(p, val_ptr, bt->Map.value)), bt->Map.value));
+					cb_emit_jump(p, after_load);
+					cb_start_block(p, after_load);
+					ClValue lv = cl_use_var(p->b, cur_var);
+					ClBlock eval_blk = cl_block_new(p->b);
+					ClBlock done_blk = cl_block_new(p->b);
+					if (op == Token_CmpAndEq) cb_emit_brif(p, lv, eval_blk, done_blk);
+					else cb_emit_brif(p, lv, done_blk, eval_blk);
+					cb_start_block(p, eval_blk);
+					cbValue rv = cb_emit_convert(p, cb_emit_expr(p, rhs[0], bt->Map.value), bt->Map.value);
+					cb_emit_map_set(p, mptr, bt, key, rv, lhs[0]);
+					cb_emit_jump(p, done_blk);
+					cb_start_block(p, done_blk);
+				} else {
+					cbValue rhs_v = cb_emit_expr(p, rhs[0]);
+					ClValue val_ptr = cb_emit_map_get_ptr(p, mptr, bt, key);
+					ClValue present = cl_icmp(p->b, CL_ICC_NE, val_ptr, cl_iconst(p->b, CL_I64, 0));
+					ClBlock pres_blk = cl_block_new(p->b);
+					ClBlock miss_blk = cl_block_new(p->b);
+					ClBlock done_blk = cl_block_new(p->b);
+					cb_emit_brif(p, present, pres_blk, miss_blk);
+					cb_start_block(p, pres_blk);
+					cbValue old_v = cb_load_from_ptr(p, val_ptr, bt->Map.value);
+					cbValue new_v = cb_emit_convert(p, cb_emit_binary_op(p, op, old_v, rhs_v, bt->Map.value), bt->Map.value);
+					cb_store_to_ptr(p, val_ptr, new_v, bt->Map.value);
+					cb_emit_jump(p, done_blk);
+					cb_start_block(p, miss_blk);
+					cbValue zero_v = cb_zero_value(p, bt->Map.value);
+					cbValue ins_v = cb_emit_convert(p, cb_emit_binary_op(p, op, zero_v, rhs_v, bt->Map.value), bt->Map.value);
+					cb_emit_map_set(p, mptr, bt, key, ins_v, lhs[0]);
+					cb_emit_jump(p, done_blk);
+					cb_start_block(p, done_blk);
+				}
 				break;
 			}
 		}
@@ -1336,12 +1396,12 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 		}
 		cb_emit_stmt(p, stmt->WithStmt.opener);
 		cb_emit_stmt(p, stmt->WithStmt.body);
+		cb_pop_defers_to_scope(p, my_depth);
 		if (has_label) {
 			if (!p->block_terminated) cb_emit_jump(p, label_exit);
 			cb_start_block(p, label_exit);
 			array_pop(&p->loops);
 		}
-		cb_pop_defers_to_scope(p, my_depth);
 		p->scope_depth--;
 		break;
 	}

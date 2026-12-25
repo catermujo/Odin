@@ -409,6 +409,36 @@ gb_internal ClGlobalValue cb_import_global(cbProcedure *p, Entity *e) {
 gb_internal void cb_queue_proc(cbGenerator *gen, Entity *e) {
 	if (e == nullptr || e->kind != Entity_Procedure) return;
 	if (e->Procedure.is_foreign) return;
+	if ((e->flags & EntityFlag_Disabled) != 0) return;
 	if (ptr_set_update(&gen->queued_procs, e)) return;
 	array_add(&gen->proc_queue, e);
+}
+
+gb_internal ClFuncId cb_declare_anon_proc(cbGenerator *gen, Ast *proc_lit, Type *proc_type) {
+	if (proc_lit == nullptr) return CL_INVALID_ID;
+	if (ClFuncId *found = map_get(&gen->anon_proc_ids, proc_lit)) {
+		return *found;
+	}
+	Type *pt = proc_lit->tav.type != nullptr ? proc_lit->tav.type : proc_type;
+	Type *bt = pt != nullptr ? base_type(pt) : nullptr;
+	if (bt == nullptr || bt->kind != Type_Proc) {
+		cb_errorf(gen, "cranelift: nested proc literal has non-proc type");
+		return CL_INVALID_ID;
+	}
+	gbString s = gb_string_make(permanent_allocator(), "anon_proc__");
+	s = gb_string_append_fmt(s, "%llu", cast(unsigned long long)(++gen->anon_counter));
+	String name = make_string(cast(u8 *)s, gb_string_length(s));
+	cbProcSig *sig = cb_compute_proc_sig(gen, pt, false, false, bt->Proc.c_vararg);
+	char *cname = alloc_cstring(temporary_allocator(), name);
+	char *err = nullptr;
+	ClFuncId fid = cl_declare_func(gen->mod, cname, CL_LINKAGE_LOCAL, sig->cl_sig, &err);
+	if (fid == CL_INVALID_ID) {
+		cb_report_error("cl_declare_func(anon) failed", err);
+		gen->had_error = true;
+		return CL_INVALID_ID;
+	}
+	map_set(&gen->anon_proc_ids, proc_lit, fid);
+	cbAnonProc ap = {fid, pt, name, sig, proc_lit};
+	array_add(&gen->anon_procs, ap);
+	return fid;
 }

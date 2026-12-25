@@ -38,6 +38,7 @@ gb_internal bool cb_init_generator(cbGenerator *gen, Checker *c) {
 	linker_data_init(gen, gen->info, init_fullpath);
 
 	map_init(&gen->func_ids);
+	map_init(&gen->anon_proc_ids);
 	map_init(&gen->data_ids);
 	map_init(&gen->proc_sigs);
 	map_init(&gen->entity_names);
@@ -487,11 +488,15 @@ gb_internal bool cb_generate_code(cbGenerator *gen, CodeGenGlobalPlan const &pla
 		if (d == nullptr) continue;
 		Entity *e = d->entity;
 		if (e == nullptr || e->kind != Entity_Variable) continue;
+		if (e->scope == nullptr || (e->scope->flags & ScopeFlag_File) == 0) continue;
 		if (e == gen->type_table_entity || e == gen->args_entity) continue;
 		if (e->min_dep_count.load(std::memory_order_relaxed) == 0 && !e->Variable.is_export) {
 			continue;
 		}
-		if (cb_is_zero_sized(e->type)) continue;
+		if (cb_is_zero_sized(e->type)) {
+			cb_define_zero_global(gen, e);
+			continue;
+		}
 		if (!cb_try_define_static_global(gen, e, d->init_expr)) {
 			cb_define_zero_global(gen, e);
 			array_add(&gen->nonconst_globals, e);
@@ -499,13 +504,47 @@ gb_internal bool cb_generate_code(cbGenerator *gen, CodeGenGlobalPlan const &pla
 	}
 
 	// Also emit any other used global variables not in variable_init_order (e.g. uninitialized globals)
+	auto cb_entity_cmp = [](void const *ap, void const *bp) -> i32 {
+		Entity *a = *cast(Entity *const *)ap;
+		Entity *b = *cast(Entity *const *)bp;
+		String apkg = (a->pkg != nullptr) ? a->pkg->name : str_lit("");
+		String bpkg = (b->pkg != nullptr) ? b->pkg->name : str_lit("");
+		i32 c = string_compare(apkg, bpkg);
+		if (c != 0) return c;
+		if (a->token.pos.file_id != b->token.pos.file_id) {
+			String af = get_file_path_string(a->token.pos.file_id);
+			String bf = get_file_path_string(b->token.pos.file_id);
+			c = string_compare(af, bf);
+			if (c != 0) return c;
+		}
+		if (a->token.pos.offset != b->token.pos.offset) {
+			return a->token.pos.offset < b->token.pos.offset ? -1 : 1;
+		}
+		c = string_compare(a->token.string, b->token.string);
+		if (c != 0) return c;
+		if (a->kind != b->kind) return a->kind < b->kind ? -1 : 1;
+		Type *at = (a->kind == Entity_Procedure && proc_entity_full_type(a) != nullptr) ? proc_entity_full_type(a) : a->type;
+		Type *bt = (b->kind == Entity_Procedure && proc_entity_full_type(b) != nullptr) ? proc_entity_full_type(b) : b->type;
+		u64 ah = at != nullptr ? type_hash_canonical_type(default_type(at)) : 0;
+		u64 bh = bt != nullptr ? type_hash_canonical_type(default_type(bt)) : 0;
+		if (ah != bh) return ah < bh ? -1 : 1;
+		return 0;
+	};
+	Array<Entity *> extra_globals = {};
+	array_init(&extra_globals, temporary_allocator());
 	for (Entity *e : gen->info->entities) {
 		if (e == nullptr || e->kind != Entity_Variable) continue;
+		if (e->scope == nullptr || (e->scope->flags & ScopeFlag_File) == 0) continue;
 		if (e == gen->type_table_entity || e == gen->args_entity) continue;
 		if (!e->Variable.is_global) continue;
 		if (e->min_dep_count.load(std::memory_order_relaxed) == 0 && !e->Variable.is_export) continue;
-		if (cb_is_zero_sized(e->type)) continue;
 		if (map_get(&gen->data_ids, e) != nullptr) continue;
+		array_add(&extra_globals, e);
+	}
+	if (extra_globals.count > 1) {
+		gb_sort_array(extra_globals.data, extra_globals.count, cb_entity_cmp);
+	}
+	for (Entity *e : extra_globals) {
 		cb_define_zero_global(gen, e);
 	}
 
@@ -529,11 +568,19 @@ gb_internal bool cb_generate_code(cbGenerator *gen, CodeGenGlobalPlan const &pla
 		cb_declare_proc(gen, fe);
 	}
 	if (build_context.build_mode == BuildMode_DynamicLibrary || build_context.no_entry_point) {
+		Array<Entity *> export_procs = {};
+		array_init(&export_procs, temporary_allocator());
 		for (Entity *e : gen->info->entities) {
 			if (e != nullptr && e->kind == Entity_Procedure && !e->Procedure.is_foreign &&
 			    (e->Procedure.is_export || (e->flags & EntityFlag_Require) != 0)) {
-				cb_declare_proc(gen, e);
+				array_add(&export_procs, e);
 			}
+		}
+		if (export_procs.count > 1) {
+			gb_sort_array(export_procs.data, export_procs.count, cb_entity_cmp);
+		}
+		for (Entity *e : export_procs) {
+			cb_declare_proc(gen, e);
 		}
 	}
 

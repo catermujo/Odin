@@ -104,18 +104,8 @@ gb_internal bool cb_emit_proc_body_node(cbGenerator *gen, Entity *e, Type *type,
 	if (sig->has_context) {
 		p.has_context = true;
 		p.context_ptr = cl_block_param(p.b, p.entry_block, cast(size_t)(param_idx++));
-	}
-	if (p.mutates_context) {
-		i64 ctx_sz = t_context != nullptr ? gb_max(1, type_size_of(t_context)) : 128;
-		ClStackSlot ctx_slot = cl_create_stack_slot(p.b, cast(u32)ctx_sz, 3);
-		ClValue local_ctx = cl_stack_addr(p.b, CL_I64, ctx_slot, 0);
-		if (p.has_context) {
-			cb_emit_memcpy(&p, local_ctx, p.context_ptr, ctx_sz, 8, 8);
-		} else {
-			cb_emit_memset_zero(&p, local_ctx, ctx_sz, 8);
-		}
-		p.has_context = true;
-		p.context_ptr = local_ctx;
+		p.context_is_param = true;
+		p.context_copy_defer_count = 0;
 	}
 
 	// Bind named return locals
@@ -124,6 +114,11 @@ gb_internal bool cb_emit_proc_body_node(cbGenerator *gen, Entity *e, Type *type,
 		for (isize i = 0; i < rtup->variables.count; i++) {
 			Entity *re = rtup->variables[i];
 			cbLocal *rl = cb_create_local(&p, re->token.string.len != 0 ? re : nullptr, re->type);
+			ParameterValue pv = entity_variable_param_value(re);
+			if (pv.kind != ParameterValue_Invalid) {
+				cbValue init = cb_emit_param_value(&p, re->type, &pv, nullptr);
+				cb_store_addr(&p, cb_local_to_addr(&p, rl), init);
+			}
 			array_add(&p.named_results, rl);
 		}
 	}
@@ -144,7 +139,7 @@ gb_internal bool cb_emit_proc_body_node(cbGenerator *gen, Entity *e, Type *type,
 }
 
 gb_internal bool cb_emit_proc_body(cbGenerator *gen, Entity *e) {
-	if (e->Procedure.is_foreign) return true;
+	if (e->Procedure.is_foreign || (e->flags & EntityFlag_Disabled) != 0) return true;
 	DeclInfo *decl = decl_info_of_entity(e);
 	if (decl == nullptr || decl->proc_lit == nullptr || decl->proc_lit->ProcLit.body == nullptr) {
 		return true;

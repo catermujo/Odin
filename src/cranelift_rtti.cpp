@@ -115,7 +115,8 @@ gb_internal cbValue cb_emit_source_code_location(cbProcedure *p, String proc_nam
 
 gb_internal ClFuncId cb_get_equal_proc_id(cbGenerator *gen, Type *type) {
 	type = base_type(type);
-	if (ClFuncId *found = map_get(&gen->equal_proc_ids, type)) {
+	u64 key = type_hash_canonical_type(default_type(type));
+	if (ClFuncId *found = map_get(&gen->equal_proc_ids, key)) {
 		return *found;
 	}
 	char *err = nullptr;
@@ -134,7 +135,7 @@ gb_internal ClFuncId cb_get_equal_proc_id(cbGenerator *gen, Type *type) {
 		cl_sig_free(csig);
 		return CL_INVALID_ID;
 	}
-	map_set(&gen->equal_proc_ids, type, fid);
+	map_set(&gen->equal_proc_ids, key, fid);
 
 	cbProcSig ps = {};
 	ps.odin_cc = ProcCC_Contextless;
@@ -270,7 +271,8 @@ gb_internal ClFuncId cb_get_equal_proc_id(cbGenerator *gen, Type *type) {
 
 gb_internal ClFuncId cb_get_hasher_proc_id(cbGenerator *gen, Type *type) {
 	type = core_type(type);
-	if (ClFuncId *found = map_get(&gen->hasher_proc_ids, type)) {
+	u64 key = type_hash_canonical_type(default_type(type));
+	if (ClFuncId *found = map_get(&gen->hasher_proc_ids, key)) {
 		return *found;
 	}
 	char *err = nullptr;
@@ -289,7 +291,7 @@ gb_internal ClFuncId cb_get_hasher_proc_id(cbGenerator *gen, Type *type) {
 		cl_sig_free(csig);
 		return CL_INVALID_ID;
 	}
-	map_set(&gen->hasher_proc_ids, type, fid);
+	map_set(&gen->hasher_proc_ids, key, fid);
 
 	cbProcSig ps = {};
 	ps.odin_cc = ProcCC_Contextless;
@@ -376,7 +378,8 @@ gb_internal ClFuncId cb_get_hasher_proc_id(cbGenerator *gen, Type *type) {
 /* -------------------------------------------------------------------------- */
 
 gb_internal ClDataId cb_get_map_cell_info_data(cbGenerator *gen, Type *type) {
-	if (ClDataId *found = map_get(&gen->map_cell_info_ids, type)) {
+	u64 key = type_hash_canonical_type(default_type(type));
+	if (ClDataId *found = map_get(&gen->map_cell_info_ids, key)) {
 		return *found;
 	}
 	i64 cell_size = 0, cell_len = 0;
@@ -388,13 +391,14 @@ gb_internal ClDataId cb_get_map_cell_info_data(cbGenerator *gen, Type *type) {
 		cast(u64)cell_len,
 	};
 	ClDataId did = cb_intern_rodata_blob(gen, fields, sizeof(fields), 8, nullptr, 0, ".mci.");
-	map_set(&gen->map_cell_info_ids, type, did);
+	map_set(&gen->map_cell_info_ids, key, did);
 	return did;
 }
 
 gb_internal ClDataId cb_get_map_info_data(cbGenerator *gen, Type *map_type) {
 	map_type = base_type(map_type);
-	if (ClDataId *found = map_get(&gen->map_info_ids, map_type)) {
+	u64 key = type_hash_canonical_type(default_type(map_type));
+	if (ClDataId *found = map_get(&gen->map_info_ids, key)) {
 		return *found;
 	}
 	ClDataId ks_id = cb_get_map_cell_info_data(gen, map_type->Map.key);
@@ -410,7 +414,7 @@ gb_internal ClDataId cb_get_map_info_data(cbGenerator *gen, Type *map_type) {
 		{24, CL_RELOC_FUNC, equal_id,  0},
 	};
 	ClDataId did = cb_intern_rodata_blob(gen, buf, sizeof(buf), 8, relocs, 4, ".mi.");
-	map_set(&gen->map_info_ids, map_type, did);
+	map_set(&gen->map_info_ids, key, did);
 	return did;
 }
 
@@ -480,6 +484,15 @@ gb_internal Type *cb_type_info_record_type(Type *t) {
 gb_internal ClDataId cb_ti_ptr_for_type(cbGenerator *gen, Type *t) {
 	if (t == nullptr) return CL_INVALID_ID;
 	t = default_type(t);
+	if (t == t_llvm_bool) t = t_bool;
+	if (gen->type_info_slot_by_hash.count > 0) {
+		u64 h = type_hash_canonical_type(t);
+		if (isize *slot = map_get(&gen->type_info_slot_by_hash, h)) {
+			if (*slot > 0 && *slot < gen->type_info_count) {
+				return gen->type_info_ids[*slot];
+			}
+		}
+	}
 	isize idx = type_info_index(gen->info, t, false);
 	if (idx <= 0 || idx >= gen->type_info_count) return CL_INVALID_ID;
 	return gen->type_info_ids[idx];
@@ -547,24 +560,56 @@ gb_internal void cb_emit_type_info_data(cbGenerator *gen) {
 		cl_define_data(gen->mod, z0, nullptr, cast(size_t)sz0, true, cast(u64)al0, nullptr, nullptr, 0, &err);
 	}
 
-	bool *handled = gb_alloc_array(temporary_allocator(), bool, count);
-	gb_zero_size(handled, count * sizeof(bool));
-	handled[0] = true;
-
+	// Re-hash occupied type_info entries in deterministic canonical hash order so
+	// type_table slots and __$ti-* symbols do not depend on parallel checker scheduling.
+	struct cbTiEntry {
+		Type *type;
+		u64   hash;
+	};
+	Array<cbTiEntry> entries = {};
+	array_init(&entries, temporary_allocator());
 	for (isize i = 0; i < count; i++) {
 		auto const &tt = gen->info->type_info_types_hash_map[i];
-		if (tt.type == nullptr || tt.type == t_invalid) continue;
-		isize idx = type_info_index(gen->info, tt, false);
-		if (idx <= 0 || idx >= count || handled[idx]) continue;
-		handled[idx] = true;
+		if (tt.type == nullptr || tt.type == t_invalid || tt.hash == 0) continue;
+		cbTiEntry e = {tt.type, tt.hash};
+		array_add(&entries, e);
+	}
+	auto cb_ti_entry_cmp = [](void const *ap, void const *bp) -> i32 {
+		cbTiEntry const *a = cast(cbTiEntry const *)ap;
+		cbTiEntry const *b = cast(cbTiEntry const *)bp;
+		if (a->hash != b->hash) return a->hash < b->hash ? -1 : 1;
+		return 0;
+	};
+	if (entries.count > 1) {
+		gb_sort_array(entries.data, entries.count, cb_ti_entry_cmp);
+	}
+
+	Type **slot_types = gb_alloc_array(temporary_allocator(), Type *, count);
+	gb_zero_size(slot_types, count * sizeof(Type *));
+	map_init(&gen->type_info_slot_by_hash, gb_max(16, entries.count));
+
+	for (isize ei = 0; ei < entries.count; ei++) {
+		cbTiEntry const &e = entries[ei];
+		if (map_get(&gen->type_info_slot_by_hash, e.hash) != nullptr) continue;
+		isize slot = type_info_table_home_index(e.hash, count);
+		for (;;) {
+			if (slot == 0 || slot_types[slot] != nullptr) {
+				slot = (slot + 1) % count;
+				continue;
+			}
+			break;
+		}
+		slot_types[slot] = e.type;
+		map_set(&gen->type_info_slot_by_hash, e.hash, slot);
+	}
+
+	// Pre-declare every occupied slot in deterministic ascending slot order.
+	for (isize idx = 1; idx < count; idx++) {
+		if (slot_types[idx] == nullptr) continue;
 		char name[64] = {};
 		gb_snprintf(name, 63, "__$ti-%lld", cast(long long)idx);
 		gen->type_info_ids[idx] = cl_declare_data(gen->mod, name, CL_LINKAGE_LOCAL, false, false, &err);
 	}
-
-	// Reset handled and populate every record.
-	gb_zero_size(handled, count * sizeof(bool));
-	handled[0] = true;
 
 	i64 ti_align = gb_max(1, type_align_of(t_type_info));
 	Type *ti_bt = base_type(t_type_info);
@@ -576,13 +621,9 @@ gb_internal void cb_emit_type_info_data(cbGenerator *gen) {
 	i64 var_tag_off = align_formula(t_type_info_variant->Union.variant_block_size, union_tag_size(t_type_info_variant));
 	i64 var_tag_sz  = union_tag_size(t_type_info_variant);
 
-	for (isize i = 0; i < count; i++) {
-		auto const &tt = gen->info->type_info_types_hash_map[i];
-		Type *t = tt.type;
-		if (t == nullptr || t == t_invalid) continue;
-		isize idx = type_info_index(gen->info, tt, false);
-		if (idx <= 0 || idx >= count || handled[idx]) continue;
-		handled[idx] = true;
+	for (isize idx = 1; idx < count; idx++) {
+		Type *t = slot_types[idx];
+		if (t == nullptr) continue;
 
 		Type *rec = cb_type_info_record_type(t);
 		Type *rec_bt = rec != nullptr ? base_type(rec) : ti_bt;
