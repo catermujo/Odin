@@ -1298,6 +1298,65 @@ gb_internal cbValue cb_emit_binary_op(cbProcedure *p, TokenKind op, cbValue lhs,
 		};
 		ClValue lbase = (l_arr && lhs.kind != cbVal_Scalars) ? cb_value_to_ptr(p, lhs) : 0;
 		ClValue rbase = (r_arr && rhs.kind != cbVal_Scalars) ? cb_value_to_ptr(p, rhs) : 0;
+		bool use_loop = (n > 16 || type_size_of(arr_t) > build_context.max_simd_align);
+		bool loop_addrs_ok = (!l_arr || lhs.kind != cbVal_Scalars) && (!r_arr || rhs.kind != cbVal_Scalars);
+		Type *l_et = nullptr, *r_et = nullptr;
+		if (l_arr) arr_elem_and_count(lt, &l_et, nullptr);
+		if (r_arr) arr_elem_and_count(rt, &r_et, nullptr);
+		if (use_loop && loop_addrs_ok) {
+			i64 lesz = l_arr ? type_size_of(l_et) : 0;
+			i64 resz_in = r_arr ? type_size_of(r_et) : 0;
+			if (op == Token_CmpEq || op == Token_NotEq) {
+				ClVar idx_v = cl_declare_var(p->b, CL_I64);
+				ClVar res_v = cl_declare_var(p->b, CL_I8);
+				cl_def_var(p->b, idx_v, cl_iconst(p->b, CL_I64, 0));
+				cl_def_var(p->b, res_v, cl_iconst(p->b, CL_I8, op == Token_CmpEq ? 1 : 0));
+				ClBlock hdr = cl_block_new(p->b);
+				ClBlock body = cl_block_new(p->b);
+				ClBlock ne_blk = cl_block_new(p->b);
+				ClBlock next_blk = cl_block_new(p->b);
+				ClBlock done = cl_block_new(p->b);
+				cb_emit_jump(p, hdr);
+				cb_start_block(p, hdr);
+				ClValue idx = cl_use_var(p->b, idx_v);
+				cb_emit_brif(p, cl_icmp(p->b, CL_ICC_SLT, idx, cl_iconst(p->b, CL_I64, n)), body, done);
+				cb_start_block(p, body);
+				cbValue lk = l_arr ? cb_load_from_ptr(p, cl_iadd(p->b, lbase, cl_imul(p->b, idx, cl_iconst(p->b, CL_I64, lesz))), l_et) : lhs;
+				cbValue rk = r_arr ? cb_load_from_ptr(p, cl_iadd(p->b, rbase, cl_imul(p->b, idx, cl_iconst(p->b, CL_I64, resz_in))), r_et) : rhs;
+				ClValue ck = cb_ensure_i1_bool(p, cb_as_scalar(p, cb_emit_binary_op(p, Token_CmpEq, lk, rk, t_bool)), t_bool);
+				cb_emit_brif(p, ck, next_blk, ne_blk);
+				cb_start_block(p, ne_blk);
+				cl_def_var(p->b, res_v, cl_iconst(p->b, CL_I8, op == Token_CmpEq ? 0 : 1));
+				cb_emit_jump(p, done);
+				cb_start_block(p, next_blk);
+				cl_def_var(p->b, idx_v, cl_iadd(p->b, idx, cl_iconst(p->b, CL_I64, 1)));
+				cb_emit_jump(p, hdr);
+				cb_start_block(p, done);
+				return cb_scalar_value(cb_bool_to_type(p, cl_use_var(p->b, res_v), result_type), result_type);
+			}
+			i64 rsz = gb_max(1, type_size_of(result_type)), ral = gb_max(1, type_align_of(result_type));
+			i64 resz = type_size_of(res_et);
+			ClValue out_ptr = cb_alloc_temp_ptr(p, rsz, ral);
+			ClVar idx_v = cl_declare_var(p->b, CL_I64);
+			cl_def_var(p->b, idx_v, cl_iconst(p->b, CL_I64, 0));
+			ClBlock hdr = cl_block_new(p->b);
+			ClBlock body = cl_block_new(p->b);
+			ClBlock done = cl_block_new(p->b);
+			cb_emit_jump(p, hdr);
+			cb_start_block(p, hdr);
+			ClValue idx = cl_use_var(p->b, idx_v);
+			cb_emit_brif(p, cl_icmp(p->b, CL_ICC_SLT, idx, cl_iconst(p->b, CL_I64, n)), body, done);
+			cb_start_block(p, body);
+			cbValue lk = l_arr ? cb_load_from_ptr(p, cl_iadd(p->b, lbase, cl_imul(p->b, idx, cl_iconst(p->b, CL_I64, lesz))), l_et) : lhs;
+			cbValue rk = r_arr ? cb_load_from_ptr(p, cl_iadd(p->b, rbase, cl_imul(p->b, idx, cl_iconst(p->b, CL_I64, resz_in))), r_et) : rhs;
+			cbValue er = cb_emit_binary_op(p, op, lk, rk, res_et);
+			ClValue dptr = cl_iadd(p->b, out_ptr, cl_imul(p->b, idx, cl_iconst(p->b, CL_I64, resz)));
+			cb_store_to_ptr(p, dptr, er, res_et);
+			cl_def_var(p->b, idx_v, cl_iadd(p->b, idx, cl_iconst(p->b, CL_I64, 1)));
+			cb_emit_jump(p, hdr);
+			cb_start_block(p, done);
+			return cbValue{cbVal_Addr, result_type, {out_ptr}};
+		}
 		if (op == Token_CmpEq || op == Token_NotEq) {
 			ClValue acc = cl_iconst(p->b, CL_I8, 1);
 			for (i64 k = 0; k < n; k++) {
@@ -8419,7 +8478,9 @@ gb_internal cbValue cb_emit_expr_inner(cbProcedure *p, Ast *expr, Type *type_hin
 			return cb_scalar_value(cb_bool_to_type(p, cl_use_var(p->b, res_var), t), t);
 		}
 		cbValue lhs = cb_emit_expr(p, expr->BinaryExpr.left);
-		lhs = cb_snapshot_if_addr(p, lhs);
+		if (cb_expr_may_have_side_effects(expr->BinaryExpr.right)) {
+			lhs = cb_snapshot_if_addr(p, lhs);
+		}
 		cbValue rhs = cb_emit_expr(p, expr->BinaryExpr.right);
 		Type *res_t = t;
 		if (res_t != nullptr && base_type(res_t)->kind == Type_Union) {

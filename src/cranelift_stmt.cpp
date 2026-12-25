@@ -339,6 +339,103 @@ gb_internal void cb_unpack_multi_assign_rhs(cbProcedure *p, Slice<Ast *> rhs, Ar
 	}
 }
 
+gb_internal Ast *cb_strip_simple_lhs_expr(Ast *expr) {
+	while (expr != nullptr && expr->kind == Ast_ParenExpr) {
+		expr = expr->ParenExpr.expr;
+	}
+	return expr;
+}
+
+gb_internal bool cb_is_same_simple_lhs_expr(Ast *lhs, Ast *rhs) {
+	lhs = cb_strip_simple_lhs_expr(lhs);
+	rhs = cb_strip_simple_lhs_expr(rhs);
+	if (lhs == rhs) return lhs != nullptr;
+	if (lhs == nullptr || rhs == nullptr || lhs->kind != rhs->kind) return false;
+	switch (lhs->kind) {
+	case Ast_Ident: {
+		if (is_blank_ident(lhs) || is_blank_ident(rhs)) return false;
+		Entity *le = lhs->Ident.entity.load();
+		Entity *re = rhs->Ident.entity.load();
+		if (le != nullptr || re != nullptr) return le == re;
+		return lhs->Ident.hash == rhs->Ident.hash && lhs->Ident.token.string == rhs->Ident.token.string;
+	}
+	case Ast_DerefExpr:
+		return cb_is_same_simple_lhs_expr(lhs->DerefExpr.expr, rhs->DerefExpr.expr);
+	case Ast_SelectorExpr:
+		return cb_is_same_simple_lhs_expr(lhs->SelectorExpr.expr, rhs->SelectorExpr.expr) &&
+		       cb_is_same_simple_lhs_expr(lhs->SelectorExpr.selector, rhs->SelectorExpr.selector);
+	default:
+		return false;
+	}
+}
+
+gb_internal bool cb_try_emit_fixed_array_assign_loop(cbProcedure *p, TokenKind bin_op, cbAddr dst, Ast *rhs_expr, bool rhs_on_left = false) {
+	if (dst.kind != cbAddr_Mem || dst.type == nullptr) return false;
+	Type *arr_bt = base_type(dst.type);
+	if (arr_bt == nullptr || (arr_bt->kind != Type_Array && arr_bt->kind != Type_EnumeratedArray)) return false;
+	Type *elem_t = (arr_bt->kind == Type_Array) ? arr_bt->Array.elem : arr_bt->EnumeratedArray.elem;
+	i64 n = (arr_bt->kind == Type_Array) ? arr_bt->Array.count : arr_bt->EnumeratedArray.count;
+	if (n <= 16 && type_size_of(arr_bt) <= build_context.max_simd_align) return false;
+	if (rhs_expr == nullptr) return false;
+	Type *rhs_orig_t = rhs_expr->tav.type;
+	Type *rhs_bt = rhs_orig_t != nullptr ? base_type(type_deref(rhs_orig_t)) : nullptr;
+	if (bin_op == Token_Mul && rhs_bt != nullptr && rhs_bt->kind == Type_Matrix) return false;
+	bool rhs_is_arr_like = rhs_bt != nullptr && (rhs_bt->kind == Type_Array || rhs_bt->kind == Type_EnumeratedArray);
+	ExactValue rhs_ev = rhs_expr->tav.value();
+	bool rhs_is_broadcast_const = rhs_is_arr_like &&
+	                              rhs_expr->tav.mode == Addressing_Constant &&
+	                              rhs_ev.kind != ExactValue_Invalid &&
+	                              rhs_ev.kind != ExactValue_Compound;
+
+	ClValue x_ptr = dst.ptr;
+	i64 elem_sz = type_size_of(elem_t);
+	bool rhs_is_arr_runtime = false;
+	ClValue y_ptr = 0;
+	Type *y_elem_t = elem_t;
+	i64 y_elem_sz = elem_sz;
+	cbValue elem_rhs = {};
+
+	if (rhs_is_arr_like && !rhs_is_broadcast_const) {
+		cbValue rv = cb_emit_expr(p, rhs_expr, dst.type);
+		y_ptr = cb_value_to_ptr(p, rv);
+		Type *y_bt = rv.type != nullptr ? base_type(rv.type) : rhs_bt;
+		y_elem_t = (y_bt->kind == Type_Array) ? y_bt->Array.elem : y_bt->EnumeratedArray.elem;
+		y_elem_sz = type_size_of(y_elem_t);
+		rhs_is_arr_runtime = true;
+	} else if (rhs_is_broadcast_const) {
+		elem_rhs = cb_emit_const_value(p, rhs_ev, elem_t);
+	} else {
+		cbValue rv = cb_emit_expr(p, rhs_expr);
+		bool is_shift = (bin_op == Token_Shl || bin_op == Token_Shr);
+		bool is_untyped = rhs_expr->tav.type != nullptr && is_type_untyped(rhs_expr->tav.type);
+		elem_rhs = (!is_shift || is_untyped) ? cb_emit_convert(p, rv, elem_t) : rv;
+	}
+
+	ClVar idx_v = cl_declare_var(p->b, CL_I64);
+	cl_def_var(p->b, idx_v, cl_iconst(p->b, CL_I64, 0));
+	ClBlock hdr = cl_block_new(p->b);
+	ClBlock body = cl_block_new(p->b);
+	ClBlock done = cl_block_new(p->b);
+	cb_emit_jump(p, hdr);
+	cb_start_block(p, hdr);
+	ClValue idx = cl_use_var(p->b, idx_v);
+	cb_emit_brif(p, cl_icmp(p->b, CL_ICC_SLT, idx, cl_iconst(p->b, CL_I64, n)), body, done);
+	cb_start_block(p, body);
+	ClValue xp = cl_iadd(p->b, x_ptr, cl_imul(p->b, idx, cl_iconst(p->b, CL_I64, elem_sz)));
+	cbValue lv = cb_load_from_ptr(p, xp, elem_t);
+	cbValue rv = rhs_is_arr_runtime
+	    ? cb_load_from_ptr(p, cl_iadd(p->b, y_ptr, cl_imul(p->b, idx, cl_iconst(p->b, CL_I64, y_elem_sz))), y_elem_t)
+	    : elem_rhs;
+	cbValue res = rhs_on_left
+	    ? cb_emit_binary_op(p, bin_op, rv, lv, elem_t)
+	    : cb_emit_binary_op(p, bin_op, lv, rv, elem_t);
+	cb_store_to_ptr(p, xp, cb_emit_convert(p, res, elem_t), elem_t);
+	cl_def_var(p->b, idx_v, cl_iadd(p->b, idx, cl_iconst(p->b, CL_I64, 1)));
+	cb_emit_jump(p, hdr);
+	cb_start_block(p, done);
+	return true;
+}
+
 gb_internal cbLoopTarget *cb_find_loop_target(cbProcedure *p, Ast *label, bool is_continue) {
 	isize min_idx = p->inline_frames.count > 0 ? p->inline_frames[p->inline_frames.count - 1].loop_depth : 0;
 	if (label == nullptr) {
@@ -633,6 +730,29 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 		}
 
 		if (op == Token_Eq) {
+			// In-place loop for large fixed/enumerated array assignments (`a^ = a^ + rhs` or `a^ = rhs + a^`)
+			// so we never materialize multi-megabyte stack temporaries.
+			if (lhs.count == 1 && rhs.count == 1 && !is_blank_ident(lhs[0])) {
+				Ast *lhs_expr = cb_strip_simple_lhs_expr(lhs[0]);
+				Ast *rhs_expr = cb_strip_simple_lhs_expr(rhs[0]);
+				Type *lbt = lhs_expr->tav.type != nullptr ? base_type(lhs_expr->tav.type) : nullptr;
+				if (lbt != nullptr && (lbt->kind == Type_Array || lbt->kind == Type_EnumeratedArray) &&
+				    rhs_expr != nullptr && rhs_expr->kind == Ast_BinaryExpr) {
+					TokenKind bop = rhs_expr->BinaryExpr.op.kind;
+					if (!token_is_comparison(bop) && bop != Token_CmpAnd && bop != Token_CmpOr) {
+						bool same_left = cb_is_same_simple_lhs_expr(lhs_expr, rhs_expr->BinaryExpr.left);
+						bool same_right = !same_left && cb_is_same_simple_lhs_expr(lhs_expr, rhs_expr->BinaryExpr.right);
+						if (same_left || same_right) {
+							cbAddr dst = cb_emit_addr(p, lhs[0]);
+							Ast *other = same_left ? rhs_expr->BinaryExpr.right : rhs_expr->BinaryExpr.left;
+							if (cb_try_emit_fixed_array_assign_loop(p, bop, dst, other, same_right)) {
+								break;
+							}
+						}
+					}
+				}
+			}
+
 			// Evaluate ALL RHS values before writing any LHS (handles swaps: a, b = b, a!).
 			Type **lhs_types = gb_alloc_array(temporary_allocator(), Type *, gb_max(1, lhs.count));
 			for (isize i = 0; i < lhs.count; i++) lhs_types[i] = lhs[i]->tav.type;
@@ -731,6 +851,10 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 		} else {
 			// Compound assignment: +=, -=, *=, /=, etc.
 			cbAddr dst = cb_emit_addr(p, lhs[0]);
+			TokenKind bin_op = cast(TokenKind)(cast(i32)op + (Token_Add - Token_AddEq));
+			if (cb_try_emit_fixed_array_assign_loop(p, bin_op, dst, rhs[0])) {
+				break;
+			}
 			cbValue lv = cb_load_addr(p, dst);
 			cbValue rv = cb_emit_expr(p, rhs[0]);
 			cbValue res = cb_emit_binary_op(p, op, lv, rv, dst.type);
