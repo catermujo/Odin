@@ -904,6 +904,10 @@ gb_internal void check_stmt(CheckerContext *ctx, Ast *node, u32 flags) {
 			out &= ~StateFlag_no_downcast_assert;
 		}
 
+		if (in & StateFlag_no_vectorize) {
+			out |= StateFlag_no_vectorize;
+		}
+
 		ctx->state_flags = out;
 	}
 

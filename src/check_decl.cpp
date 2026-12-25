@@ -2178,6 +2178,193 @@ gb_internal void check_global_variable_decl(CheckerContext *ctx, Entity *e, Ast 
 		checker_global_variable_timing_add(CheckerGlobalVariableTiming_InitVariable, time_stamp_time_now() - init_variable_start);
 	}
 	if (e->Variable.is_rodata && o.mode != Addressing_Constant) {
+		// Mirror lb_try_const_global_addr / lb_try_build_const_global_expr so @(rodata)
+		// accepts static-relocation slice-of-global, addr-of-global, and compound initializers.
+		auto is_const_global_addr_expr = [&](auto &self, Ast *expr, Type **out_type) -> bool {
+			expr = unparen_expr(expr);
+			if (expr == nullptr) {
+				return false;
+			}
+			switch (expr->kind) {
+			case Ast_Ident:
+			case Ast_SelectorExpr: {
+				if (expr->kind == Ast_SelectorExpr) {
+					ast_node(se, SelectorExpr, expr);
+					Entity *ve = entity_of_node(expr);
+					if (ve != nullptr && ve->kind == Entity_Variable &&
+					    ve->scope != nullptr &&
+					    ((ve->scope->flags & (ScopeFlag_Global|ScopeFlag_File|ScopeFlag_Pkg)) != 0 || (ve->flags & EntityFlag_Static) != 0) &&
+					    (ve->flags & EntityFlag_Using) == 0 &&
+					    entity_variable_cold(ve)->thread_local_model.len == 0) {
+						*out_type = ve->type;
+						return ve->type != nullptr;
+					}
+					Type *base_t = nullptr;
+					if (!self(self, se->expr, &base_t)) {
+						return false;
+					}
+					Type *bt = base_type(base_t);
+					if (bt->kind != Type_Struct || bt->Struct.is_raw_union || bt->Struct.soa_kind != StructSoa_None) {
+						return false;
+					}
+					Selection sel = lookup_field(bt, se->selector->Ident.interned, false);
+					if (sel.index.count == 0 || sel.indirect) {
+						return false;
+					}
+					Type *cur_t = base_t;
+					for (isize i = 0; i < sel.index.count; i++) {
+						Type *cur_bt = base_type(cur_t);
+						if (cur_bt->kind != Type_Struct || cur_bt->Struct.is_raw_union) {
+							return false;
+						}
+						cur_t = cur_bt->Struct.fields[sel.index[i]]->type;
+					}
+					*out_type = cur_t;
+					return cur_t != nullptr;
+				}
+				Entity *ve = entity_of_node(expr);
+				if (ve == nullptr || ve->kind != Entity_Variable) {
+					return false;
+				}
+				if (ve->scope == nullptr ||
+				    ((ve->scope->flags & (ScopeFlag_Global|ScopeFlag_File|ScopeFlag_Pkg)) == 0 && (ve->flags & EntityFlag_Static) == 0)) {
+					return false;
+				}
+				if ((ve->flags & EntityFlag_Using) != 0 || entity_variable_cold(ve)->thread_local_model.len != 0) {
+					return false;
+				}
+				*out_type = ve->type;
+				return ve->type != nullptr;
+			}
+			case Ast_IndexExpr: {
+				ast_node(ie, IndexExpr, expr);
+				if (ie->index == nullptr || ie->index->tav.mode != Addressing_Constant) {
+					return false;
+				}
+				Type *base_t = nullptr;
+				if (!self(self, ie->expr, &base_t)) {
+					return false;
+				}
+				Type *bt = base_type(base_t);
+				if (bt->kind != Type_Array && bt->kind != Type_EnumeratedArray) {
+					return false;
+				}
+				i64 count = bt->kind == Type_Array ? bt->Array.count : bt->EnumeratedArray.count;
+				i64 idx = exact_value_to_i64(ie->index->tav.value());
+				if (bt->kind == Type_EnumeratedArray) {
+					idx -= exact_value_to_i64(*bt->EnumeratedArray.min_value);
+				}
+				if (idx < 0 || idx >= count) {
+					return false;
+				}
+				*out_type = bt->kind == Type_Array ? bt->Array.elem : bt->EnumeratedArray.elem;
+				return *out_type != nullptr;
+			}
+			}
+			return false;
+		};
+		auto is_const_rodata_global_init = [&](auto &self, Ast *expr, Type *target_type) -> bool {
+			expr = unparen_expr(expr);
+			if (expr == nullptr || target_type == nullptr || is_type_any(target_type)) {
+				return false;
+			}
+			if (is_type_untyped_nil(expr->tav.type)) {
+				return true;
+			}
+			if (expr->tav.mode == Addressing_Constant && expr->tav.value().kind != ExactValue_Invalid) {
+				return true;
+			}
+			if (expr->kind == Ast_SliceExpr && is_type_slice(target_type)) {
+				ast_node(se, SliceExpr, expr);
+				Type *base_t = nullptr;
+				if (!is_const_global_addr_expr(is_const_global_addr_expr, se->expr, &base_t)) {
+					return false;
+				}
+				Type *bt = base_type(base_t);
+				if (bt->kind != Type_Array && bt->kind != Type_EnumeratedArray) {
+					return false;
+				}
+				i64 count = bt->kind == Type_Array ? bt->Array.count : bt->EnumeratedArray.count;
+				i64 lo = 0;
+				i64 hi = count;
+				if (se->low != nullptr) {
+					if (se->low->tav.mode != Addressing_Constant) return false;
+					lo = exact_value_to_i64(se->low->tav.value());
+				}
+				if (se->high != nullptr) {
+					if (se->high->tav.mode != Addressing_Constant) return false;
+					hi = exact_value_to_i64(se->high->tav.value());
+				}
+				return 0 <= lo && lo <= hi && hi <= count;
+			}
+			if (expr->kind == Ast_UnaryExpr && expr->UnaryExpr.op.kind == Token_And && is_type_pointer(target_type)) {
+				Type *addr_t = nullptr;
+				return is_const_global_addr_expr(is_const_global_addr_expr, expr->UnaryExpr.expr, &addr_t);
+			}
+			if (expr->kind == Ast_CompoundLit) {
+				ast_node(cl, CompoundLit, expr);
+				Type *bt = base_type(target_type);
+				if (cl->elems.count == 0) {
+					return true;
+				}
+				if (bt->kind == Type_Array || bt->kind == Type_EnumeratedArray) {
+					Type *elem_type = bt->kind == Type_Array ? bt->Array.elem : bt->EnumeratedArray.elem;
+					if (is_type_any(elem_type)) return false;
+					isize count = cast(isize)(bt->kind == Type_Array ? bt->Array.count : bt->EnumeratedArray.count);
+					if (cl->elems[0]->kind == Ast_FieldValue) {
+						for (isize i = 0; i < cl->elems.count; i++) {
+							ast_node(fv, FieldValue, cl->elems[i]);
+							if (!self(self, fv->value, elem_type)) return false;
+							if (is_ast_range(fv->field)) {
+								ast_node(re, BinaryExpr, fv->field);
+								if (re->left->tav.mode != Addressing_Constant || re->right->tav.mode != Addressing_Constant) return false;
+								i64 lo = exact_value_to_i64(re->left->tav.value());
+								i64 hi = exact_value_to_i64(re->right->tav.value());
+								if (re->op.kind != Token_RangeHalf) hi += 1;
+								if (bt->kind == Type_EnumeratedArray) {
+									i64 min_v = exact_value_to_i64(*bt->EnumeratedArray.min_value);
+									lo -= min_v;
+									hi -= min_v;
+								}
+								if (lo < 0 || hi > count) return false;
+							} else {
+								if (fv->field->tav.mode != Addressing_Constant) return false;
+								i64 idx = exact_value_to_i64(fv->field->tav.value());
+								if (bt->kind == Type_EnumeratedArray) {
+									idx -= exact_value_to_i64(*bt->EnumeratedArray.min_value);
+								}
+								if (idx < 0 || idx >= count) return false;
+							}
+						}
+						return true;
+					}
+					if (cl->elems.count > count) return false;
+					for (isize i = 0; i < cl->elems.count; i++) {
+						if (!self(self, cl->elems[i], elem_type)) return false;
+					}
+					return true;
+				}
+				if (bt->kind == Type_Struct && !bt->Struct.is_raw_union && bt->Struct.soa_kind == StructSoa_None) {
+					TypeStruct *st = &bt->Struct;
+					if (cl->elems[0]->kind == Ast_FieldValue) {
+						for (isize i = 0; i < cl->elems.count; i++) {
+							ast_node(fv, FieldValue, cl->elems[i]);
+							Selection sel = lookup_field_value(bt, fv->field, false);
+							if (sel.indirect || sel.index.count != 1) return false;
+							if (!self(self, fv->value, st->fields[sel.index[0]]->type)) return false;
+						}
+						return true;
+					}
+					if (cl->elems.count > st->fields.count) return false;
+					for (isize i = 0; i < cl->elems.count; i++) {
+						if (!self(self, cl->elems[i], st->fields[i]->type)) return false;
+					}
+					return true;
+				}
+			}
+			return false;
+		};
+		if (!is_const_rodata_global_init(is_const_rodata_global_init, o.expr, e->type)) {
 		u64 start = 0;
 		if (checker_global_variable_timing_state.enabled) {
 			start = time_stamp_time_now();
@@ -2206,6 +2393,7 @@ gb_internal void check_global_variable_decl(CheckerContext *ctx, Entity *e, Ast 
 		}
 		if (checker_global_variable_timing_state.enabled) {
 			checker_global_variable_timing_add(CheckerGlobalVariableTiming_RodataValidation, time_stamp_time_now() - start);
+		}
 		}
 	}
 

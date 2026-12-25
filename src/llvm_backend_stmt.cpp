@@ -1134,62 +1134,200 @@ gb_internal Ast *lb_strip_and_prefix(Ast *ident) {
 
 
 
-gb_internal void lb_build_range_interval(lbProcedure *p, AstBinaryExpr *node,
-                                         AstRangeStmt *rs, Scope *scope) {
-	bool ADD_EXTRA_WRAPPING_CHECK = true;
+struct lbBceAccess {
+	Ast *   index_expr;
+	Entity *container;
+	Entity *inv_base; // optional loop-invariant signed int added to iv (e.g., s[row_off + x + K])
+	i64     offset;
+};
+
+struct lbBceGroup {
+	Entity *container;
+	Entity *inv_base;
+	i64     min_off;
+	i64     max_off;
+};
+
+gb_internal bool lb_bce_is_local_or_param(Entity *e) {
+	if (e == nullptr || e->kind != Entity_Variable || e->scope == nullptr) {
+		return false;
+	}
+	if ((e->flags & EntityFlag_Static) != 0 || (e->flags & EntityFlag_Using) != 0) {
+		return false;
+	}
+	if ((e->scope->flags & (ScopeFlag_Global|ScopeFlag_File|ScopeFlag_Pkg)) != 0) {
+		return false;
+	}
+	if (e->Variable.is_foreign || entity_variable_cold(e)->thread_local_model.len != 0) {
+		return false;
+	}
+	return true;
+}
+
+gb_internal bool lb_bce_is_container_type(Type *t) {
+	if (t == nullptr) {
+		return false;
+	}
+	Type *bt = base_type(t);
+	return bt->kind == Type_Slice || bt->kind == Type_DynamicArray || bt->kind == Type_Array ||
+	       (bt->kind == Type_Basic && bt->Basic.kind == Basic_string);
+}
+
+gb_internal lbValue lb_bce_container_len(lbProcedure *p, Entity *container) {
+	Type *bt = base_type(container->type);
+	if (bt->kind == Type_Array) {
+		return lb_const_int(p->module, t_int, bt->Array.count);
+	}
+	lbValue v = lb_find_value_from_entity(p->module, container);
+	if (is_type_pointer(v.type)) {
+		v = lb_emit_load(p, v);
+	}
+	if (bt->kind == Type_Slice) {
+		return lb_emit_conv(p, lb_slice_len(p, v), t_int);
+	}
+	if (bt->kind == Type_DynamicArray) {
+		return lb_emit_conv(p, lb_dynamic_array_len(p, v), t_int);
+	}
+	if (bt->kind == Type_Basic && bt->Basic.kind == Basic_string) {
+		return lb_emit_conv(p, lb_string_len(p, v), t_int);
+	}
+	return {};
+}
+
+gb_internal bool lb_bce_parse_int_term(Ast *expr, Entity *iv_entity, Entity **out_inv_base, i64 *out_off, bool *out_has_iv) {
+	expr = unparen_expr(expr);
+	if (expr == nullptr) {
+		return false;
+	}
+	if (expr->tav.mode == Addressing_Constant && is_type_integer(expr->tav.type)) {
+		ExactValue ev = exact_value_to_integer(expr->tav.value());
+		if (ev.kind != ExactValue_Integer) {
+			return false;
+		}
+		i64 k = exact_value_to_i64(ev);
+		if (k < -(1ll << 20) || k > (1ll << 20)) {
+			return false;
+		}
+		*out_off = k;
+		*out_inv_base = nullptr;
+		*out_has_iv = false;
+		return true;
+	}
+	if (expr->kind == Ast_Ident) {
+		Entity *e = entity_of_node(expr);
+		if (e == iv_entity) {
+			*out_off = 0;
+			*out_inv_base = nullptr;
+			*out_has_iv = true;
+			return true;
+		}
+		if (lb_bce_is_local_or_param(e) && e->type != nullptr &&
+		    is_type_integer(core_type(e->type)) && !is_type_unsigned(core_type(e->type)) &&
+		    type_size_of(e->type) == type_size_of(t_int) &&
+		    is_type_endian_platform(e->type)) {
+			*out_off = 0;
+			*out_inv_base = e;
+			*out_has_iv = false;
+			return true;
+		}
+		return false;
+	}
+	if (expr->kind == Ast_BinaryExpr && (expr->BinaryExpr.op.kind == Token_Add || expr->BinaryExpr.op.kind == Token_Sub)) {
+		Type *et = type_of_expr(expr);
+		if (et == nullptr || !is_type_integer(core_type(et)) || type_size_of(et) != type_size_of(t_int) ||
+		    !is_type_endian_platform(et)) {
+			return false;
+		}
+		Entity *lb = nullptr, *rb = nullptr;
+		i64 lo = 0, ro = 0;
+		bool lh = false, rh = false;
+		if (!lb_bce_parse_int_term(expr->BinaryExpr.left, iv_entity, &lb, &lo, &lh)) {
+			return false;
+		}
+		if (!lb_bce_parse_int_term(expr->BinaryExpr.right, iv_entity, &rb, &ro, &rh)) {
+			return false;
+		}
+		if (expr->BinaryExpr.op.kind == Token_Sub) {
+			if (rh || rb != nullptr) {
+				return false;
+			}
+			ro = -ro;
+		}
+		if (lh && rh) return false;
+		if (lb != nullptr && rb != nullptr) return false;
+		i64 total = lo + ro;
+		if (total < -(1ll << 20) || total > (1ll << 20)) {
+			return false;
+		}
+		*out_has_iv = lh || rh;
+		*out_inv_base = lb != nullptr ? lb : rb;
+		*out_off = total;
+		return true;
+	}
+	return false;
+}
+
+gb_internal bool lb_bce_analyze_upper_bound(Ast *upper_expr, Entity **out_entity, Entity **out_len_entity) {
+	upper_expr = unparen_expr(upper_expr);
+	if (upper_expr == nullptr) {
+		return false;
+	}
+	if (upper_expr->tav.mode == Addressing_Constant) {
+		return true;
+	}
+	if (upper_expr->kind == Ast_Ident) {
+		Entity *e = entity_of_node(upper_expr);
+		if (lb_bce_is_local_or_param(e)) {
+			*out_entity = e;
+			return true;
+		}
+		return false;
+	}
+	if (upper_expr->kind == Ast_CallExpr && upper_expr->CallExpr.args.count == 1) {
+		Ast *proc = unparen_expr(upper_expr->CallExpr.proc);
+		if (proc != nullptr && proc->tav.mode == Addressing_Builtin) {
+			Entity *be = entity_of_node(proc);
+			if (be != nullptr && be->kind == Entity_Builtin && be->Builtin.id == BuiltinProc_len) {
+				Ast *arg = unparen_expr(upper_expr->CallExpr.args[0]);
+				if (arg != nullptr && arg->kind == Ast_Ident) {
+					Entity *ce = entity_of_node(arg);
+					if (lb_bce_is_local_or_param(ce) && lb_bce_is_container_type(ce->type)) {
+						*out_len_entity = ce;
+						return true;
+					}
+				}
+			}
+		}
+	}
+	return false;
+}
+
+gb_internal void lb_emit_range_interval_core(
+	lbProcedure *p,
+	AstBinaryExpr *node,
+	AstRangeStmt *rs,
+	lbValue lower,
+	lbValue fixed_upper, // if non-null, evaluated once before the loop (fast path)
+	TokenKind op,
+	Type *value_type,
+	Type *index_type,
+	Ast *val0,
+	Ast *val1,
+	Type *val0_type,
+	Type *val1_type,
+	lbBlock *done,
+	bool add_extra_wrapping_check
+) {
 	lbModule *m = p->module;
-
-	lb_open_scope(p, scope);
-
-	if (rs->init != nullptr) {
-		lb_build_stmt(p, rs->init);
-	}
-
-	Ast *val0 = rs->vals.count > 0 ? lb_strip_and_prefix(rs->vals[0]) : nullptr;
-	Ast *val1 = rs->vals.count > 1 ? lb_strip_and_prefix(rs->vals[1]) : nullptr;
-	Type *val0_type = nullptr;
-	Type *val1_type = nullptr;
-	if (val0 != nullptr && !is_blank_ident(val0)) {
-		val0_type = type_of_expr(val0);
-	}
-	if (val1 != nullptr && !is_blank_ident(val1)) {
-		val1_type = type_of_expr(val1);
-	}
-
-	TokenKind op = Token_Lt;
-	switch (node->op.kind) {
-	case Token_Ellipsis:  op = Token_LtEq; break;
-	case Token_RangeFull: op = Token_LtEq; break;
-	case Token_RangeHalf: op = Token_Lt;  break;
-	default: GB_PANIC("Invalid interval operator"); break;
-	}
-
-	lbValue lower = lb_build_expr(p, node->left);
-	lbValue upper = {}; // initialized each time in the loop
-
-	// NOTE: the counters are unnamed, as `lb_store_range_stmt_val` declares the loop's variables each iteration
-	Type *value_type = lower.type;
-	if (val0_type != nullptr) {
-		value_type = val0_type;
-	}
 	lbAddr value = lb_add_local_generated(p, value_type, false);
 	lb_addr_store(p, value, lower);
 
-	Type *index_type = t_int;
-	if (val1_type != nullptr) {
-		index_type = val1_type;
-	}
 	lbAddr index = lb_add_local_generated(p, index_type, false);
 	lb_addr_store(p, index, lb_const_int(m, t_int, 0));
 
 	lbBlock *loop = lb_create_block(p, "for.interval.loop");
 	lbBlock *body = lb_create_block(p, "for.interval.body");
-	lbBlock *done = lb_create_block(p, "for.interval.done");
 
-	// TODO(tf2spi): This is inlined in more than several places.
-	//               Putting this in a function might be preferred.
-	//               LLVMSetCurrentDebugLocation2 has side effects,
-	//               so I didn't want to hide that before it got reviewed.
 	if (rs->label != nullptr && p->debug_info != nullptr) {
 		lbBlock *label = lb_create_block(p, "for.interval.label");
 		lb_emit_jump(p, label);
@@ -1201,7 +1339,7 @@ gb_internal void lb_build_range_interval(lbProcedure *p, AstBinaryExpr *node,
 	lb_emit_jump(p, loop);
 	lb_start_block(p, loop);
 
-	upper = lb_build_expr(p, node->right);
+	lbValue upper = fixed_upper.value != nullptr ? fixed_upper : lb_build_expr(p, node->right);
 	lbValue curr_value = lb_addr_load(p, value);
 	lbValue cond = lb_emit_comp(p, op, curr_value, upper);
 	lb_emit_if(p, cond, body, done);
@@ -1213,15 +1351,11 @@ gb_internal void lb_build_range_interval(lbProcedure *p, AstBinaryExpr *node,
 	if (val1_type) lb_store_range_stmt_val(p, val1, idx);
 
 	{
-		// NOTE: this check block will most likely be optimized out, and is here
-		// to make this code easier to read
 		lbBlock *check = nullptr;
 		lbBlock *post = lb_create_block(p, "for.interval.post");
-
 		lbBlock *continue_block = post;
 
-		if (ADD_EXTRA_WRAPPING_CHECK &&
-		    op == Token_LtEq) {
+		if (add_extra_wrapping_check && op == Token_LtEq) {
 			check = lb_create_block(p, "for.interval.check");
 			continue_block = check;
 		}
@@ -1250,9 +1384,387 @@ gb_internal void lb_build_range_interval(lbProcedure *p, AstBinaryExpr *node,
 		lb_start_block(p, post);
 		lb_emit_increment(p, value.addr);
 		lb_emit_increment(p, index.addr);
-		lb_emit_jump(p, loop);
+		if ((p->state_flags & StateFlag_no_vectorize) != 0) {
+			lb_emit_loop_back_edge(p, loop, lbLoopHint_NoVectorize);
+		} else {
+			lb_emit_jump(p, loop);
+		}
+	}
+}
+
+gb_internal bool lb_try_build_versioned_range_interval(
+	lbProcedure *p,
+	AstBinaryExpr *node,
+	AstRangeStmt *rs,
+	Scope *scope,
+	lbValue lower,
+	TokenKind op,
+	Type *value_type,
+	Type *index_type,
+	Ast *val0,
+	Ast *val1,
+	Type *val0_type,
+	Type *val1_type,
+	bool add_extra_wrapping_check
+) {
+	if (build_context.optimization_level < 2 || lb_bounds_check_disabled(p) || p->debug_info != nullptr) {
+		return false;
+	}
+	if (op != Token_Lt && op != Token_LtEq) {
+		return false;
+	}
+	if (val0 == nullptr || is_blank_ident(val0) || val0_type == nullptr) {
+		return false;
+	}
+	Type *vt_core = core_type(value_type);
+	if (!is_type_integer(vt_core) || type_size_of(vt_core) > type_size_of(t_int) ||
+	    !is_type_endian_platform(value_type)) {
+		return false;
+	}
+	Entity *iv_entity = entity_of_node(val0);
+	if (iv_entity == nullptr || iv_entity->kind != Entity_Variable) {
+		return false;
+	}
+	Entity *upper_entity = nullptr;
+	Entity *upper_len_entity = nullptr;
+	if (!lb_bce_analyze_upper_bound(node->right, &upper_entity, &upper_len_entity)) {
+		return false;
 	}
 
+	TEMPORARY_ALLOCATOR_GUARD();
+	Array<lbBceAccess> accesses = array_make<lbBceAccess>(temporary_allocator());
+	Array<Entity *> mutated = array_make<Entity *>(temporary_allocator());
+	isize stmt_count = 0;
+	isize node_count = 0;
+	bool ok = true;
+
+	auto mark_mutated = [&](Entity *e) {
+		if (e == nullptr) return;
+		array_add(&mutated, e);
+	};
+
+	auto walk_ast = [&](auto &self, Ast *a, bool is_lhs_assign) -> void {
+		if (!ok || a == nullptr) {
+			return;
+		}
+		node_count += 1;
+		if (node_count > 160 || stmt_count > 32) {
+			ok = false;
+			return;
+		}
+		switch (a->kind) {
+		case Ast_ProcLit:
+		case Ast_DeferStmt:
+		case Ast_ForStmt:
+		case Ast_RangeStmt:
+		case Ast_OrReturnExpr:
+		case Ast_OrBranchExpr:
+			ok = false;
+			return;
+		case Ast_BlockStmt:
+			if (a->BlockStmt.label != nullptr) { ok = false; return; }
+			for (Ast *s : a->BlockStmt.stmts) { stmt_count += 1; self(self, s, false); }
+			return;
+		case Ast_IfStmt:
+			if (a->IfStmt.label != nullptr) { ok = false; return; }
+			stmt_count += 1;
+			self(self, a->IfStmt.init, false);
+			self(self, a->IfStmt.cond, false);
+			self(self, a->IfStmt.body, false);
+			self(self, a->IfStmt.else_stmt, false);
+			return;
+		case Ast_SwitchStmt:
+			if (a->SwitchStmt.label != nullptr) { ok = false; return; }
+			stmt_count += 1;
+			self(self, a->SwitchStmt.init, false);
+			self(self, a->SwitchStmt.tag, false);
+			self(self, a->SwitchStmt.body, false);
+			return;
+		case Ast_CaseClause:
+			for (Ast *e : a->CaseClause.list) self(self, e, false);
+			for (Ast *s : a->CaseClause.stmts) { stmt_count += 1; self(self, s, false); }
+			return;
+		case Ast_BranchStmt:
+			if (a->BranchStmt.label != nullptr) { ok = false; return; }
+			return;
+		case Ast_ReturnStmt:
+			stmt_count += 1;
+			for (Ast *r : a->ReturnStmt.results) self(self, r, false);
+			return;
+		case Ast_ValueDecl:
+			stmt_count += 1;
+			if (!a->ValueDecl.is_mutable) { ok = false; return; }
+			for (Ast *attr : a->ValueDecl.attributes) {
+				if (attr != nullptr && attr->kind == Ast_Attribute) {
+					ok = false;
+					return;
+				}
+			}
+			for (Ast *v : a->ValueDecl.values) self(self, v, false);
+			return;
+		case Ast_AssignStmt:
+			stmt_count += 1;
+			for (Ast *lhs : a->AssignStmt.lhs) self(self, lhs, true);
+			for (Ast *rhs : a->AssignStmt.rhs) self(self, rhs, false);
+			return;
+		case Ast_ExprStmt:
+			stmt_count += 1;
+			self(self, a->ExprStmt.expr, false);
+			return;
+		case Ast_Ident:
+			if (is_lhs_assign) {
+				mark_mutated(entity_of_node(a));
+			}
+			return;
+		case Ast_UnaryExpr:
+			if (a->UnaryExpr.op.kind == Token_And) {
+				Ast *inner = unparen_expr(a->UnaryExpr.expr);
+				if (inner != nullptr && inner->kind == Ast_Ident) {
+					mark_mutated(entity_of_node(inner));
+				}
+				self(self, a->UnaryExpr.expr, true);
+				return;
+			}
+			self(self, a->UnaryExpr.expr, false);
+			return;
+		case Ast_IndexExpr: {
+			Ast *base_expr = unparen_expr(a->IndexExpr.expr);
+			if (base_expr != nullptr && base_expr->kind == Ast_Ident &&
+			    (a->state_flags & StateFlag_bounds_check_proven) == 0 &&
+			    (p->state_flags & StateFlag_no_bounds_check) == 0 &&
+			    a->IndexExpr.index != nullptr && a->IndexExpr.index->tav.mode != Addressing_Constant) {
+				Entity *ce = entity_of_node(base_expr);
+				if (lb_bce_is_local_or_param(ce) && lb_bce_is_container_type(ce->type)) {
+					Entity *inv_base = nullptr;
+					i64 off = 0;
+					bool has_iv = false;
+					if (lb_bce_parse_int_term(a->IndexExpr.index, iv_entity, &inv_base, &off, &has_iv) && has_iv) {
+						array_add(&accesses, lbBceAccess{a, ce, inv_base, off});
+					}
+				}
+			}
+			self(self, a->IndexExpr.expr, false);
+			self(self, a->IndexExpr.index, false);
+			return;
+		}
+		case Ast_BinaryExpr:
+			self(self, a->BinaryExpr.left, false);
+			self(self, a->BinaryExpr.right, false);
+			return;
+		case Ast_ParenExpr:
+			self(self, a->ParenExpr.expr, is_lhs_assign);
+			return;
+		case Ast_CallExpr:
+			self(self, a->CallExpr.proc, false);
+			for (Ast *arg : a->CallExpr.args) self(self, arg, false);
+			return;
+		case Ast_TypeCast:
+			self(self, a->TypeCast.expr, false);
+			return;
+		case Ast_AutoCast:
+			self(self, a->AutoCast.expr, false);
+			return;
+		case Ast_SelectorExpr:
+			self(self, a->SelectorExpr.expr, is_lhs_assign);
+			return;
+		case Ast_DerefExpr:
+			self(self, a->DerefExpr.expr, false);
+			return;
+		case Ast_TernaryIfExpr:
+			self(self, a->TernaryIfExpr.cond, false);
+			self(self, a->TernaryIfExpr.x, false);
+			self(self, a->TernaryIfExpr.y, false);
+			return;
+		case Ast_TernaryWhenExpr:
+			self(self, a->TernaryWhenExpr.x, false);
+			self(self, a->TernaryWhenExpr.y, false);
+			return;
+		case Ast_FieldValue:
+			self(self, a->FieldValue.value, false);
+			return;
+		case Ast_CompoundLit:
+			for (Ast *e : a->CompoundLit.elems) self(self, e, false);
+			return;
+		case Ast_SliceExpr:
+			self(self, a->SliceExpr.expr, false);
+			self(self, a->SliceExpr.low, false);
+			self(self, a->SliceExpr.high, false);
+			return;
+		case Ast_BasicLit:
+		case Ast_BasicDirective:
+			return;
+		default:
+			ok = false;
+			return;
+		}
+	};
+
+	walk_ast(walk_ast, rs->body, false);
+	if (!ok || accesses.count == 0) {
+		return false;
+	}
+
+	auto is_mutated = [&](Entity *e) -> bool {
+		if (e == nullptr) return false;
+		for (Entity *m : mutated) {
+			if (m == e) return true;
+		}
+		return false;
+	};
+	if (is_mutated(iv_entity) || is_mutated(upper_entity) || is_mutated(upper_len_entity)) {
+		return false;
+	}
+
+	Array<lbBceAccess> valid = array_make<lbBceAccess>(temporary_allocator());
+	Array<lbBceGroup> groups = array_make<lbBceGroup>(temporary_allocator());
+	for (lbBceAccess const &acc : accesses) {
+		if (is_mutated(acc.container) || is_mutated(acc.inv_base)) {
+			continue;
+		}
+		array_add(&valid, acc);
+		bool found = false;
+		for (lbBceGroup &g : groups) {
+			if (g.container == acc.container && g.inv_base == acc.inv_base) {
+				if (acc.offset < g.min_off) g.min_off = acc.offset;
+				if (acc.offset > g.max_off) g.max_off = acc.offset;
+				found = true;
+				break;
+			}
+		}
+		if (!found) {
+			array_add(&groups, lbBceGroup{acc.container, acc.inv_base, acc.offset, acc.offset});
+		}
+	}
+	if (valid.count == 0 || groups.count == 0) {
+		return false;
+	}
+
+	lbModule *m = p->module;
+	lbValue end_val = lb_build_expr(p, node->right);
+	lbValue start_i = lb_emit_conv(p, lower, t_int);
+	lbValue end_i   = lb_emit_conv(p, end_val, t_int);
+	LLVMTypeRef i_ty = lb_type(m, t_int);
+	LLVMValueRef zero_i = LLVMConstInt(i_ty, 0, true);
+	LLVMValueRef all_ok = LLVMConstInt(LLVMInt1TypeInContext(m->ctx), 1, false);
+
+	if (is_type_unsigned(vt_core) && type_size_of(vt_core) == type_size_of(t_int)) {
+		LLVMValueRef s_nonneg = LLVMBuildICmp(p->builder, LLVMIntSGE, start_i.value, zero_i, "");
+		LLVMValueRef e_nonneg = LLVMBuildICmp(p->builder, LLVMIntSGE, end_i.value, zero_i, "");
+		all_ok = LLVMBuildAnd(p->builder, all_ok, LLVMBuildAnd(p->builder, s_nonneg, e_nonneg, ""), "");
+	}
+
+	auto sadd_ov = [&](LLVMValueRef a, LLVMValueRef b, LLVMValueRef *out_ov) -> LLVMValueRef {
+		LLVMValueRef args[2] = {a, b};
+		LLVMTypeRef tys[1] = {i_ty};
+		LLVMValueRef res = lb_call_intrinsic(p, "llvm.sadd.with.overflow", args, 2, tys, 1);
+		LLVMValueRef ov = LLVMBuildExtractValue(p->builder, res, 1, "");
+		*out_ov = *out_ov == nullptr ? ov : LLVMBuildOr(p->builder, *out_ov, ov, "");
+		return LLVMBuildExtractValue(p->builder, res, 0, "");
+	};
+
+	for (lbBceGroup const &g : groups) {
+		lbValue len_v = lb_bce_container_len(p, g.container);
+		if (len_v.value == nullptr) {
+			return false;
+		}
+		LLVMValueRef ov = nullptr;
+		LLVMValueRef base_lo = start_i.value;
+		LLVMValueRef base_hi = end_i.value;
+		if (g.inv_base != nullptr) {
+			lbValue b = lb_find_value_from_entity(m, g.inv_base);
+			if (is_type_pointer(b.type)) {
+				b = lb_emit_load(p, b);
+			}
+			b = lb_emit_conv(p, b, t_int);
+			base_lo = sadd_ov(b.value, base_lo, &ov);
+			base_hi = sadd_ov(b.value, base_hi, &ov);
+		}
+		LLVMValueRef lo_idx = sadd_ov(base_lo, LLVMConstInt(i_ty, cast(unsigned long long)g.min_off, true), &ov);
+		i64 hi_adj = g.max_off + (op == Token_LtEq ? 1 : 0);
+		LLVMValueRef hi_excl = sadd_ov(base_hi, LLVMConstInt(i_ty, cast(unsigned long long)hi_adj, true), &ov);
+		LLVMValueRef no_ov = LLVMBuildNot(p->builder, ov, "");
+		LLVMValueRef lo_ok = LLVMBuildICmp(p->builder, LLVMIntSGE, lo_idx, zero_i, "");
+		LLVMValueRef hi_ok = LLVMBuildICmp(p->builder, LLVMIntSLE, hi_excl, len_v.value, "");
+		LLVMValueRef g_ok = LLVMBuildAnd(p->builder, no_ov, LLVMBuildAnd(p->builder, lo_ok, hi_ok, ""), "");
+		all_ok = LLVMBuildAnd(p->builder, all_ok, g_ok, "");
+	}
+
+	lbBlock *fast_blk = lb_create_block(p, "for.bce.fast");
+	lbBlock *slow_blk = lb_create_block(p, "for.bce.slow");
+	lbBlock *done = lb_create_block(p, "for.interval.done");
+	lb_emit_if(p, lbValue{all_ok, t_llvm_bool}, fast_blk, slow_blk);
+
+	lb_start_block(p, fast_blk);
+	if (p->bce_verified_exprs.keys == nullptr) {
+		ptr_set_init(&p->bce_verified_exprs, 16);
+	}
+	Array<Ast *> added = array_make<Ast *>(temporary_allocator());
+	for (lbBceAccess const &acc : valid) {
+		if (!ptr_set_exists(&p->bce_verified_exprs, acc.index_expr)) {
+			ptr_set_add(&p->bce_verified_exprs, acc.index_expr);
+			array_add(&added, acc.index_expr);
+		}
+	}
+	lb_emit_range_interval_core(p, node, rs, lower, end_val, op, value_type, index_type, val0, val1, val0_type, val1_type, done, add_extra_wrapping_check);
+	for (Ast *e : added) {
+		ptr_set_remove(&p->bce_verified_exprs, e);
+	}
+
+	lb_start_block(p, slow_blk);
+	lb_open_scope(p, scope);
+	lb_emit_range_interval_core(p, node, rs, lower, {}, op, value_type, index_type, val0, val1, val0_type, val1_type, done, add_extra_wrapping_check);
+
+	lb_start_block(p, done);
+	return true;
+}
+
+gb_internal void lb_build_range_interval(lbProcedure *p, AstBinaryExpr *node,
+                                         AstRangeStmt *rs, Scope *scope) {
+	bool ADD_EXTRA_WRAPPING_CHECK = true;
+
+	lb_open_scope(p, scope);
+
+	if (rs->init != nullptr) {
+		lb_build_stmt(p, rs->init);
+	}
+
+	Ast *val0 = rs->vals.count > 0 ? lb_strip_and_prefix(rs->vals[0]) : nullptr;
+	Ast *val1 = rs->vals.count > 1 ? lb_strip_and_prefix(rs->vals[1]) : nullptr;
+	Type *val0_type = nullptr;
+	Type *val1_type = nullptr;
+	if (val0 != nullptr && !is_blank_ident(val0)) {
+		val0_type = type_of_expr(val0);
+	}
+	if (val1 != nullptr && !is_blank_ident(val1)) {
+		val1_type = type_of_expr(val1);
+	}
+
+	TokenKind op = Token_Lt;
+	switch (node->op.kind) {
+	case Token_Ellipsis:  op = Token_LtEq; break;
+	case Token_RangeFull: op = Token_LtEq; break;
+	case Token_RangeHalf: op = Token_Lt;  break;
+	default: GB_PANIC("Invalid interval operator"); break;
+	}
+
+	lbValue lower = lb_build_expr(p, node->left);
+
+	// NOTE: the counters are unnamed, as `lb_store_range_stmt_val` declares the loop's variables each iteration
+	Type *value_type = lower.type;
+	if (val0_type != nullptr) {
+		value_type = val0_type;
+	}
+	Type *index_type = t_int;
+	if (val1_type != nullptr) {
+		index_type = val1_type;
+	}
+
+	if (lb_try_build_versioned_range_interval(p, node, rs, scope, lower, op, value_type, index_type, val0, val1, val0_type, val1_type, ADD_EXTRA_WRAPPING_CHECK)) {
+		return;
+	}
+
+	lbBlock *done = lb_create_block(p, "for.interval.done");
+	lb_emit_range_interval_core(p, node, rs, lower, {}, op, value_type, index_type, val0, val1, val0_type, val1_type, done, ADD_EXTRA_WRAPPING_CHECK);
 	lb_start_block(p, done);
 }
 
@@ -1334,7 +1846,11 @@ gb_internal void lb_build_range_stmt_body(lbProcedure *p, AstRangeStmt *rs, lbBl
 	if (p->debug_info != nullptr) {
 		LLVMSetCurrentDebugLocation2(p->builder, lb_debug_end_location_from_ast(p, rs->body));
 	}
-	lb_emit_jump(p, loop);
+	if ((p->state_flags & StateFlag_no_vectorize) != 0) {
+		lb_emit_loop_back_edge(p, loop, lbLoopHint_NoVectorize);
+	} else {
+		lb_emit_jump(p, loop);
+	}
 	lb_start_block(p, done);
 }
 
@@ -2394,7 +2910,8 @@ gb_internal void lb_build_unroll_form(lbProcedure *p, lbUnrollLoop const &u) {
 			lb_build_unroll_copy_at(p, u, lb_unroll_add(p, b, k), lb_const_int(m, t_int, k), true, true);
 		}
 		lb_addr_store(p, base, lb_unroll_add(p, b, N));
-		lb_emit_loop_back_edge(p, loop, lbLoopHint_NoUnroll);
+		lbLoopHint hint = (p->state_flags & StateFlag_no_vectorize) != 0 ? lbLoopHint_NoUnrollOrVectorize : lbLoopHint_NoUnroll;
+		lb_emit_loop_back_edge(p, loop, hint);
 		return;
 	}
 
@@ -2451,7 +2968,8 @@ gb_internal void lb_build_unroll_form(lbProcedure *p, lbUnrollLoop const &u) {
 		}
 		lbValue next = lb_unroll_add(p, b, N);
 		lb_addr_store(p, base, next);
-		lb_emit_loop_back_edge(p, group, lbLoopHint_NoUnroll, lb_unroll_group_fits(p, u, rem_type, need, next), tail);
+		lbLoopHint hint = (p->state_flags & StateFlag_no_vectorize) != 0 ? lbLoopHint_NoUnrollOrVectorize : lbLoopHint_NoUnroll;
+		lb_emit_loop_back_edge(p, group, hint, lb_unroll_group_fits(p, u, rem_type, need, next), tail);
 	}
 
 	if (!has_tail) {
@@ -4079,9 +4597,10 @@ gb_internal void lb_build_for_stmt(lbProcedure *p, Ast *node) {
 		loop = lb_create_block(p, "for.loop");
 	}
 	bool no_unroll = fs->unroll_args.count != 0; // #unroll(1)
+	bool no_vectorize = (p->state_flags & StateFlag_no_vectorize) != 0;
 	lbBlock *post = loop;
-	if (fs->post != nullptr || no_unroll) {
-		// With #unroll(1), the body's end and each `continue` share one jump back, which carries the loop's metadata
+	if (fs->post != nullptr || no_unroll || no_vectorize) {
+		// With #unroll(1) or #no_vectorize, the body's end and each `continue` share one jump back, which carries the loop's metadata
 		post = lb_create_block(p, "for.post");
 	}
 
@@ -4129,8 +4648,12 @@ gb_internal void lb_build_for_stmt(lbProcedure *p, Ast *node) {
 		if (fs->post != nullptr) {
 			lb_build_stmt(p, fs->post);
 		}
-		if (no_unroll) {
+		if (no_unroll && no_vectorize) {
+			lb_emit_loop_back_edge(p, loop, lbLoopHint_NoUnrollOrVectorize);
+		} else if (no_unroll) {
 			lb_emit_loop_back_edge(p, loop, lbLoopHint_NoUnroll);
+		} else if (no_vectorize) {
+			lb_emit_loop_back_edge(p, loop, lbLoopHint_NoVectorize);
 		} else {
 			lb_emit_jump(p, loop);
 		}
@@ -5190,6 +5713,10 @@ gb_internal void lb_build_stmt(lbProcedure *p, Ast *node) {
 		} else if (in & StateFlag_downcast_assert) {
 			out |= StateFlag_downcast_assert;
 			out &= ~StateFlag_no_downcast_assert;
+		}
+
+		if (in & StateFlag_no_vectorize) {
+			out |= StateFlag_no_vectorize;
 		}
 
 		p->state_flags = out;

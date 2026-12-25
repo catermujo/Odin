@@ -3064,3 +3064,110 @@ pairwise_sub :: intrinsics.simd_pairwise_sub
 
 interleave   :: intrinsics.simd_interleave
 deinterleave :: intrinsics.simd_deinterleave
+
+@(require_results)
+saturating_cast :: #force_inline proc "contextless" ($Dst: typeid/#simd[$LANES]$D, v: #simd[LANES]$S) -> Dst where intrinsics.type_is_integer(D) && intrinsics.type_is_integer(S) {
+	Src :: #simd[LANES]S
+	when size_of(D) < size_of(S) {
+		when !intrinsics.type_is_unsigned(S) && intrinsics.type_is_unsigned(D) {
+			return cast(Dst)clamp(v, Src(0), Src(builtin.max(D)))
+		} else when !intrinsics.type_is_unsigned(S) && !intrinsics.type_is_unsigned(D) {
+			return cast(Dst)clamp(v, Src(builtin.min(D)), Src(builtin.max(D)))
+		} else {
+			// Unsigned S -> signed or unsigned narrower D.
+			return cast(Dst)min(v, Src(builtin.max(D)))
+		}
+	} else when size_of(D) == size_of(S) {
+		when !intrinsics.type_is_unsigned(S) && intrinsics.type_is_unsigned(D) {
+			return cast(Dst)max(v, Src(0))
+		} else when intrinsics.type_is_unsigned(S) && !intrinsics.type_is_unsigned(D) {
+			return cast(Dst)min(v, Src(builtin.max(D)))
+		} else {
+			return cast(Dst)v
+		}
+	} else {
+		when !intrinsics.type_is_unsigned(S) && intrinsics.type_is_unsigned(D) {
+			return cast(Dst)max(v, Src(0))
+		} else {
+			return cast(Dst)v
+		}
+	}
+}
+
+@(require_results)
+narrow_saturating :: #force_inline proc "contextless" ($Dst: typeid/#simd[$N2]$D, lo, hi: #simd[$N]$S) -> Dst where N2 == 2 * N && intrinsics.type_is_integer(D) && intrinsics.type_is_integer(S) && size_of(D) < size_of(S) {
+	a := saturating_cast(#simd[N]D, lo)
+	b := saturating_cast(#simd[N]D, hi)
+	when N == 2 {
+		return shuffle(a, b, 0, 1, 2, 3)
+	} else when N == 4 {
+		return shuffle(a, b, 0, 1, 2, 3, 4, 5, 6, 7)
+	} else when N == 8 {
+		return shuffle(a, b, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
+	} else when N == 16 {
+		return shuffle(a, b,
+			0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+			16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31)
+	} else when N == 32 {
+		return shuffle(a, b,
+			0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+			16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
+			32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+			48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63)
+	} else {
+		#panic("narrow_saturating supports lane counts N in {2, 4, 8, 16, 32}")
+	}
+}
+
+@(require_results)
+widen_lo :: #force_inline proc "contextless" ($Dst: typeid/#simd[$N]$D, v: #simd[$N2]$S) -> Dst where N2 == 2 * N && intrinsics.type_is_integer(D) && intrinsics.type_is_integer(S) && size_of(D) > size_of(S) {
+	when N == 2 {
+		return cast(Dst)shuffle(v, v, 0, 1)
+	} else when N == 4 {
+		return cast(Dst)shuffle(v, v, 0, 1, 2, 3)
+	} else when N == 8 {
+		return cast(Dst)shuffle(v, v, 0, 1, 2, 3, 4, 5, 6, 7)
+	} else when N == 16 {
+		return cast(Dst)shuffle(v, v, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15)
+	} else when N == 32 {
+		return cast(Dst)shuffle(v, v,
+			0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+			16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31)
+	} else {
+		#panic("widen_lo supports lane counts N in {2, 4, 8, 16, 32}")
+	}
+}
+
+@(require_results)
+widen_hi :: #force_inline proc "contextless" ($Dst: typeid/#simd[$N]$D, v: #simd[$N2]$S) -> Dst where N2 == 2 * N && intrinsics.type_is_integer(D) && intrinsics.type_is_integer(S) && size_of(D) > size_of(S) {
+	when N == 2 {
+		return cast(Dst)shuffle(v, v, 2, 3)
+	} else when N == 4 {
+		return cast(Dst)shuffle(v, v, 4, 5, 6, 7)
+	} else when N == 8 {
+		return cast(Dst)shuffle(v, v, 8, 9, 10, 11, 12, 13, 14, 15)
+	} else when N == 16 {
+		return cast(Dst)shuffle(v, v, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31)
+	} else when N == 32 {
+		return cast(Dst)shuffle(v, v,
+			32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
+			48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63)
+	} else {
+		#panic("widen_hi supports lane counts N in {2, 4, 8, 16, 32}")
+	}
+}
+
+@(require_results)
+widening_mul :: #force_inline proc "contextless" ($Dst: typeid/#simd[$N]$D, a, b: #simd[N]$S) -> Dst where intrinsics.type_is_integer(D) && intrinsics.type_is_integer(S) && size_of(D) > size_of(S) {
+	return cast(Dst)a * cast(Dst)b
+}
+
+@(require_results)
+widening_add :: #force_inline proc "contextless" ($Dst: typeid/#simd[$N]$D, a, b: #simd[N]$S) -> Dst where intrinsics.type_is_integer(D) && intrinsics.type_is_integer(S) && size_of(D) > size_of(S) {
+	return cast(Dst)a + cast(Dst)b
+}
+
+@(require_results)
+widening_sub :: #force_inline proc "contextless" ($Dst: typeid/#simd[$N]$D, a, b: #simd[N]$S) -> Dst where intrinsics.type_is_integer(D) && intrinsics.type_is_integer(S) && size_of(D) > size_of(S) {
+	return cast(Dst)a - cast(Dst)b
+}

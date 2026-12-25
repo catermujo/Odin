@@ -701,6 +701,95 @@ gb_internal cbValue cb_emit_const_value(cbProcedure *p, ExactValue const &ev_in,
 	}
 }
 
+gb_internal bool cb_try_const_global_addr(cbGenerator *gen, Ast *expr, ClDataId *out_did, i64 *out_off, Type **out_type) {
+	expr = unparen_expr(expr);
+	if (expr == nullptr) {
+		return false;
+	}
+	switch (expr->kind) {
+	case Ast_Ident:
+	case Ast_SelectorExpr: {
+		if (expr->kind == Ast_SelectorExpr) {
+			ast_node(se, SelectorExpr, expr);
+			Entity *ve = entity_of_node(expr);
+			if (ve != nullptr && ve->kind == Entity_Variable &&
+			    ve->scope != nullptr &&
+			    ((ve->scope->flags & (ScopeFlag_Global|ScopeFlag_File|ScopeFlag_Pkg)) != 0 || (ve->flags & EntityFlag_Static) != 0) &&
+			    (ve->flags & EntityFlag_Using) == 0 &&
+			    entity_variable_cold(ve)->thread_local_model.len == 0) {
+				*out_did = cb_declare_global(gen, ve);
+				*out_off = 0;
+				*out_type = ve->type;
+				return *out_did != CL_INVALID_ID && *out_type != nullptr;
+			}
+			ClDataId base_did = CL_INVALID_ID;
+			i64 base_off = 0;
+			Type *base_t = nullptr;
+			if (!cb_try_const_global_addr(gen, se->expr, &base_did, &base_off, &base_t)) {
+				return false;
+			}
+			Type *bt = base_type(base_t);
+			if (bt->kind != Type_Struct || bt->Struct.is_raw_union || bt->Struct.soa_kind != StructSoa_None) {
+				return false;
+			}
+			Selection sel = lookup_field(bt, se->selector->Ident.interned, false);
+			if (sel.index.count == 0 || sel.indirect) {
+				return false;
+			}
+			*out_did = base_did;
+			*out_off = base_off + type_offset_of_from_selection(bt, sel);
+			*out_type = sel.entity->type;
+			return *out_type != nullptr;
+		}
+		Entity *ve = entity_of_node(expr);
+		if (ve == nullptr || ve->kind != Entity_Variable) {
+			return false;
+		}
+		if (ve->scope == nullptr ||
+		    ((ve->scope->flags & (ScopeFlag_Global|ScopeFlag_File|ScopeFlag_Pkg)) == 0 && (ve->flags & EntityFlag_Static) == 0)) {
+			return false;
+		}
+		if ((ve->flags & EntityFlag_Using) != 0 || entity_variable_cold(ve)->thread_local_model.len != 0) {
+			return false;
+		}
+		*out_did = cb_declare_global(gen, ve);
+		*out_off = 0;
+		*out_type = ve->type;
+		return *out_did != CL_INVALID_ID && *out_type != nullptr;
+	}
+	case Ast_IndexExpr: {
+		ast_node(ie, IndexExpr, expr);
+		if (ie->index == nullptr || ie->index->tav.mode != Addressing_Constant) {
+			return false;
+		}
+		ClDataId base_did = CL_INVALID_ID;
+		i64 base_off = 0;
+		Type *base_t = nullptr;
+		if (!cb_try_const_global_addr(gen, ie->expr, &base_did, &base_off, &base_t)) {
+			return false;
+		}
+		Type *bt = base_type(base_t);
+		if (bt->kind != Type_Array && bt->kind != Type_EnumeratedArray) {
+			return false;
+		}
+		i64 count = bt->kind == Type_Array ? bt->Array.count : bt->EnumeratedArray.count;
+		i64 idx = exact_value_to_i64(ie->index->tav.value());
+		if (bt->kind == Type_EnumeratedArray) {
+			idx -= exact_value_to_i64(*bt->EnumeratedArray.min_value);
+		}
+		if (idx < 0 || idx >= count) {
+			return false;
+		}
+		Type *elem_t = bt->kind == Type_Array ? bt->Array.elem : bt->EnumeratedArray.elem;
+		*out_did = base_did;
+		*out_off = base_off + idx * type_size_of(elem_t);
+		*out_type = elem_t;
+		return elem_t != nullptr;
+	}
+	}
+	return false;
+}
+
 gb_internal bool cb_encode_const_bytes(
 	cbGenerator *gen,
 	Ast *expr,
@@ -714,6 +803,51 @@ gb_internal bool cb_encode_const_bytes(
 		return cb_encode_const_bytes(gen, expr->ParenExpr.expr, type, buf, base_off, relocs);
 	}
 	Type *bt = base_type(type);
+	if (expr->kind == Ast_SliceExpr && bt != nullptr && bt->kind == Type_Slice) {
+		ast_node(se, SliceExpr, expr);
+		ClDataId did = CL_INVALID_ID;
+		i64 off = 0;
+		Type *base_t = nullptr;
+		if (!cb_try_const_global_addr(gen, se->expr, &did, &off, &base_t)) {
+			return false;
+		}
+		Type *abt = base_type(base_t);
+		if (abt->kind != Type_Array && abt->kind != Type_EnumeratedArray) {
+			return false;
+		}
+		i64 count = abt->kind == Type_Array ? abt->Array.count : abt->EnumeratedArray.count;
+		i64 lo = 0;
+		i64 hi = count;
+		if (se->low != nullptr) {
+			if (se->low->tav.mode != Addressing_Constant) return false;
+			lo = exact_value_to_i64(se->low->tav.value());
+		}
+		if (se->high != nullptr) {
+			if (se->high->tav.mode != Addressing_Constant) return false;
+			hi = exact_value_to_i64(se->high->tav.value());
+		}
+		if (lo < 0 || lo > hi || hi > count) {
+			return false;
+		}
+		Type *elem_t = abt->kind == Type_Array ? abt->Array.elem : abt->EnumeratedArray.elem;
+		i64 addend = off + lo * type_size_of(elem_t);
+		ClDataReloc r = {cast(u32)base_off, CL_RELOC_DATA, did, addend};
+		array_add(relocs, r);
+		i64 len = hi - lo;
+		gb_memmove(buf + base_off + 8, &len, 8);
+		return true;
+	}
+	if (expr->kind == Ast_UnaryExpr && expr->UnaryExpr.op.kind == Token_And && bt != nullptr && bt->kind == Type_Pointer) {
+		ClDataId did = CL_INVALID_ID;
+		i64 off = 0;
+		Type *addr_t = nullptr;
+		if (!cb_try_const_global_addr(gen, expr->UnaryExpr.expr, &did, &off, &addr_t)) {
+			return false;
+		}
+		ClDataReloc r = {cast(u32)base_off, CL_RELOC_DATA, did, off};
+		array_add(relocs, r);
+		return true;
+	}
 	if (bt != nullptr && bt->kind == Type_Basic && bt->Basic.kind == Basic_any) {
 		if (expr->tav.mode != Addressing_Constant) return false;
 		ExactValue ev = expr->tav.value();
@@ -1139,12 +1273,27 @@ gb_internal bool cb_encode_const_bytes(
 		i64 idx = 0;
 		for (Ast *elem : expr->CompoundLit.elems) {
 			if (elem->kind == Ast_FieldValue) {
-				if (elem->FieldValue.field->tav.mode != Addressing_Constant) return false;
-				i64 k = exact_value_to_i64(elem->FieldValue.field->tav.value()) - minv;
-				if (!cb_encode_const_bytes(gen, elem->FieldValue.value, bt->EnumeratedArray.elem, buf, base_off + k * elem_sz, relocs)) {
+				Ast *fe = elem->FieldValue.field;
+				if (fe->kind == Ast_BinaryExpr && (fe->BinaryExpr.op.kind == Token_RangeFull || fe->BinaryExpr.op.kind == Token_RangeHalf)) {
+					if (fe->BinaryExpr.left->tav.mode != Addressing_Constant || fe->BinaryExpr.right->tav.mode != Addressing_Constant) return false;
+					i64 lo = exact_value_to_i64(fe->BinaryExpr.left->tav.value()) - minv;
+					i64 hi = exact_value_to_i64(fe->BinaryExpr.right->tav.value()) - minv;
+					if (fe->BinaryExpr.op.kind == Token_RangeHalf) hi -= 1;
+					for (i64 k = lo; k <= hi && k < bt->EnumeratedArray.count; k++) {
+						if (k >= 0 && !cb_encode_const_bytes(gen, elem->FieldValue.value, bt->EnumeratedArray.elem, buf, base_off + k * elem_sz, relocs)) {
+							return false;
+						}
+					}
+					idx = hi + 1;
+				} else if (fe->tav.mode == Addressing_Constant) {
+					i64 k = exact_value_to_i64(fe->tav.value()) - minv;
+					if (!cb_encode_const_bytes(gen, elem->FieldValue.value, bt->EnumeratedArray.elem, buf, base_off + k * elem_sz, relocs)) {
+						return false;
+					}
+					idx = k + 1;
+				} else {
 					return false;
 				}
-				idx = k + 1;
 			} else {
 				if (idx < bt->EnumeratedArray.count) {
 					if (!cb_encode_const_bytes(gen, elem, bt->EnumeratedArray.elem, buf, base_off + idx * elem_sz, relocs)) {
@@ -1232,8 +1381,20 @@ gb_internal bool cb_encode_const_bytes(
 		i64 idx = 0;
 		for (Ast *elem : expr->CompoundLit.elems) {
 			if (elem->kind == Ast_FieldValue) {
-				if (elem->FieldValue.field->tav.mode == Addressing_Constant) {
-					i64 k = exact_value_to_i64(elem->FieldValue.field->tav.value());
+				Ast *fe = elem->FieldValue.field;
+				if (fe->kind == Ast_BinaryExpr && (fe->BinaryExpr.op.kind == Token_RangeFull || fe->BinaryExpr.op.kind == Token_RangeHalf)) {
+					if (fe->BinaryExpr.left->tav.mode != Addressing_Constant || fe->BinaryExpr.right->tav.mode != Addressing_Constant) return false;
+					i64 lo = exact_value_to_i64(fe->BinaryExpr.left->tav.value());
+					i64 hi = exact_value_to_i64(fe->BinaryExpr.right->tav.value());
+					if (fe->BinaryExpr.op.kind == Token_RangeHalf) hi -= 1;
+					for (i64 k = lo; k <= hi && k < bt->Array.count; k++) {
+						if (k >= 0 && !cb_encode_const_bytes(gen, elem->FieldValue.value, bt->Array.elem, buf, base_off + k * elem_sz, relocs)) {
+							return false;
+						}
+					}
+					idx = hi + 1;
+				} else if (fe->tav.mode == Addressing_Constant) {
+					i64 k = exact_value_to_i64(fe->tav.value());
 					if (!cb_encode_const_bytes(gen, elem->FieldValue.value, bt->Array.elem, buf, base_off + k * elem_sz, relocs)) {
 						return false;
 					}
