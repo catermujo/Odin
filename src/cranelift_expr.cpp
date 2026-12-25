@@ -4067,28 +4067,58 @@ gb_internal cbValue cb_emit_builtin_call(cbProcedure *p, Ast *call_node, Builtin
 		if (args.count == 2) {
 			Ast *sz_ast = args[0];
 			Ast *al_ast = args[1];
-			i64 al = (al_ast != nullptr && al_ast->tav.mode == Addressing_Constant)
-				? gb_max(1, exact_value_to_i64(al_ast->tav.value()))
-				: 16;
-			if (sz_ast != nullptr && sz_ast->tav.mode == Addressing_Constant) {
+			bool const_sz = (sz_ast != nullptr && sz_ast->tav.mode == Addressing_Constant);
+			bool const_al = (al_ast != nullptr && al_ast->tav.mode == Addressing_Constant);
+			i64 const_al_val = const_al ? gb_max(1, exact_value_to_i64(al_ast->tav.value())) : 16;
+			if (const_sz && const_al) {
 				i64 sz = gb_max(1, exact_value_to_i64(sz_ast->tav.value()));
-				ClValue ptr = cb_alloc_temp_ptr(p, sz, al);
+				ClValue ptr = cb_alloc_temp_ptr(p, sz, const_al_val);
 				return cb_scalar_value(ptr, res_t);
 			}
-			// Dynamic alloca: allocate via libc malloc and release at enclosing scope/proc exit via free(NULL-safe).
+			// Dynamic alloca: push onto the procedure's intrusive free list so it lives until proc exit.
+			if (!p->has_dyn_alloca) {
+				cb_errorf(p->gen, "cranelift: internal error: dynamic alloca missed in pre-pass");
+				return cb_zero_value(p, res_t);
+			}
+			ClValue zero64 = cl_iconst(p->b, CL_I64, 0);
 			ClValue sz_val = cb_as_scalar(p, cb_emit_convert(p, cb_emit_expr(p, sz_ast, t_int), t_int));
+			ClValue sz_nonneg = cl_select(p->b, cl_icmp(p->b, CL_ICC_SGT, sz_val, zero64), sz_val, zero64);
+			bool needs_overalign = !const_al || const_al_val > 16;
+			ClValue al_val = 0;
+			ClValue alloc_sz = 0;
+			if (!needs_overalign) {
+				alloc_sz = cl_iadd(p->b, sz_nonneg, cl_iconst(p->b, CL_I64, 16));
+			} else {
+				ClValue al_raw = const_al
+					? cl_iconst(p->b, CL_I64, const_al_val)
+					: cb_as_scalar(p, cb_emit_convert(p, cb_emit_expr(p, al_ast, t_int), t_int));
+				ClValue one64 = cl_iconst(p->b, CL_I64, 1);
+				al_val = cl_select(p->b, cl_icmp(p->b, CL_ICC_SGT, al_raw, one64), al_raw, one64);
+				alloc_sz = cl_iadd(p->b, sz_nonneg, cl_iadd(p->b, al_val, cl_iconst(p->b, CL_I64, 8)));
+			}
 			u32 malloc_params[1] = {CL_I64};
-			ClValue ptr = cb_objc_call_runtime(p, "malloc", malloc_params, &sz_val, 1, CL_I64);
-			ClVar saved = cl_declare_var(p->b, CL_I64);
-			cl_def_var(p->b, saved, ptr);
-			cbDefer d = {};
-			d.scope_depth = p->scope_depth;
-			d.inline_depth = p->inline_frames.count;
-			d.deferred_arg_vars = permanent_alloc_array<ClVar>(1);
-			d.deferred_arg_vars[0] = saved;
-			d.deferred_arg_count = -1; // sentinel: call libc free(saved)
-			array_add(&p->defers, d);
-			return cb_scalar_value(ptr, res_t);
+			ClValue raw = cb_objc_call_runtime(p, "malloc", malloc_params, &alloc_sz, 1, CL_I64);
+			ClValue is_nonnull = cl_icmp(p->b, CL_ICC_NE, raw, zero64);
+			ClBlock push_blk = cl_block_new(p->b);
+			ClBlock done_blk = cl_block_new(p->b);
+			cb_emit_brif(p, is_nonnull, push_blk, done_blk);
+			cb_start_block(p, push_blk);
+			ClValue head_ptr = cl_stack_addr(p->b, CL_I64, p->alloca_head_slot, 0);
+			ClValue prev = cl_load(p->b, CL_I64, head_ptr, 0, CL_MEM_NORMAL);
+			cl_store(p->b, prev, raw, 0, CL_MEM_NORMAL);
+			cl_store(p->b, raw, head_ptr, 0, CL_MEM_NORMAL);
+			cb_emit_jump(p, done_blk);
+			cb_start_block(p, done_blk);
+			ClValue nonnull_ptr = 0;
+			if (!needs_overalign) {
+				nonnull_ptr = cl_iadd(p->b, raw, cl_iconst(p->b, CL_I64, 16));
+			} else {
+				ClValue al_m1 = cl_isub(p->b, al_val, cl_iconst(p->b, CL_I64, 1));
+				ClValue base = cl_iadd(p->b, raw, cl_iconst(p->b, CL_I64, 8));
+				nonnull_ptr = cl_band(p->b, cl_iadd(p->b, base, al_m1), cl_bnot(p->b, al_m1));
+			}
+			ClValue user_ptr = cl_select(p->b, is_nonnull, nonnull_ptr, zero64);
+			return cb_scalar_value(user_ptr, res_t);
 		}
 		break;
 	}
@@ -6493,10 +6523,12 @@ gb_internal bool cb_try_inline_call(cbProcedure *p, Ast *call_node, Entity *call
 
 	// Collect addr-taken inside callee body (into caller's set; fresh cbLocals isolate shadowed entities)
 	bool prev_mut_ctx = p->mutates_context;
+	bool prev_has_dyn_alloca = p->has_dyn_alloca;
 	p->mutates_context = false;
 	cb_collect_addr_taken(p, pl->ProcLit.body);
 	bool callee_mut_ctx = p->mutates_context;
 	p->mutates_context = prev_mut_ctx;
+	p->has_dyn_alloca = prev_has_dyn_alloca;
 
 	cbInlineFrame frame = {};
 	frame.callee = callee;

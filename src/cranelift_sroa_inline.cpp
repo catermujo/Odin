@@ -44,6 +44,164 @@ gb_internal void cb_mark_addr_taken(cbProcedure *p, Ast *expr) {
 	}
 }
 
+gb_internal bool cb_is_dyn_alloca_call(Ast *node) {
+	if (node == nullptr || node->kind != Ast_CallExpr || node->CallExpr.args.count != 2) return false;
+	Ast *pe = unparen_expr(node->CallExpr.proc);
+	Entity *ce = entity_of_node(pe);
+	if (ce == nullptr || ce->kind != Entity_Builtin || ce->Builtin.id != BuiltinProc_alloca) return false;
+	Ast *sz_ast = node->CallExpr.args[0];
+	Ast *al_ast = node->CallExpr.args[1];
+	bool const_sz = (sz_ast != nullptr && sz_ast->tav.mode == Addressing_Constant);
+	bool const_al = (al_ast != nullptr && al_ast->tav.mode == Addressing_Constant);
+	return !(const_sz && const_al);
+}
+
+gb_internal bool cb_ast_has_dyn_alloca(Ast *node) {
+	if (node == nullptr) return false;
+	switch (node->kind) {
+	case Ast_UnaryExpr:
+		return cb_ast_has_dyn_alloca(node->UnaryExpr.expr);
+	case Ast_SliceExpr:
+		return cb_ast_has_dyn_alloca(node->SliceExpr.expr) ||
+		       cb_ast_has_dyn_alloca(node->SliceExpr.low) ||
+		       cb_ast_has_dyn_alloca(node->SliceExpr.high);
+	case Ast_IndexExpr:
+		return cb_ast_has_dyn_alloca(node->IndexExpr.expr) ||
+		       cb_ast_has_dyn_alloca(node->IndexExpr.index);
+	case Ast_MatrixIndexExpr:
+		return cb_ast_has_dyn_alloca(node->MatrixIndexExpr.expr) ||
+		       cb_ast_has_dyn_alloca(node->MatrixIndexExpr.row_index) ||
+		       cb_ast_has_dyn_alloca(node->MatrixIndexExpr.column_index);
+	case Ast_TypeSwitchStmt:
+		return cb_ast_has_dyn_alloca(node->TypeSwitchStmt.tag) ||
+		       cb_ast_has_dyn_alloca(node->TypeSwitchStmt.body);
+	case Ast_RangeStmt:
+		return cb_ast_has_dyn_alloca(node->RangeStmt.init) ||
+		       cb_ast_has_dyn_alloca(node->RangeStmt.expr) ||
+		       cb_ast_has_dyn_alloca(node->RangeStmt.body);
+	case Ast_BlockStmt:
+		for (Ast *s : node->BlockStmt.stmts) {
+			if (cb_ast_has_dyn_alloca(s)) return true;
+		}
+		return false;
+	case Ast_IfStmt:
+		return cb_ast_has_dyn_alloca(node->IfStmt.init) ||
+		       cb_ast_has_dyn_alloca(node->IfStmt.cond) ||
+		       cb_ast_has_dyn_alloca(node->IfStmt.body) ||
+		       cb_ast_has_dyn_alloca(node->IfStmt.else_stmt);
+	case Ast_ForStmt:
+		return cb_ast_has_dyn_alloca(node->ForStmt.init) ||
+		       cb_ast_has_dyn_alloca(node->ForStmt.cond) ||
+		       cb_ast_has_dyn_alloca(node->ForStmt.post) ||
+		       cb_ast_has_dyn_alloca(node->ForStmt.body);
+	case Ast_SwitchStmt:
+		return cb_ast_has_dyn_alloca(node->SwitchStmt.init) ||
+		       cb_ast_has_dyn_alloca(node->SwitchStmt.tag) ||
+		       cb_ast_has_dyn_alloca(node->SwitchStmt.body);
+	case Ast_CaseClause:
+		for (Ast *e : node->CaseClause.list) {
+			if (cb_ast_has_dyn_alloca(e)) return true;
+		}
+		for (Ast *s : node->CaseClause.stmts) {
+			if (cb_ast_has_dyn_alloca(s)) return true;
+		}
+		return false;
+	case Ast_ValueDecl:
+		for (Ast *v : node->ValueDecl.values) {
+			if (cb_ast_has_dyn_alloca(v)) return true;
+		}
+		return false;
+	case Ast_AssignStmt:
+		for (Ast *l : node->AssignStmt.lhs) {
+			if (cb_ast_has_dyn_alloca(l)) return true;
+		}
+		for (Ast *r : node->AssignStmt.rhs) {
+			if (cb_ast_has_dyn_alloca(r)) return true;
+		}
+		return false;
+	case Ast_ReturnStmt:
+		for (Ast *r : node->ReturnStmt.results) {
+			if (cb_ast_has_dyn_alloca(r)) return true;
+		}
+		return false;
+	case Ast_ExprStmt:
+		return cb_ast_has_dyn_alloca(node->ExprStmt.expr);
+	case Ast_DeferStmt:
+		return cb_ast_has_dyn_alloca(node->DeferStmt.stmt);
+	case Ast_BinaryExpr:
+		return cb_ast_has_dyn_alloca(node->BinaryExpr.left) ||
+		       cb_ast_has_dyn_alloca(node->BinaryExpr.right);
+	case Ast_ParenExpr:
+		return cb_ast_has_dyn_alloca(node->ParenExpr.expr);
+	case Ast_SelectorExpr:
+		return cb_ast_has_dyn_alloca(node->SelectorExpr.expr);
+	case Ast_SelectorCallExpr:
+		return cb_ast_has_dyn_alloca(node->SelectorCallExpr.expr) ||
+		       cb_ast_has_dyn_alloca(node->SelectorCallExpr.call);
+	case Ast_DerefExpr:
+		return cb_ast_has_dyn_alloca(node->DerefExpr.expr);
+	case Ast_CallExpr:
+		if (cb_is_dyn_alloca_call(node)) return true;
+		if (cb_ast_has_dyn_alloca(node->CallExpr.proc)) return true;
+		for (Ast *a : node->CallExpr.args) {
+			if (a != nullptr && a->kind == Ast_FieldValue) {
+				if (cb_ast_has_dyn_alloca(a->FieldValue.value)) return true;
+			} else if (cb_ast_has_dyn_alloca(a)) {
+				return true;
+			}
+		}
+		return false;
+	case Ast_CompoundLit:
+		for (Ast *e : node->CompoundLit.elems) {
+			if (e != nullptr && e->kind == Ast_FieldValue) {
+				if (cb_ast_has_dyn_alloca(e->FieldValue.value)) return true;
+			} else if (cb_ast_has_dyn_alloca(e)) {
+				return true;
+			}
+		}
+		return false;
+	case Ast_TernaryIfExpr:
+		return cb_ast_has_dyn_alloca(node->TernaryIfExpr.cond) ||
+		       cb_ast_has_dyn_alloca(node->TernaryIfExpr.x) ||
+		       cb_ast_has_dyn_alloca(node->TernaryIfExpr.y);
+	case Ast_TernaryWhenExpr:
+		return cb_ast_has_dyn_alloca(node->TernaryWhenExpr.cond) ||
+		       cb_ast_has_dyn_alloca(node->TernaryWhenExpr.x) ||
+		       cb_ast_has_dyn_alloca(node->TernaryWhenExpr.y);
+	case Ast_OrElseExpr:
+		return cb_ast_has_dyn_alloca(node->OrElseExpr.x) ||
+		       cb_ast_has_dyn_alloca(node->OrElseExpr.y);
+	case Ast_OrReturnExpr:
+		return cb_ast_has_dyn_alloca(node->OrReturnExpr.expr);
+	case Ast_OrBranchExpr:
+		return cb_ast_has_dyn_alloca(node->OrBranchExpr.expr);
+	case Ast_TypeCast:
+		return cb_ast_has_dyn_alloca(node->TypeCast.expr);
+	case Ast_TypeAssertion:
+		return cb_ast_has_dyn_alloca(node->TypeAssertion.expr);
+	case Ast_AutoCast:
+		return cb_ast_has_dyn_alloca(node->AutoCast.expr);
+	case Ast_WhenStmt:
+		if (node->WhenStmt.is_cond_determined) {
+			return cb_ast_has_dyn_alloca(node->WhenStmt.determined_cond ? node->WhenStmt.body : node->WhenStmt.else_stmt);
+		}
+		return false;
+	case Ast_WithStmt:
+		return cb_ast_has_dyn_alloca(node->WithStmt.opener) ||
+		       cb_ast_has_dyn_alloca(node->WithStmt.body);
+	case Ast_UsingStmt:
+		for (Ast *u : node->UsingStmt.list) {
+			if (cb_ast_has_dyn_alloca(u)) return true;
+		}
+		return false;
+	case Ast_ProcLit:
+		// Nested proc literals own their own frame.
+		return false;
+	default:
+		return false;
+	}
+}
+
 gb_internal void cb_collect_addr_taken(cbProcedure *p, Ast *node) {
 	if (node == nullptr) return;
 	switch (node->kind) {
@@ -193,6 +351,9 @@ gb_internal void cb_collect_addr_taken(cbProcedure *p, Ast *node) {
 		if (ce != nullptr && ce->kind == Entity_Builtin && ce->Builtin.id == BuiltinProc_raw_data && node->CallExpr.args.count == 1) {
 			cb_mark_addr_taken(p, node->CallExpr.args[0]);
 		}
+		if (cb_is_dyn_alloca_call(node)) {
+			p->has_dyn_alloca = true;
+		}
 		cb_collect_addr_taken(p, node->CallExpr.proc);
 		for (Ast *a : node->CallExpr.args) {
 			if (a != nullptr && a->kind == Ast_FieldValue) {
@@ -216,6 +377,11 @@ gb_internal void cb_collect_addr_taken(cbProcedure *p, Ast *node) {
 		cb_collect_addr_taken(p, node->TernaryIfExpr.cond);
 		cb_collect_addr_taken(p, node->TernaryIfExpr.x);
 		cb_collect_addr_taken(p, node->TernaryIfExpr.y);
+		break;
+	case Ast_TernaryWhenExpr:
+		cb_collect_addr_taken(p, node->TernaryWhenExpr.cond);
+		cb_collect_addr_taken(p, node->TernaryWhenExpr.x);
+		cb_collect_addr_taken(p, node->TernaryWhenExpr.y);
 		break;
 	case Ast_OrElseExpr:
 		cb_collect_addr_taken(p, node->OrElseExpr.x);
@@ -245,6 +411,9 @@ gb_internal void cb_collect_addr_taken(cbProcedure *p, Ast *node) {
 	case Ast_WithStmt:
 		cb_collect_addr_taken(p, node->WithStmt.opener);
 		cb_collect_addr_taken(p, node->WithStmt.body);
+		break;
+	case Ast_UsingStmt:
+		for (Ast *u : node->UsingStmt.list) cb_collect_addr_taken(p, u);
 		break;
 	case Ast_ProcLit: {
 		// Nested proc literals have their own SROA frame, but by-ref captures take the outer variable's address.
@@ -427,6 +596,11 @@ gb_internal bool cb_should_inline(cbProcedure *p, Ast *call_node, Entity *callee
 	ProcInlining call_inl = call_node->CallExpr.inlining;
 	ProcInlining proc_inl = decl->proc_lit->ProcLit.inlining;
 	if (call_inl == ProcInlining_no_inline || proc_inl == ProcInlining_no_inline) {
+		return false;
+	}
+
+	// Do not inline callees with dynamic alloca; their buffers must stay tied to their own frame.
+	if (cb_ast_has_dyn_alloca(decl->proc_lit->ProcLit.body)) {
 		return false;
 	}
 

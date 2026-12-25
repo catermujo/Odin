@@ -184,6 +184,8 @@ struct cbProcedure {
 	ClValue closure_env_ptr;
 	bool    has_sret;
 	ClValue sret_ptr;
+	bool        has_dyn_alloca;
+	ClStackSlot alloca_head_slot;
 
 	// Local variables & SROA state
 	PtrSet<Entity *>            addr_taken;
