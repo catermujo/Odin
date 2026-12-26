@@ -2197,6 +2197,19 @@ struct lbAsmGenerate_arm64 : lbAsmGenerate {
 			write_char(c == '_' ? '.' : c);
 		}
 	}
+
+	// CMLE/CMLT/FCMLE/FCMLT only ever compare against zero; the zero is part of
+	// assembly syntax rather than an encoded operand (mirrors rexcode printer.odin).
+	void write_implicit_operands(AstAsmInstruction *instr, bool has_user_operands) override {
+		if (!has_user_operands || instr == nullptr) {
+			return;
+		}
+		if (instr->mnemonic == Asm_arm64::M_CMLE || instr->mnemonic == Asm_arm64::M_CMLT) {
+			write_cstr(", #0");
+		} else if (instr->mnemonic == Asm_arm64::M_FCMLE || instr->mnemonic == Asm_arm64::M_FCMLT) {
+			write_cstr(", #0.0");
+		}
+	}
 };
 
 gb_internal lbValue lb_emit_asm_template_call(lbProcedure *p, Entity *entity, Array<lbValue> const &args) {

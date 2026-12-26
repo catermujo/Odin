@@ -418,3 +418,26 @@ test_asm_arm64_neon_v0_v15_elem_h_constraint :: proc(t: ^testing.T) {
 		testing.expect_value(t, got[i], want)
 	}
 }
+
+asm_neon_cmlt_cmle_8h :: asm(a: #simd[8]i16) -> (lt, le: #simd[8]i16) {
+	cmlt lt, a
+	cmle le, a
+}
+
+asm_neon_fcmlt_fcmle_4s :: asm(a: #simd[4]f32) -> (lt, le: #simd[4]u32) {
+	fcmlt lt, a
+	fcmle le, a
+}
+
+@(test)
+test_asm_arm64_neon_cmp_zero :: proc(t: ^testing.T) {
+	ai := [8]i16{-32768, -1, 0, 1, 32767, -100, 0, 42}
+	lt_i, le_i := asm_neon_cmlt_cmle_8h(transmute(#simd[8]i16)ai)
+	testing.expect_value(t, transmute([8]i16)lt_i, [8]i16{-1, -1, 0, 0, 0, -1, 0, 0})
+	testing.expect_value(t, transmute([8]i16)le_i, [8]i16{-1, -1, -1, 0, 0, -1, -1, 0})
+
+	af := [4]f32{-1.5, -0.0, 0.0, 2.5}
+	lt_f, le_f := asm_neon_fcmlt_fcmle_4s(transmute(#simd[4]f32)af)
+	testing.expect_value(t, transmute([4]u32)lt_f, [4]u32{0xFFFFFFFF, 0, 0, 0})
+	testing.expect_value(t, transmute([4]u32)le_f, [4]u32{0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0})
+}
