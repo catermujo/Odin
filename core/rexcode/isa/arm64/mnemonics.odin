@@ -608,4 +608,5 @@ Mnemonic :: enum u16 {
 	CMP,                                       // CMP Rn, Rm{,shift}  =  SUBS ZR, Rn, Rm{,shift}
 	CMN,                                       // CMN Rn, Rm{,shift}  =  ADDS ZR, Rn, Rm{,shift}
 	UMOV, SMOV,                                // NEON unsigned/signed lane extract to GPR
+	SQNEG,                                     // NEON signed saturating negate
 }

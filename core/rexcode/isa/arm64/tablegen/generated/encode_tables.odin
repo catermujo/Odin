@@ -8,7 +8,7 @@ package rexcode_arm64_generated
 import lib "../.."
 
 @(rodata)
-ENCODE_FORMS := [2828]lib.Encoding{
+ENCODE_FORMS := [2835]lib.Encoding{
 	// .ADD
 	{ .ADD, {.WSP_REG,.WSP_REG,.IMM_12,.NONE,.NONE}, {.RD,.RN,.IMM12,.NONE,.NONE}, 0x11000000, 0xFF800000, .BASE, {explicit_count=3} },
 	{ .ADD, {.XSP_REG,.XSP_REG,.IMM_12,.NONE,.NONE}, {.RD,.RN,.IMM12,.NONE,.NONE}, 0x91000000, 0xFF800000, .BASE, {is_64=true, explicit_count=3} },
@@ -3693,10 +3693,18 @@ ENCODE_FORMS := [2828]lib.Encoding{
 	{ .SMOV, {.X_REG,.V_ELEM_B,.NONE,.NONE,.NONE}, {.RD,.NEON_IDX5,.NONE,.NONE,.NONE}, 0x4E012C00, 0xFFE1FC00, .NEON, {is_64=true, explicit_count=2} },
 	{ .SMOV, {.X_REG,.V_ELEM_H,.NONE,.NONE,.NONE}, {.RD,.NEON_IDX5,.NONE,.NONE,.NONE}, 0x4E022C00, 0xFFE3FC00, .NEON, {is_64=true, explicit_count=2} },
 	{ .SMOV, {.X_REG,.V_ELEM_S,.NONE,.NONE,.NONE}, {.RD,.NEON_IDX5,.NONE,.NONE,.NONE}, 0x4E042C00, 0xFFE7FC00, .NEON, {is_64=true, explicit_count=2} },
+	// .SQNEG
+	{ .SQNEG, {.V_8B,.V_8B,.NONE,.NONE,.NONE}, {.VD,.VN,.NONE,.NONE,.NONE}, 0x2E207800, 0xFFFFFC00, .NEON, {explicit_count=2} },
+	{ .SQNEG, {.V_16B,.V_16B,.NONE,.NONE,.NONE}, {.VD,.VN,.NONE,.NONE,.NONE}, 0x6E207800, 0xFFFFFC00, .NEON, {explicit_count=2} },
+	{ .SQNEG, {.V_4H,.V_4H,.NONE,.NONE,.NONE}, {.VD,.VN,.NONE,.NONE,.NONE}, 0x2E607800, 0xFFFFFC00, .NEON, {explicit_count=2} },
+	{ .SQNEG, {.V_8H,.V_8H,.NONE,.NONE,.NONE}, {.VD,.VN,.NONE,.NONE,.NONE}, 0x6E607800, 0xFFFFFC00, .NEON, {explicit_count=2} },
+	{ .SQNEG, {.V_2S,.V_2S,.NONE,.NONE,.NONE}, {.VD,.VN,.NONE,.NONE,.NONE}, 0x2EA07800, 0xFFFFFC00, .NEON, {explicit_count=2} },
+	{ .SQNEG, {.V_4S,.V_4S,.NONE,.NONE,.NONE}, {.VD,.VN,.NONE,.NONE,.NONE}, 0x6EA07800, 0xFFFFFC00, .NEON, {explicit_count=2} },
+	{ .SQNEG, {.V_2D,.V_2D,.NONE,.NONE,.NONE}, {.VD,.VN,.NONE,.NONE,.NONE}, 0x6EE07800, 0xFFFFFC00, .NEON, {explicit_count=2} },
 }
 
 @(rodata)
-CLOBBER_FORMS := [2828]lib.Clobber{
+CLOBBER_FORMS := [2835]lib.Clobber{
 	// .ADD
 	{written={0}, read={1}},
 	{written={0}, read={1}},
@@ -7381,6 +7389,14 @@ CLOBBER_FORMS := [2828]lib.Clobber{
 	{written={0}, read={1}},
 	{written={0}, read={1}},
 	{written={0}, read={1}},
+	// .SQNEG
+	{written={0}, read={1}, fpsr_wr={.QC}},
+	{written={0}, read={1}, fpsr_wr={.QC}},
+	{written={0}, read={1}, fpsr_wr={.QC}},
+	{written={0}, read={1}, fpsr_wr={.QC}},
+	{written={0}, read={1}, fpsr_wr={.QC}},
+	{written={0}, read={1}, fpsr_wr={.QC}},
+	{written={0}, read={1}, fpsr_wr={.QC}},
 }
 
 @(rodata)
@@ -8242,4 +8258,5 @@ ENCODE_RUNS := [lib.Mnemonic]lib.Encode_Run{
 	.CMN            = { 2813,   6},
 	.UMOV           = { 2819,   4},
 	.SMOV           = { 2823,   5},
+	.SQNEG          = { 2828,   7},
 }

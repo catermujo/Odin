@@ -331,3 +331,22 @@ test_asm_arm64_neon_64bit_sub_mul_cmp_shift :: proc(t: ^testing.T) {
 	got_d := transmute(u64)asm_neon_ushl_d(transmute(f64)u64(0x1234), transmute(f64)u64(8))
 	testing.expect_value(t, got_d, u64(0x123400))
 }
+
+asm_neon_sqneg_8h :: asm(a: #simd[8]i16) -> (r: #simd[8]i16) {
+	sqneg r, a
+}
+
+asm_neon_sqneg_4h :: asm(a: #simd[4]i16) -> (r: #simd[4]i16) {
+	sqneg r, a
+}
+
+@(test)
+test_asm_arm64_neon_sqneg :: proc(t: ^testing.T) {
+	a8 := [8]i16{0, 1, -1, 32767, -32768, 1234, -5678, -32767}
+	want8 := [8]i16{0, -1, 1, -32767, 32767, -1234, 5678, 32767}
+	testing.expect_value(t, transmute([8]i16)asm_neon_sqneg_8h(transmute(#simd[8]i16)a8), want8)
+
+	a4 := [4]i16{-32768, 32767, 0, -42}
+	want4 := [4]i16{32767, -32767, 0, 42}
+	testing.expect_value(t, transmute([4]i16)asm_neon_sqneg_4h(transmute(#simd[4]i16)a4), want4)
+}
