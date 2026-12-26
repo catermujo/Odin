@@ -260,11 +260,53 @@ gb_internal void check_asm_collect_refs(AsmCtx *asm_ctx, AsmBodyRefs *refs, Ast 
 	}
 }
 
+gb_internal Slice<Ast *> asm_slice_one(Ast **ptr) {
+	Slice<Ast *> s = {};
+	s.data = ptr;
+	s.count = 1;
+	return s;
+}
+
+gb_internal Entity *asm_scope_lookup(Scope *s, String name) {
+	if (s == nullptr) {
+		return nullptr;
+	}
+	u32 hash = 0;
+	InternedString interned = string_interner_insert(name, 0, &hash);
+	return scope_lookup(s, interned, hash);
+}
+
+gb_internal Entity *asm_scope_lookup_current(Scope *s, String name) {
+	if (s == nullptr) {
+		return nullptr;
+	}
+	u32 hash = 0;
+	InternedString interned = string_interner_insert(name, 0, &hash);
+	return scope_lookup_current(s, interned, hash);
+}
+
 template <typename AsmCtx>
-gb_internal void asm_body_refs_init(AsmCtx *asm_ctx, AsmBodyRefs *refs, AstAsmTemplate *at) {
-	ptr_set_init(&refs->entities);
-	string_set_init(&refs->families);
-	for (Ast *node : at->instructions) {
+gb_internal void asm_body_refs_walk(AsmCtx *asm_ctx, AsmBodyRefs *refs, Slice<Ast *> const &list) {
+	for (Ast *node : list) {
+		if (node == nullptr) {
+			continue;
+		}
+		if (node->kind == Ast_WhenStmt) {
+			AstWhenStmt *ws = &node->WhenStmt;
+			check_asm_collect_refs(asm_ctx, refs, ws->cond);
+			if (ws->body != nullptr && ws->body->kind == Ast_BlockStmt) {
+				asm_body_refs_walk(asm_ctx, refs, ws->body->BlockStmt.stmts);
+			}
+			if (ws->else_stmt != nullptr) {
+				if (ws->else_stmt->kind == Ast_BlockStmt) {
+					asm_body_refs_walk(asm_ctx, refs, ws->else_stmt->BlockStmt.stmts);
+				} else if (ws->else_stmt->kind == Ast_WhenStmt) {
+					Ast *arr[1] = {ws->else_stmt};
+					asm_body_refs_walk(asm_ctx, refs, asm_slice_one(arr));
+				}
+			}
+			continue;
+		}
 		if (node->kind == Ast_AsmDirective) {
 			for (Ast *op : node->AsmDirective.operands) {
 				check_asm_collect_refs(asm_ctx, refs, op);
@@ -282,6 +324,14 @@ gb_internal void asm_body_refs_init(AsmCtx *asm_ctx, AsmBodyRefs *refs, AstAsmTe
 			refs->calls_out |= facts->calls_out || facts->is_software_interrupt;
 		}
 	}
+}
+
+template <typename AsmCtx>
+gb_internal void asm_body_refs_init(AsmCtx *asm_ctx, AsmBodyRefs *refs, AstAsmTemplate *at) {
+	ptr_set_init(&refs->entities);
+	string_set_init(&refs->families);
+	Slice<Ast *> list = at->has_expanded ? at->expanded_instructions : at->instructions;
+	asm_body_refs_walk(asm_ctx, refs, list);
 }
 
 gb_internal void asm_body_refs_destroy(AsmBodyRefs *refs) {
@@ -3812,7 +3862,14 @@ gb_internal void check_asm_instruction_operand(AsmCtx *asm_ctx, CheckerContext *
 	case_end;
 	case_ast_node(label, AsmLabelDecl, expr);
 		ast_node(name, Ident, label->name);
-		Entity *found = scope_lookup_current(label_scope, name->interned, name->hash);
+		Entity *found = nullptr;
+		for (Scope *ls = label_scope; ls != nullptr && ls != ctx->scope; ls = ls->parent) {
+			Entity *cand = scope_lookup_current(ls, name->interned, name->hash);
+			if (cand != nullptr && cand->kind == Entity_Label) {
+				found = cand;
+				break;
+			}
+		}
 		if (found == nullptr) {
 			error(expr, "Undeclared asm label '.%.*s'", LIT(name->token.string));
 			return;
@@ -4166,6 +4223,1675 @@ gb_internal bool check_asm_template_signature(CheckerContext *ctx, Entity *entit
 	return true;
 }
 
+// Helpers for `when` evaluation and composable asm macro expansion.
+gb_internal bool asm_str_starts_with(String s, char const *prefix) {
+	isize plen = gb_strlen(prefix);
+	if (s.len < plen) {
+		return false;
+	}
+	return gb_memcompare(s.text, prefix, plen) == 0;
+}
+
+gb_internal String asm_synth_name(char const *prefix, i32 id, String base) {
+	gbString gs = gb_string_make_reserve(permanent_allocator(), base.len + 24);
+	gs = gb_string_append_fmt(gs, "%s%d_%.*s", prefix, cast(int)id, LIT(base));
+	return make_string(cast(u8 *)gs, gb_string_length(gs));
+}
+
+gb_internal bool asm_expr_only_uses_const_or_poly(Ast *expr, Array<AsmTemplateEntityDecl> const &decls) {
+	if (expr == nullptr) {
+		return false;
+	}
+	if (expr->tav.mode == Addressing_Constant) {
+		return true;
+	}
+	switch (expr->kind) {
+	case Ast_ParenExpr:
+		return asm_expr_only_uses_const_or_poly(expr->ParenExpr.expr, decls);
+	case Ast_BasicLit:
+		return true;
+	case Ast_Ident: {
+		Entity *e = entity_of_node(expr);
+		if (e == nullptr) {
+			return false;
+		}
+		if (e->kind == Entity_Constant) {
+			return true;
+		}
+		if (e->kind == Entity_Variable && (e->flags & EntityFlag_PolyConst) != 0) {
+			return check_asm_find_decl(e, decls) != nullptr;
+		}
+		return false;
+	}
+	case Ast_UnaryExpr:
+		return asm_expr_only_uses_const_or_poly(expr->UnaryExpr.expr, decls);
+	case Ast_BinaryExpr:
+		return asm_expr_only_uses_const_or_poly(expr->BinaryExpr.left, decls) &&
+		       asm_expr_only_uses_const_or_poly(expr->BinaryExpr.right, decls);
+	case Ast_SelectorExpr:
+		return expr->tav.mode == Addressing_Constant;
+	}
+	return false;
+}
+
+struct AsmConstBinding {
+	String     name;
+	ExactValue value;
+};
+
+gb_internal bool asm_lookup_const_binding(Array<AsmConstBinding> const *bindings, String name, ExactValue *out) {
+	if (bindings == nullptr) {
+		return false;
+	}
+	for (AsmConstBinding const &b : *bindings) {
+		if (b.name == name) {
+			*out = b.value;
+			return true;
+		}
+	}
+	return false;
+}
+
+gb_internal bool asm_eval_const_expr(Ast *expr, Array<AsmConstBinding> const *const_bindings, Scope *fallback_scope, ExactValue *out) {
+	if (expr == nullptr) {
+		return false;
+	}
+	switch (expr->kind) {
+	case Ast_ParenExpr:
+		return asm_eval_const_expr(expr->ParenExpr.expr, const_bindings, fallback_scope, out);
+	case Ast_BasicLit:
+		if (expr->tav.mode == Addressing_Constant) {
+			*out = expr->tav.value();
+			return out->kind != ExactValue_Invalid;
+		}
+		*out = exact_value_from_basic_literal(expr->BasicLit.token.kind, expr->BasicLit.token.string);
+		return out->kind != ExactValue_Invalid;
+	case Ast_Ident: {
+		String name = expr->Ident.token.string;
+		if (asm_lookup_const_binding(const_bindings, name, out)) {
+			return out->kind != ExactValue_Invalid;
+		}
+		if (expr->tav.mode == Addressing_Constant) {
+			*out = expr->tav.value();
+			return out->kind != ExactValue_Invalid;
+		}
+		Entity *e = entity_of_node(expr);
+		if (e == nullptr && fallback_scope != nullptr) {
+			e = asm_scope_lookup(fallback_scope, name);
+		}
+		if (e != nullptr && e->kind == Entity_Constant) {
+			*out = e->Constant.value;
+			return out->kind != ExactValue_Invalid;
+		}
+		return false;
+	}
+	case Ast_SelectorExpr:
+		if (expr->tav.mode == Addressing_Constant) {
+			*out = expr->tav.value();
+			return out->kind != ExactValue_Invalid;
+		}
+		return false;
+	case Ast_UnaryExpr: {
+		ExactValue inner = {};
+		if (!asm_eval_const_expr(expr->UnaryExpr.expr, const_bindings, fallback_scope, &inner)) {
+			return false;
+		}
+		TokenKind opk = expr->UnaryExpr.op.kind;
+		if (opk == Token_Not) {
+			if (inner.kind != ExactValue_Bool) {
+				return false;
+			}
+			*out = exact_value_bool(!inner.value_bool);
+			return true;
+		}
+		if (opk == Token_Add || opk == Token_Sub || opk == Token_Xor) {
+			if (inner.kind != ExactValue_Integer && inner.kind != ExactValue_Float) {
+				return false;
+			}
+			*out = exact_unary_operator_value(opk, inner, 0, false);
+			return out->kind != ExactValue_Invalid;
+		}
+		return false;
+	}
+	case Ast_BinaryExpr: {
+		TokenKind opk = expr->BinaryExpr.op.kind;
+		if (opk == Token_CmpAnd) {
+			ExactValue lv = {};
+			if (!asm_eval_const_expr(expr->BinaryExpr.left, const_bindings, fallback_scope, &lv) || lv.kind != ExactValue_Bool) {
+				return false;
+			}
+			if (!lv.value_bool) {
+				*out = exact_value_bool(false);
+				return true;
+			}
+			ExactValue rv = {};
+			if (!asm_eval_const_expr(expr->BinaryExpr.right, const_bindings, fallback_scope, &rv) || rv.kind != ExactValue_Bool) {
+				return false;
+			}
+			*out = exact_value_bool(rv.value_bool);
+			return true;
+		}
+		if (opk == Token_CmpOr) {
+			ExactValue lv = {};
+			if (!asm_eval_const_expr(expr->BinaryExpr.left, const_bindings, fallback_scope, &lv) || lv.kind != ExactValue_Bool) {
+				return false;
+			}
+			if (lv.value_bool) {
+				*out = exact_value_bool(true);
+				return true;
+			}
+			ExactValue rv = {};
+			if (!asm_eval_const_expr(expr->BinaryExpr.right, const_bindings, fallback_scope, &rv) || rv.kind != ExactValue_Bool) {
+				return false;
+			}
+			*out = exact_value_bool(rv.value_bool);
+			return true;
+		}
+		ExactValue lv = {};
+		ExactValue rv = {};
+		if (!asm_eval_const_expr(expr->BinaryExpr.left, const_bindings, fallback_scope, &lv) ||
+		    !asm_eval_const_expr(expr->BinaryExpr.right, const_bindings, fallback_scope, &rv)) {
+			return false;
+		}
+		switch (opk) {
+		case Token_CmpEq:
+		case Token_NotEq:
+		case Token_Lt:
+		case Token_LtEq:
+		case Token_Gt:
+		case Token_GtEq:
+			*out = exact_value_bool(compare_exact_values(opk, lv, rv));
+			return true;
+		case Token_Shl:
+		case Token_Shr:
+			*out = exact_value_shift(opk, lv, rv);
+			return out->kind != ExactValue_Invalid;
+		case Token_Quo:
+		case Token_Mod:
+		case Token_ModMod:
+			if (rv.kind == ExactValue_Integer && mp_iszero(&rv.value_integer)) {
+				return false;
+			}
+			// fallthrough
+		case Token_Add:
+		case Token_Sub:
+		case Token_Mul:
+		case Token_And:
+		case Token_Or:
+		case Token_Xor:
+		case Token_AndNot:
+			*out = exact_binary_operator_value(opk, lv, rv);
+			return out->kind != ExactValue_Invalid;
+		}
+		return false;
+	}
+	}
+	return false;
+}
+
+struct AsmMacroBinding {
+	String     name;
+	Ast *      ast;       // cloned template AST node to substitute (Ident, AsmRegister, BasicLit, etc.)
+	Entity *   entity;    // resolved caller Entity* if register/param/scratch/view/polyconst
+	i32        decl_idx;  // caller decl index if entity is in caller decls, else -1
+	Type *     type;
+	bool       is_imm;
+	bool       has_const;
+	ExactValue const_val;
+};
+
+struct AsmMacroParamInfo {
+	String name;
+	Type * type;
+	bool   is_imm;
+	String pin;
+	String pin_flag;
+};
+
+struct AsmMacroScratchInfo {
+	String name;
+	Type * type;
+	String pin;
+	String pin_flag;
+	String view_of;
+};
+
+struct AsmMacroTieInfo {
+	String in_name;
+	String out_name;
+	String pin;
+};
+
+struct AsmMacroLabelMap {
+	String orig_name;
+	String fresh_name;
+};
+
+struct AsmExpandState {
+	Entity *              caller_entity;
+	EntityAsmTemplate *   caller_ate;
+	AstAsmTemplate *      caller_at;
+	Array<Entity *>       call_stack;
+	i32                   next_macro_id;
+	bool                  has_dynamic_when;
+	bool                  ok;
+};
+
+gb_internal AsmMacroBinding const *asm_macro_find_binding(Array<AsmMacroBinding> const *bindings, String name) {
+	if (bindings == nullptr) {
+		return nullptr;
+	}
+	for (AsmMacroBinding const &b : *bindings) {
+		if (b.name == name) {
+			return &b;
+		}
+	}
+	return nullptr;
+}
+
+gb_internal String asm_macro_lookup_label(Array<AsmMacroLabelMap> const *label_map, String name) {
+	if (label_map == nullptr) {
+		return {};
+	}
+	for (AsmMacroLabelMap const &lm : *label_map) {
+		if (lm.orig_name == name) {
+			return lm.fresh_name;
+		}
+	}
+	return {};
+}
+
+gb_internal bool asm_macro_types_compatible(Type *want, Type *got) {
+	if (want == nullptr || got == nullptr || want == t_invalid || got == t_invalid) {
+		return false;
+	}
+	Type *cw = core_type(want);
+	Type *cg = core_type(got);
+	if (is_type_simd_vector(cw) || is_type_simd_vector(cg)) {
+		return are_types_identical(cw, cg);
+	}
+	if (is_type_internally_pointer_like(cw) && is_type_internally_pointer_like(cg)) {
+		return true;
+	}
+	AsmRegClass rcw = check_asm_reg_class_from_type(cw);
+	AsmRegClass rcg = check_asm_reg_class_from_type(cg);
+	if (rcw == AsmRegClass_Unknown || rcw != rcg) {
+		return false;
+	}
+	i32 bw = check_asm_operand_bit_width(cw);
+	i32 bg = check_asm_operand_bit_width(cg);
+	return bw > 0 && bw == bg;
+}
+
+gb_internal Ast *asm_macro_synth_ident(Entity *e, TokenPos pos, String name) {
+	Token tok = make_token_ident(name);
+	tok.pos = pos;
+	Ast *id = ast_ident(nullptr, tok);
+	id->Ident.entity = e;
+	return id;
+}
+
+gb_internal Ast *asm_macro_synth_const_ast(ExactValue ev, TokenPos pos, Ast *fallback_arg) {
+	switch (ev.kind) {
+	case ExactValue_Bool: {
+		String bname = ev.value_bool ? str_lit("true") : str_lit("false");
+		Entity *be = asm_scope_lookup(builtin_pkg->scope, bname);
+		Ast *id = asm_macro_synth_ident(be, pos, bname);
+		return id;
+	}
+	case ExactValue_Integer: {
+		bool is_neg = mp_isneg(&ev.value_integer);
+		ExactValue mag = ev;
+		if (is_neg) {
+			mag = exact_unary_operator_value(Token_Sub, ev, 0, false);
+		}
+		gbString gs = gb_string_make_reserve(permanent_allocator(), 32);
+		u64 uv = exact_value_to_u64(mag);
+		gs = gb_string_append_fmt(gs, "%llu", cast(unsigned long long)uv);
+		Token lit_tok = {};
+		lit_tok.kind = Token_Integer;
+		lit_tok.string = make_string(cast(u8 *)gs, gb_string_length(gs));
+		lit_tok.pos = pos;
+		Ast *lit = ast_basic_lit(nullptr, lit_tok);
+		lit->tav.mode = Addressing_Constant;
+		lit->tav.type = t_untyped_integer;
+		lit->tav.set_value(mag);
+		if (is_neg) {
+			Token sub_tok = {};
+			sub_tok.kind = Token_Sub;
+			sub_tok.string = str_lit("-");
+			sub_tok.pos = pos;
+			return ast_unary_expr(nullptr, sub_tok, lit);
+		}
+		return lit;
+	}
+	}
+	return fallback_arg ? clone_ast(fallback_arg, nullptr) : nullptr;
+}
+
+gb_internal void asm_macro_collect_labels_walk(Slice<Ast *> const &list, Array<String> *out_names) {
+	for (Ast *node : list) {
+		if (node == nullptr) {
+			continue;
+		}
+		if (node->kind == Ast_AsmLabelDecl) {
+			String nm = node->AsmLabelDecl.name->Ident.token.string;
+			bool exists = false;
+			for (String const &s : *out_names) {
+				if (s == nm) {
+					exists = true;
+					break;
+				}
+			}
+			if (!exists) {
+				array_add(out_names, nm);
+			}
+		} else if (node->kind == Ast_WhenStmt) {
+			AstWhenStmt *ws = &node->WhenStmt;
+			if (ws->body != nullptr && ws->body->kind == Ast_BlockStmt) {
+				asm_macro_collect_labels_walk(ws->body->BlockStmt.stmts, out_names);
+			}
+			if (ws->else_stmt != nullptr) {
+				if (ws->else_stmt->kind == Ast_BlockStmt) {
+					asm_macro_collect_labels_walk(ws->else_stmt->BlockStmt.stmts, out_names);
+				} else if (ws->else_stmt->kind == Ast_WhenStmt) {
+					Ast *arr[1] = {ws->else_stmt};
+					asm_macro_collect_labels_walk(asm_slice_one(arr), out_names);
+				}
+			}
+		}
+	}
+}
+
+gb_internal Ast *asm_macro_subst_expr(
+	Ast *node,
+	Array<AsmMacroBinding> const *bindings,
+	Array<AsmMacroLabelMap> const *label_map,
+	Scope *macro_outer_scope,
+	TokenPos call_pos
+) {
+	if (node == nullptr) {
+		return nullptr;
+	}
+	switch (node->kind) {
+	case Ast_AsmLabelDecl: {
+		Ast *cloned = clone_ast(node, nullptr);
+		String orig = cloned->AsmLabelDecl.name->Ident.token.string;
+		String fresh = asm_macro_lookup_label(label_map, orig);
+		if (fresh.len != 0) {
+			u32 fresh_hash = 0;
+			cloned->AsmLabelDecl.name->Ident.token.string = fresh;
+			cloned->AsmLabelDecl.name->Ident.interned = string_interner_insert(fresh, 0, &fresh_hash);
+			cloned->AsmLabelDecl.name->Ident.hash = fresh_hash;
+		}
+		cloned->AsmLabelDecl.name->Ident.entity = nullptr;
+		return cloned;
+	}
+	case Ast_Ident: {
+		String name = node->Ident.token.string;
+		if (AsmMacroBinding const *b = asm_macro_find_binding(bindings, name)) {
+			Ast *rep = clone_ast(b->ast, nullptr);
+			if (rep->kind == Ast_Ident && b->entity != nullptr) {
+				rep->Ident.entity = b->entity;
+			}
+			if (!b->has_const) {
+				rep->tav = {};
+			} else if (b->ast != nullptr && b->ast->tav.mode == Addressing_Constant) {
+				rep->tav = b->ast->tav;
+			} else {
+				rep->tav = {};
+			}
+			return rep;
+		}
+		Ast *cloned = clone_ast(node, nullptr);
+		// Resolve macro-package constants/procedures so cross-package macros keep working
+		if (macro_outer_scope != nullptr && cloned->Ident.entity == nullptr) {
+			Entity *e = asm_scope_lookup(macro_outer_scope, name);
+			if (e != nullptr) {
+				cloned->Ident.entity = e;
+				if (e->kind == Entity_Constant && e->Constant.value.kind != ExactValue_Invalid) {
+					cloned->tav = {};
+					cloned->tav.mode = Addressing_Constant;
+					cloned->tav.type = e->type;
+					cloned->tav.set_value(e->Constant.value);
+				}
+			}
+		} else {
+			cloned->tav = {};
+		}
+		return cloned;
+	}
+	case Ast_SelectorExpr: {
+		Ast *cloned = clone_ast(node, nullptr);
+		if (cloned->tav.mode != Addressing_Constant && macro_outer_scope != nullptr &&
+		    cloned->SelectorExpr.expr != nullptr && cloned->SelectorExpr.expr->kind == Ast_Ident &&
+		    cloned->SelectorExpr.selector != nullptr && cloned->SelectorExpr.selector->kind == Ast_Ident) {
+			Entity *pkg_e = asm_scope_lookup(macro_outer_scope, cloned->SelectorExpr.expr->Ident.token.string);
+			if (pkg_e != nullptr && pkg_e->kind == Entity_ImportName && pkg_e->ImportName.scope != nullptr) {
+				Entity *sel_e = asm_scope_lookup_current(pkg_e->ImportName.scope, cloned->SelectorExpr.selector->Ident.token.string);
+				if (sel_e != nullptr) {
+					cloned->SelectorExpr.expr->Ident.entity = pkg_e;
+					cloned->SelectorExpr.selector->Ident.entity = sel_e;
+					if (sel_e->kind == Entity_Constant && sel_e->Constant.value.kind != ExactValue_Invalid) {
+						cloned->tav = {};
+						cloned->tav.mode = Addressing_Constant;
+						cloned->tav.type = sel_e->type;
+						cloned->tav.set_value(sel_e->Constant.value);
+					}
+				}
+			}
+		}
+		return cloned;
+	}
+	case Ast_BasicLit: {
+		Ast *cloned = clone_ast(node, nullptr);
+		if (cloned->tav.mode != Addressing_Constant) {
+			ExactValue ev = exact_value_from_basic_literal(cloned->BasicLit.token.kind, cloned->BasicLit.token.string);
+			cloned->tav = {};
+			cloned->tav.mode = Addressing_Constant;
+			cloned->tav.set_value(ev);
+		}
+		return cloned;
+	}
+	case Ast_AsmRegister: {
+		Ast *cloned = clone_ast(node, nullptr);
+		cloned->tav = {};
+		return cloned;
+	}
+	case Ast_ParenExpr: {
+		Ast *cloned = clone_ast(node, nullptr);
+		cloned->ParenExpr.expr = asm_macro_subst_expr(node->ParenExpr.expr, bindings, label_map, macro_outer_scope, call_pos);
+		cloned->tav = {};
+		return cloned;
+	}
+	case Ast_UnaryExpr: {
+		Ast *cloned = clone_ast(node, nullptr);
+		cloned->UnaryExpr.expr = asm_macro_subst_expr(node->UnaryExpr.expr, bindings, label_map, macro_outer_scope, call_pos);
+		cloned->tav = {};
+		return cloned;
+	}
+	case Ast_BinaryExpr: {
+		Ast *cloned = clone_ast(node, nullptr);
+		cloned->BinaryExpr.left  = asm_macro_subst_expr(node->BinaryExpr.left,  bindings, label_map, macro_outer_scope, call_pos);
+		cloned->BinaryExpr.right = asm_macro_subst_expr(node->BinaryExpr.right, bindings, label_map, macro_outer_scope, call_pos);
+		cloned->tav = {};
+		return cloned;
+	}
+	case Ast_IndexExpr: {
+		Ast *cloned = clone_ast(node, nullptr);
+		cloned->IndexExpr.expr  = asm_macro_subst_expr(node->IndexExpr.expr,  bindings, label_map, macro_outer_scope, call_pos);
+		cloned->IndexExpr.index = asm_macro_subst_expr(node->IndexExpr.index, bindings, label_map, macro_outer_scope, call_pos);
+		cloned->tav = {};
+		return cloned;
+	}
+	case Ast_AsmMemoryOperand: {
+		Ast *cloned = clone_ast(node, nullptr);
+		cloned->AsmMemoryOperand.classify = {};
+		cloned->AsmMemoryOperand.segment_override = asm_macro_subst_expr(node->AsmMemoryOperand.segment_override, bindings, label_map, macro_outer_scope, call_pos);
+		for_array(ti, cloned->AsmMemoryOperand.terms) {
+			Ast *term = cloned->AsmMemoryOperand.terms[ti];
+			if (term != nullptr && term->kind == Ast_AsmMemoryTerm) {
+				term->AsmMemoryTerm.operand = asm_macro_subst_expr(term->AsmMemoryTerm.operand, bindings, label_map, macro_outer_scope, call_pos);
+				term->AsmMemoryTerm.scale   = asm_macro_subst_expr(term->AsmMemoryTerm.scale,   bindings, label_map, macro_outer_scope, call_pos);
+			}
+		}
+		return cloned;
+	}
+	case Ast_AsmRegisterGroup: {
+		Ast *cloned = clone_ast(node, nullptr);
+		for_array(ri, cloned->AsmRegisterGroup.registers) {
+			cloned->AsmRegisterGroup.registers[ri] = asm_macro_subst_expr(cloned->AsmRegisterGroup.registers[ri], bindings, label_map, macro_outer_scope, call_pos);
+		}
+		return cloned;
+	}
+	}
+	return clone_ast(node, nullptr);
+}
+
+gb_internal void asm_macro_collect_used_idents(Ast *node, StringSet *used) {
+	if (node == nullptr) {
+		return;
+	}
+	switch (node->kind) {
+	case Ast_Ident:
+		string_set_update(used, node->Ident.token.string);
+		break;
+	case Ast_ParenExpr:
+		asm_macro_collect_used_idents(node->ParenExpr.expr, used);
+		break;
+	case Ast_UnaryExpr:
+		asm_macro_collect_used_idents(node->UnaryExpr.expr, used);
+		break;
+	case Ast_BinaryExpr:
+		asm_macro_collect_used_idents(node->BinaryExpr.left, used);
+		asm_macro_collect_used_idents(node->BinaryExpr.right, used);
+		break;
+	case Ast_IndexExpr:
+		asm_macro_collect_used_idents(node->IndexExpr.expr, used);
+		asm_macro_collect_used_idents(node->IndexExpr.index, used);
+		break;
+	case Ast_AsmMemoryOperand:
+		asm_macro_collect_used_idents(node->AsmMemoryOperand.segment_override, used);
+		for (Ast *t : node->AsmMemoryOperand.terms) {
+			if (t != nullptr && t->kind == Ast_AsmMemoryTerm) {
+				asm_macro_collect_used_idents(t->AsmMemoryTerm.operand, used);
+				asm_macro_collect_used_idents(t->AsmMemoryTerm.scale, used);
+			}
+		}
+		break;
+	case Ast_AsmRegisterGroup:
+		for (Ast *r : node->AsmRegisterGroup.registers) {
+			asm_macro_collect_used_idents(r, used);
+		}
+		break;
+	case Ast_AsmInstruction:
+		for (Ast *op : node->AsmInstruction.operands) {
+			asm_macro_collect_used_idents(op, used);
+		}
+		break;
+	case Ast_AsmDirective:
+		for (Ast *op : node->AsmDirective.operands) {
+			asm_macro_collect_used_idents(op, used);
+		}
+		break;
+	case Ast_AsmMacroCall:
+		for (Ast *l : node->AsmMacroCall.lhs) {
+			asm_macro_collect_used_idents(l, used);
+		}
+		for (Ast *a : node->AsmMacroCall.args) {
+			asm_macro_collect_used_idents(a, used);
+		}
+		break;
+	case Ast_WhenStmt:
+		asm_macro_collect_used_idents(node->WhenStmt.cond, used);
+		if (node->WhenStmt.body != nullptr && node->WhenStmt.body->kind == Ast_BlockStmt) {
+			for (Ast *s : node->WhenStmt.body->BlockStmt.stmts) {
+				asm_macro_collect_used_idents(s, used);
+			}
+		}
+		if (node->WhenStmt.else_stmt != nullptr) {
+			if (node->WhenStmt.else_stmt->kind == Ast_BlockStmt) {
+				for (Ast *s : node->WhenStmt.else_stmt->BlockStmt.stmts) {
+					asm_macro_collect_used_idents(s, used);
+				}
+			} else {
+				asm_macro_collect_used_idents(node->WhenStmt.else_stmt, used);
+			}
+		}
+		break;
+	}
+}
+
+gb_internal void asm_macro_collect_params_from_field_list(
+	Ast *field_list_node,
+	Type *tuple_type,
+	Array<AsmMacroParamInfo> *out_params
+) {
+	if (field_list_node == nullptr || tuple_type == nullptr || tuple_type->kind != Type_Tuple) {
+		return;
+	}
+	ast_node(fl, FieldList, field_list_node);
+	isize t_idx = 0;
+	for (Ast *param : fl->list) {
+		ast_node(field, Field, param);
+		for (Ast *name_node : field->names) {
+			bool is_imm = false;
+			if (name_node->kind == Ast_PolyType) {
+				is_imm = true;
+				name_node = name_node->PolyType.type;
+			}
+			if (name_node == nullptr || name_node->kind != Ast_Ident) {
+				continue;
+			}
+			Type *pt = t_invalid;
+			if (t_idx < tuple_type->Tuple.variables.count) {
+				pt = tuple_type->Tuple.variables[t_idx]->type;
+			}
+			t_idx += 1;
+			AsmMacroParamInfo info = {};
+			info.name = name_node->Ident.token.string;
+			info.type = pt;
+			info.is_imm = is_imm;
+			array_add(out_params, info);
+		}
+	}
+}
+
+gb_internal Entity *asm_macro_lookup_callee(Scope *scope, Ast *callee) {
+	if (callee == nullptr) {
+		return nullptr;
+	}
+	Entity *e = nullptr;
+	if (callee->kind == Ast_Ident) {
+		e = asm_scope_lookup(scope, callee->Ident.token.string);
+	} else if (callee->kind == Ast_SelectorExpr &&
+	           callee->SelectorExpr.expr != nullptr && callee->SelectorExpr.expr->kind == Ast_Ident &&
+	           callee->SelectorExpr.selector != nullptr && callee->SelectorExpr.selector->kind == Ast_Ident) {
+		Entity *pkg_e = asm_scope_lookup(scope, callee->SelectorExpr.expr->Ident.token.string);
+		if (pkg_e != nullptr && pkg_e->kind == Entity_ImportName && pkg_e->ImportName.scope != nullptr) {
+			e = asm_scope_lookup_current(pkg_e->ImportName.scope, callee->SelectorExpr.selector->Ident.token.string);
+		}
+	}
+	while (e != nullptr && (e->flags & EntityFlag_Overridden) && e->aliased_of != nullptr) {
+		e = e->aliased_of;
+	}
+	return e;
+}
+
+template <typename AsmCtx>
+gb_internal void asm_expand_instructions_list(
+	AsmCtx *asm_ctx,
+	CheckerContext *ctx,
+	AsmExpandState *state,
+	Slice<Ast *> const &src_list,
+	Array<Ast *> *dst_list,
+	Array<AsmMacroBinding> const *bindings,
+	Array<AsmMacroLabelMap> const *label_map,
+	Scope *macro_outer_scope,
+	TokenPos call_pos
+);
+
+template <typename AsmCtx>
+gb_internal void asm_expand_macro_call(
+	AsmCtx *asm_ctx,
+	CheckerContext *ctx,
+	AsmExpandState *state,
+	Ast *call_node,
+	Array<Ast *> *dst_list,
+	Array<AsmMacroBinding> const *outer_bindings,
+	Array<AsmMacroLabelMap> const *outer_label_map,
+	Scope *outer_macro_scope,
+	TokenPos outer_call_pos
+) {
+	ast_node(mc, AsmMacroCall, call_node);
+
+	Scope *lookup_scope = outer_macro_scope != nullptr ? outer_macro_scope : state->caller_ate->param_scope;
+	Entity *macro = asm_macro_lookup_callee(lookup_scope, mc->callee);
+	if (macro == nullptr) {
+		gbString s = expr_to_string(mc->callee);
+		error(mc->callee, "Undefined asm template '%s'", s);
+		gb_string_free(s);
+		state->ok = false;
+		return;
+	}
+	if (macro->kind != Entity_AsmTemplate) {
+		error(mc->callee, "Expected an asm template in asm macro call, got '%.*s'", LIT(macro->token.string));
+		state->ok = false;
+		return;
+	}
+
+	// Recursion & depth checks
+	for (Entity *active : state->call_stack) {
+		if (active == macro) {
+			error(call_node, "Recursive asm macro call to '%.*s' is not allowed", LIT(macro->token.string));
+			state->ok = false;
+			return;
+		}
+	}
+	if (state->call_stack.count >= 32) {
+		error(call_node, "Asm macro expansion depth exceeded (max 32) calling '%.*s'", LIT(macro->token.string));
+		state->ok = false;
+		return;
+	}
+
+	DeclInfo *md = decl_info_of_entity(macro);
+	if (macro->state.load() != EntityState_Resolved && md != nullptr) {
+		check_entity_decl(ctx, macro, md, nullptr);
+	}
+	EntityAsmTemplate *mate = macro->AsmTemplate;
+	if (mate == nullptr || mate->node == nullptr || mate->proc_type == nullptr || mate->proc_type->kind != Type_Proc) {
+		error(call_node, "Asm template '%.*s' has an invalid signature", LIT(macro->token.string));
+		state->ok = false;
+		return;
+	}
+	AstAsmTemplate *mat = &mate->node->AsmTemplate;
+	AstProcType *mpt_ast = &mat->signature->ProcType;
+	TypeProc *mpt = &mate->proc_type->Proc;
+
+	// Build immutable parameter metadata from signature AST + resolved proc_type
+	auto in_params = array_make<AsmMacroParamInfo>(heap_allocator());
+	auto out_params = array_make<AsmMacroParamInfo>(heap_allocator());
+	auto scratches = array_make<AsmMacroScratchInfo>(heap_allocator());
+	auto ties = array_make<AsmMacroTieInfo>(heap_allocator());
+	defer (array_free(&in_params));
+	defer (array_free(&out_params));
+	defer (array_free(&scratches));
+	defer (array_free(&ties));
+
+	asm_macro_collect_params_from_field_list(mpt_ast->params, mpt->params, &in_params);
+	asm_macro_collect_params_from_field_list(mpt_ast->results, mpt->results, &out_params);
+
+	// Check operand counts early
+	if (mc->args.count != in_params.count) {
+		error(call_node, "Asm macro '%.*s' expects %td input operand(s), got %td",
+		      LIT(macro->token.string), in_params.count, mc->args.count);
+		state->ok = false;
+		return;
+	}
+	if (mc->lhs.count != out_params.count) {
+		error(call_node, "Asm macro '%.*s' expects %td output operand(s), got %td",
+		      LIT(macro->token.string), out_params.count, mc->lhs.count);
+		state->ok = false;
+		return;
+	}
+
+	// Build scratch/view/pin/tie metadata from immutable mat->specs
+	Scope *macro_decl_scope = (md != nullptr && md->scope != nullptr) ? md->scope : macro->scope;
+	CheckerContext macro_type_ctx = *ctx;
+	macro_type_ctx.scope = macro_decl_scope;
+	macro_type_ctx.decl = md;
+
+	for (Ast *spec_ : mat->specs) {
+		if (spec_ == nullptr || spec_->kind != Ast_AsmSpec) {
+			continue;
+		}
+		AstAsmSpec *spec = &spec_->AsmSpec;
+		String sname = spec->name->Ident.token.string;
+		String pin = {};
+		String pin_flag = {};
+		String view_of = {};
+		if (spec->value != nullptr) {
+			if (spec->value->kind == Ast_AsmRegister) {
+				pin = spec->value->AsmRegister.name.string;
+				pin_flag = spec->value->AsmRegister.flag.string;
+			} else if (spec->value->kind == Ast_Ident) {
+				view_of = spec->value->Ident.token.string;
+			}
+		}
+		if (spec->tied_name != nullptr) {
+			AsmMacroTieInfo ti = {};
+			ti.in_name = sname;
+			ti.out_name = spec->tied_name->Ident.token.string;
+			ti.pin = pin;
+			array_add(&ties, ti);
+		} else if (spec->type != nullptr) {
+			Ast *cloned_type = clone_ast(spec->type, nullptr);
+			Type *st = check_type(&macro_type_ctx, cloned_type);
+			AsmMacroScratchInfo si = {};
+			si.name = sname;
+			si.type = st;
+			si.pin = pin;
+			si.pin_flag = pin_flag;
+			si.view_of = view_of;
+			array_add(&scratches, si);
+		} else if (pin.len != 0) {
+			if (pin_flag.len != 0) {
+				error(call_node, "Asm macro '%.*s' parameter '%.*s' uses flag pin '%%%.*s.%.*s' which cannot be expanded inline",
+				      LIT(macro->token.string), LIT(sname), LIT(pin), LIT(pin_flag));
+				state->ok = false;
+				return;
+			}
+			for (AsmMacroParamInfo &pi : in_params) {
+				if (pi.name == sname) { pi.pin = pin; }
+			}
+			for (AsmMacroParamInfo &po : out_params) {
+				if (po.name == sname) { po.pin = pin; }
+			}
+		}
+	}
+
+	auto bindings = array_make<AsmMacroBinding>(heap_allocator());
+	defer (array_free(&bindings));
+
+	CheckerContext caller_param_ctx = *ctx;
+	caller_param_ctx.scope = state->caller_ate->param_scope;
+	TokenPos call_pos = (outer_call_pos.file_id != 0) ? outer_call_pos : ast_token(call_node).pos;
+
+	auto check_pin_match = [&](String param_name, String want_pin, Ast *arg_ast, Entity *arg_entity, i32 arg_di) -> bool {
+		if (want_pin.len == 0) {
+			return true;
+		}
+		String want_fam = asm_register_family_name(asm_ctx, want_pin);
+		if (arg_ast != nullptr && arg_ast->kind == Ast_AsmRegister) {
+			String got_fam = asm_register_family_name(asm_ctx, arg_ast->AsmRegister.name.string);
+			if (got_fam != want_fam) {
+				error(arg_ast, "Asm macro '%.*s' parameter '%.*s' is pinned to %%%.*s, got %%%.*s",
+				      LIT(macro->token.string), LIT(param_name), LIT(want_pin), LIT(arg_ast->AsmRegister.name.string));
+				return false;
+			}
+			return true;
+		}
+		if (arg_entity != nullptr && arg_di >= 0) {
+			String got_pin = asm_decl_resolve_pin(state->caller_ate->decls, arg_di);
+			if (got_pin.len == 0 || asm_register_family_name(asm_ctx, got_pin) != want_fam) {
+				error(arg_ast, "Asm macro '%.*s' parameter '%.*s' is pinned to %%%.*s; caller operand '%.*s' must be pinned to %%%.*s",
+				      LIT(macro->token.string), LIT(param_name), LIT(want_pin), LIT(arg_entity->token.string), LIT(want_pin));
+				return false;
+			}
+			return true;
+		}
+		error(arg_ast, "Asm macro '%.*s' parameter '%.*s' is pinned to %%%.*s; caller operand must be %%%.*s or a parameter pinned to %%%.*s",
+		      LIT(macro->token.string), LIT(param_name), LIT(want_pin), LIT(want_pin), LIT(want_pin));
+		return false;
+	};
+
+	// Bind input arguments (first substituting outer bindings if this is a nested macro call)
+	for_array(i, in_params) {
+		AsmMacroParamInfo const &pi = in_params[i];
+		Ast *raw_arg = mc->args[i];
+		Ast *sub_arg = outer_bindings
+			? asm_macro_subst_expr(raw_arg, outer_bindings, outer_label_map, outer_macro_scope, call_pos)
+			: clone_ast(raw_arg, nullptr);
+		if (sub_arg != nullptr && sub_arg->kind != Ast_AsmRegister) {
+			sub_arg->tav = {};
+		}
+
+		if (pi.is_imm) {
+			ExactValue ev = {};
+			if (asm_eval_const_expr(sub_arg, nullptr, state->caller_ate->param_scope, &ev)) {
+				Operand imm_op = {};
+				imm_op.mode = Addressing_Constant;
+				imm_op.type = is_type_boolean(pi.type) ? t_untyped_bool :
+				              (ev.kind == ExactValue_Integer ? t_untyped_integer :
+				              (ev.kind == ExactValue_Float ? t_untyped_float : t_invalid));
+				imm_op.value = ev;
+				imm_op.expr = sub_arg;
+				check_assignment(&caller_param_ctx, &imm_op, pi.type, str_lit("asm macro immediate argument"));
+				if (imm_op.mode == Addressing_Invalid) {
+					state->ok = false;
+					continue;
+				}
+				Ast *const_ast = asm_macro_synth_const_ast(ev, call_pos, sub_arg);
+				AsmMacroBinding b = {};
+				b.name = pi.name;
+				b.ast = const_ast;
+				b.type = pi.type;
+				b.is_imm = true;
+				b.has_const = true;
+				b.const_val = ev;
+				array_add(&bindings, b);
+				continue;
+			}
+			Operand op = {};
+			check_expr(&caller_param_ctx, &op, sub_arg);
+			if (op.mode == Addressing_Constant) {
+				check_assignment(&caller_param_ctx, &op, pi.type, str_lit("asm macro immediate argument"));
+				if (op.mode == Addressing_Invalid) {
+					state->ok = false;
+					continue;
+				}
+				Ast *const_ast = asm_macro_synth_const_ast(op.value, call_pos, sub_arg);
+				AsmMacroBinding b = {};
+				b.name = pi.name;
+				b.ast = const_ast;
+				b.type = pi.type;
+				b.is_imm = true;
+				b.has_const = true;
+				b.const_val = op.value;
+				array_add(&bindings, b);
+			} else if (asm_expr_only_uses_const_or_poly(sub_arg, state->caller_ate->decls)) {
+				Ast *unwrapped_arg = unparen_expr(sub_arg);
+				if (unwrapped_arg == nullptr || unwrapped_arg->kind != Ast_Ident) {
+					error(raw_arg, "Asm macro '%.*s' immediate argument '%.*s' cannot be a compound expression involving '$' parameters; pass a constant expression or a bare '$' parameter",
+					      LIT(macro->token.string), LIT(pi.name));
+					state->ok = false;
+					continue;
+				}
+				if (!are_types_identical(core_type(pi.type), core_type(op.type))) {
+					gbString ws = type_to_string(pi.type);
+					gbString gs = type_to_string(op.type);
+					error(raw_arg, "Asm macro '%.*s' immediate parameter '%.*s' expects type '%s', got '%s'",
+					      LIT(macro->token.string), LIT(pi.name), ws, gs);
+					gb_string_free(ws);
+					gb_string_free(gs);
+					state->ok = false;
+					continue;
+				}
+				AsmMacroBinding b = {};
+				b.name = pi.name;
+				b.ast = unwrapped_arg;
+				b.entity = entity_of_node(unwrapped_arg);
+				b.type = pi.type;
+				b.is_imm = true;
+				array_add(&bindings, b);
+			} else {
+				error(raw_arg, "Asm macro '%.*s' immediate argument '%.*s' must be a constant or '$' immediate parameter",
+				      LIT(macro->token.string), LIT(pi.name));
+				state->ok = false;
+			}
+			continue;
+		}
+
+		// Register or pointer operand
+		Operand op = {};
+		check_asm_instruction_operand(asm_ctx, &caller_param_ctx, state->caller_entity, &op, sub_arg, false);
+		if (op.mode == Addressing_Invalid || op.type == nullptr || op.type == t_invalid) {
+			state->ok = false;
+			continue;
+		}
+		if (op.mode == Addressing_Constant) {
+			error(raw_arg, "Asm macro '%.*s' parameter '%.*s' expects a register operand, got a constant",
+			      LIT(macro->token.string), LIT(pi.name));
+			state->ok = false;
+			continue;
+		}
+		if (!asm_macro_types_compatible(pi.type, op.type)) {
+			gbString ws = type_to_string(pi.type);
+			gbString gs = type_to_string(op.type);
+			error(raw_arg, "Asm macro '%.*s' parameter '%.*s' expects type '%s', got '%s'",
+			      LIT(macro->token.string), LIT(pi.name), ws, gs);
+			gb_string_free(ws);
+			gb_string_free(gs);
+			state->ok = false;
+			continue;
+		}
+		Entity *arg_e = entity_of_node(sub_arg);
+		i32 arg_di = -1;
+		if (arg_e != nullptr) {
+			if (AsmTemplateEntityDecl *ed = check_asm_find_decl(arg_e, state->caller_ate->decls)) {
+				arg_di = ed->total_index;
+			}
+		}
+		if (!check_pin_match(pi.name, pi.pin, sub_arg, arg_e, arg_di)) {
+			state->ok = false;
+			continue;
+		}
+		AsmMacroBinding b = {};
+		b.name = pi.name;
+		b.ast = sub_arg;
+		b.entity = arg_e;
+		b.decl_idx = arg_di;
+		b.type = pi.type;
+		array_add(&bindings, b);
+	}
+
+	// Bind output destinations
+	for_array(i, out_params) {
+		AsmMacroParamInfo const &po = out_params[i];
+		Ast *raw_dst = mc->lhs[i];
+		Ast *sub_dst = outer_bindings
+			? asm_macro_subst_expr(raw_dst, outer_bindings, outer_label_map, outer_macro_scope, call_pos)
+			: clone_ast(raw_dst, nullptr);
+		if (sub_dst != nullptr && sub_dst->kind != Ast_AsmRegister) {
+			sub_dst->tav = {};
+		}
+		Operand op = {};
+		check_asm_instruction_operand(asm_ctx, &caller_param_ctx, state->caller_entity, &op, sub_dst, false);
+		if (op.mode == Addressing_Invalid || op.type == nullptr || op.type == t_invalid) {
+			state->ok = false;
+			continue;
+		}
+		if (op.mode == Addressing_Constant) {
+			error(raw_dst, "Asm macro '%.*s' output '%.*s' must be a writable register operand",
+			      LIT(macro->token.string), LIT(po.name));
+			state->ok = false;
+			continue;
+		}
+		if (!asm_macro_types_compatible(po.type, op.type)) {
+			gbString ws = type_to_string(po.type);
+			gbString gs = type_to_string(op.type);
+			error(raw_dst, "Asm macro '%.*s' output '%.*s' expects type '%s', got '%s'",
+			      LIT(macro->token.string), LIT(po.name), ws, gs);
+			gb_string_free(ws);
+			gb_string_free(gs);
+			state->ok = false;
+			continue;
+		}
+		Entity *dst_e = entity_of_node(sub_dst);
+		i32 dst_di = -1;
+		if (dst_e != nullptr) {
+			if (AsmTemplateEntityDecl *ed = check_asm_find_decl(dst_e, state->caller_ate->decls)) {
+				dst_di = ed->total_index;
+			}
+		}
+		if (!check_pin_match(po.name, po.pin, sub_dst, dst_e, dst_di)) {
+			state->ok = false;
+			continue;
+		}
+		AsmMacroBinding b = {};
+		b.name = po.name;
+		b.ast = sub_dst;
+		b.entity = dst_e;
+		b.decl_idx = dst_di;
+		b.type = po.type;
+		array_add(&bindings, b);
+	}
+
+	if (!state->ok) {
+		return;
+	}
+
+	// Check tied parameter pairs (in -> out)
+	for (AsmMacroTieInfo const &ti : ties) {
+		AsmMacroBinding const *bi = asm_macro_find_binding(&bindings, ti.in_name);
+		AsmMacroBinding const *bo = asm_macro_find_binding(&bindings, ti.out_name);
+		if (bi == nullptr || bo == nullptr) {
+			continue;
+		}
+		bool same = false;
+		if (bi->entity != nullptr && bo->entity != nullptr) {
+			if (bi->entity == bo->entity) {
+				same = true;
+			} else if (bi->decl_idx >= 0 && bo->decl_idx >= 0) {
+				i32 ri = asm_decl_resolve_root(state->caller_ate->decls, bi->decl_idx);
+				i32 ro = asm_decl_resolve_root(state->caller_ate->decls, bo->decl_idx);
+				same = (ri == ro);
+			}
+		} else if (bi->ast != nullptr && bo->ast != nullptr &&
+		           bi->ast->kind == Ast_AsmRegister && bo->ast->kind == Ast_AsmRegister) {
+			same = asm_register_family_name(asm_ctx, bi->ast->AsmRegister.name.string) ==
+			       asm_register_family_name(asm_ctx, bo->ast->AsmRegister.name.string);
+		}
+		if (!same) {
+			error(call_node, "Tied asm macro parameters '%.*s' -> '%.*s' in '%.*s' require the same operand at the call site",
+			      LIT(ti.in_name), LIT(ti.out_name), LIT(macro->token.string));
+			state->ok = false;
+			return;
+		}
+	}
+
+	// Assign unique macro expansion id and freshen internal labels
+	i32 macro_id = state->next_macro_id++;
+	auto orig_labels = array_make<String>(heap_allocator());
+	auto label_map = array_make<AsmMacroLabelMap>(heap_allocator());
+	defer (array_free(&orig_labels));
+	defer (array_free(&label_map));
+
+	asm_macro_collect_labels_walk(mat->instructions, &orig_labels);
+	for (String const &orig : orig_labels) {
+		AsmMacroLabelMap lm = {};
+		lm.orig_name = orig;
+		lm.fresh_name = asm_synth_name("__asm_l", macro_id, orig);
+		array_add(&label_map, lm);
+	}
+
+	// Pre-resolve macro-local `when`s into active instructions BEFORE allocating scratches,
+	// so scratches used only inside dead `when` branches are never allocated!
+	// First bind all scratches to placeholder identities while collecting used idents.
+	auto active_raw = array_make<Ast *>(heap_allocator());
+	defer (array_free(&active_raw));
+	auto const_bindings = array_make<AsmConstBinding>(heap_allocator());
+	defer (array_free(&const_bindings));
+	for (AsmMacroBinding const &b : bindings) {
+		if (b.is_imm && b.has_const) {
+			AsmConstBinding cb = {};
+			cb.name = b.name;
+			cb.value = b.const_val;
+			array_add(&const_bindings, cb);
+		}
+	}
+
+	// Helper lambda to filter dead `when` branches without expanding nested macros yet
+	auto filter_when_lambda = [&](auto &&self, Slice<Ast *> const &list, Array<Ast *> *out) -> void {
+		for (Ast *node : list) {
+			if (node == nullptr) {
+				continue;
+			}
+			if (node->kind == Ast_WhenStmt) {
+				AstWhenStmt *ws = &node->WhenStmt;
+				ExactValue cv = {};
+				if (asm_eval_const_expr(ws->cond, &const_bindings, macro_decl_scope, &cv) && cv.kind == ExactValue_Bool) {
+					if (cv.value_bool) {
+						if (ws->body != nullptr && ws->body->kind == Ast_BlockStmt) {
+							self(self, ws->body->BlockStmt.stmts, out);
+						}
+					} else if (ws->else_stmt != nullptr) {
+						if (ws->else_stmt->kind == Ast_BlockStmt) {
+							self(self, ws->else_stmt->BlockStmt.stmts, out);
+						} else if (ws->else_stmt->kind == Ast_WhenStmt) {
+							Ast *arr[1] = {ws->else_stmt};
+							self(self, asm_slice_one(arr), out);
+						}
+					}
+					continue;
+				}
+			}
+			array_add(out, node);
+		}
+	};
+	filter_when_lambda(filter_when_lambda, mat->instructions, &active_raw);
+
+	StringSet used_idents = {};
+	string_set_init(&used_idents);
+	defer (string_set_destroy(&used_idents));
+	for (Ast *n : active_raw) {
+		asm_macro_collect_used_idents(n, &used_idents);
+	}
+	// Keep source scratches referenced by any used width-view
+	bool changed = true;
+	while (changed) {
+		changed = false;
+		for (AsmMacroScratchInfo const &si : scratches) {
+			if (si.view_of.len != 0 && string_set_exists(&used_idents, si.name)) {
+				if (!string_set_exists(&used_idents, si.view_of)) {
+					string_set_update(&used_idents, si.view_of);
+					changed = true;
+				}
+			}
+		}
+	}
+
+	// Allocate fresh caller scratch decls (non-views first, then views)
+	for (AsmMacroScratchInfo const &si : scratches) {
+		if (si.view_of.len != 0 || !string_set_exists(&used_idents, si.name)) {
+			continue;
+		}
+		if (si.type == nullptr || si.type == t_invalid || !is_valid_asm_parameter_type(si.type)) {
+			error(call_node, "Asm macro '%.*s' scratch '%.*s' has an invalid type",
+			      LIT(macro->token.string), LIT(si.name));
+			state->ok = false;
+			return;
+		}
+		String fresh_name = asm_synth_name("__asm_m", macro_id, si.name);
+		Token tok = make_token_ident(fresh_name);
+		tok.pos = call_pos;
+		Entity *se = alloc_entity_param(state->caller_ate->param_scope, tok, si.type, false, true);
+		se->flags |= EntityFlag_Used;
+		scope_insert(state->caller_ate->param_scope, se);
+
+		AsmTemplateEntityDecl ed = asm_template_entity_decl_default(se);
+		ed.param_group = AsmTemplateEntityDeclParamGroup_Scratch;
+		ed.total_index = cast(i32)state->caller_ate->decls.count;
+		ed.pin = si.pin;
+		ed.pin_flag = si.pin_flag;
+		if (check_asm_reg_class_from_type(si.type) != AsmRegClass_Unknown) {
+			ed.kind = AsmTemplateEntityDecl_Register;
+		}
+		array_add(&state->caller_ate->decls, ed);
+
+		AsmMacroBinding b = {};
+		b.name = si.name;
+		b.ast = asm_macro_synth_ident(se, call_pos, fresh_name);
+		b.entity = se;
+		b.decl_idx = ed.total_index;
+		b.type = si.type;
+		array_add(&bindings, b);
+	}
+
+	for (AsmMacroScratchInfo const &si : scratches) {
+		if (si.view_of.len == 0 || !string_set_exists(&used_idents, si.name)) {
+			continue;
+		}
+		AsmMacroBinding const *src_b = asm_macro_find_binding(&bindings, si.view_of);
+		if (src_b == nullptr || src_b->decl_idx < 0) {
+			error(call_node, "Width-view '%.*s' in asm macro '%.*s' requires a named register operand for '%.*s'",
+			      LIT(si.name), LIT(macro->token.string), LIT(si.view_of));
+			state->ok = false;
+			return;
+		}
+		i32 root_idx = asm_decl_resolve_root(state->caller_ate->decls, src_b->decl_idx);
+		AsmTemplateEntityDecl const &root_decl = state->caller_ate->decls[root_idx];
+		i32 view_w = check_asm_operand_bit_width(si.type);
+		i32 src_w  = check_asm_operand_bit_width(root_decl.entity->type);
+		if (view_w <= 0 || view_w > src_w) {
+			error(call_node, "Width-view '%.*s' (%d-bit) in asm macro '%.*s' cannot be wider than '%.*s' (%d-bit)",
+			      LIT(si.name), cast(int)view_w, LIT(macro->token.string), LIT(si.view_of), cast(int)src_w);
+			state->ok = false;
+			return;
+		}
+		String fresh_name = asm_synth_name("__asm_m", macro_id, si.name);
+		Token tok = make_token_ident(fresh_name);
+		tok.pos = call_pos;
+		Entity *ve = alloc_entity_param(state->caller_ate->param_scope, tok, si.type, false, true);
+		ve->flags |= EntityFlag_Used;
+		scope_insert(state->caller_ate->param_scope, ve);
+
+		AsmTemplateEntityDecl ed = asm_template_entity_decl_default(ve);
+		ed.param_group = AsmTemplateEntityDeclParamGroup_Scratch;
+		ed.total_index = cast(i32)state->caller_ate->decls.count;
+		ed.kind = AsmTemplateEntityDecl_Register;
+		ed.view_of = root_idx;
+		ed.view_bits = view_w;
+		array_add(&state->caller_ate->decls, ed);
+
+		AsmMacroBinding b = {};
+		b.name = si.name;
+		b.ast = asm_macro_synth_ident(ve, call_pos, fresh_name);
+		b.entity = ve;
+		b.decl_idx = ed.total_index;
+		b.type = si.type;
+		array_add(&bindings, b);
+	}
+
+	// Merge clobbers and flags from immutable mat->clobbers
+	for (Ast *cl_node : mat->clobbers) {
+		if (cl_node == nullptr || cl_node->kind != Ast_AsmClobber) {
+			continue;
+		}
+		AstAsmClobber *cl = &cl_node->AsmClobber;
+		if (cl->value == nullptr) {
+			if (cl->name.string == "volatile") {
+				state->caller_ate->is_volatile = true;
+			} else if (cl->name.string == "align_stack") {
+				state->caller_ate->is_align_stack = true;
+			}
+			continue;
+		}
+		if (cl->name.string == "clobber") {
+			if (cl->value->kind == Ast_AsmRegister) {
+				String reg = cl->value->AsmRegister.name.string;
+				if (reg == "flags") {
+					state->caller_ate->clobber_flags = true;
+				} else {
+					Operand tmp_op = {};
+					if (check_register(asm_ctx, &tmp_op, &cl->value->AsmRegister)) {
+						string_set_update(&state->caller_ate->clobber_registers_set, reg);
+					}
+				}
+			} else if (cl->value->kind == Ast_Ident) {
+				if (cl->value->Ident.token.string == "flags") {
+					state->caller_ate->clobber_flags = true;
+				} else if (cl->value->Ident.token.string == "memory") {
+					state->caller_ate->clobber_memory = true;
+				}
+			}
+		}
+	}
+	asm_normalize_register_names(asm_ctx, &state->caller_ate->clobber_registers_set);
+
+	// Recursively expand the macro body inline into dst_list
+	array_add(&state->call_stack, macro);
+	asm_expand_instructions_list(
+		asm_ctx, ctx, state,
+		slice_from_array(active_raw), dst_list,
+		&bindings, &label_map, macro_decl_scope, call_pos);
+	array_pop(&state->call_stack);
+}
+
+template <typename AsmCtx>
+gb_internal void asm_expand_instructions_list(
+	AsmCtx *asm_ctx,
+	CheckerContext *ctx,
+	AsmExpandState *state,
+	Slice<Ast *> const &src_list,
+	Array<Ast *> *dst_list,
+	Array<AsmMacroBinding> const *bindings,
+	Array<AsmMacroLabelMap> const *label_map,
+	Scope *macro_outer_scope,
+	TokenPos call_pos
+) {
+	CheckerContext param_ctx = *ctx;
+	param_ctx.scope = state->caller_ate->param_scope;
+
+	for (Ast *node : src_list) {
+		if (node == nullptr) {
+			continue;
+		}
+		if (node->kind == Ast_WhenStmt) {
+			AstWhenStmt *ws = &node->WhenStmt;
+			Ast *cond = bindings
+				? asm_macro_subst_expr(ws->cond, bindings, label_map, macro_outer_scope, call_pos)
+				: clone_ast(ws->cond, nullptr);
+			cond->tav = {};
+
+			ExactValue cv = {};
+			bool have_const = false;
+			if (asm_eval_const_expr(cond, nullptr, state->caller_ate->param_scope, &cv) && cv.kind == ExactValue_Bool) {
+				have_const = true;
+			} else {
+				Operand op = {};
+				check_expr(&param_ctx, &op, cond);
+				if (op.mode == Addressing_Constant && is_type_boolean(op.type)) {
+					cv = op.value;
+					have_const = true;
+				} else if (op.mode != Addressing_Invalid && is_type_boolean(op.type) &&
+				           asm_expr_only_uses_const_or_poly(cond, state->caller_ate->decls)) {
+					// Depends on caller's `$` immediate parameter: preserve Ast_WhenStmt
+					// and expand both branches recursively.
+					state->has_dynamic_when = true;
+					Array<Ast *> then_stmts = {};
+					then_stmts.allocator = heap_allocator();
+					if (ws->body != nullptr && ws->body->kind == Ast_BlockStmt) {
+						asm_expand_instructions_list(asm_ctx, ctx, state, ws->body->BlockStmt.stmts, &then_stmts,
+						                             bindings, label_map, macro_outer_scope, call_pos);
+					}
+					Token open_tok = ws->body ? ws->body->BlockStmt.open : ws->token;
+					Token close_tok = ws->body ? ws->body->BlockStmt.close : ws->token;
+					Ast *new_body = ast_block_stmt(nullptr, then_stmts, open_tok, close_tok);
+
+					Ast *new_else = nullptr;
+					if (ws->else_stmt != nullptr) {
+						Array<Ast *> else_stmts = {};
+						else_stmts.allocator = heap_allocator();
+						if (ws->else_stmt->kind == Ast_BlockStmt) {
+							asm_expand_instructions_list(asm_ctx, ctx, state, ws->else_stmt->BlockStmt.stmts, &else_stmts,
+							                             bindings, label_map, macro_outer_scope, call_pos);
+							new_else = ast_block_stmt(nullptr, else_stmts,
+							                          ws->else_stmt->BlockStmt.open, ws->else_stmt->BlockStmt.close);
+						} else if (ws->else_stmt->kind == Ast_WhenStmt) {
+							Ast *arr[1] = {ws->else_stmt};
+							asm_expand_instructions_list(asm_ctx, ctx, state, asm_slice_one(arr), &else_stmts,
+							                             bindings, label_map, macro_outer_scope, call_pos);
+							if (else_stmts.count == 1 && else_stmts[0]->kind == Ast_WhenStmt) {
+								new_else = else_stmts[0];
+							} else {
+								new_else = ast_block_stmt(nullptr, else_stmts, ws->token, ws->token);
+							}
+						}
+					}
+					array_add(dst_list, ast_when_stmt(nullptr, ws->token, cond, new_body, new_else));
+					continue;
+				} else {
+					if (op.mode != Addressing_Invalid) {
+						error(ws->cond, "Non-constant boolean 'when' condition in asm template");
+					}
+					state->ok = false;
+					continue;
+				}
+			}
+
+			if (have_const) {
+				if (cv.value_bool) {
+					if (ws->body != nullptr && ws->body->kind == Ast_BlockStmt) {
+						asm_expand_instructions_list(asm_ctx, ctx, state, ws->body->BlockStmt.stmts, dst_list,
+						                             bindings, label_map, macro_outer_scope, call_pos);
+					}
+				} else if (ws->else_stmt != nullptr) {
+					if (ws->else_stmt->kind == Ast_BlockStmt) {
+						asm_expand_instructions_list(asm_ctx, ctx, state, ws->else_stmt->BlockStmt.stmts, dst_list,
+						                             bindings, label_map, macro_outer_scope, call_pos);
+					} else if (ws->else_stmt->kind == Ast_WhenStmt) {
+						Ast *arr[1] = {ws->else_stmt};
+						asm_expand_instructions_list(asm_ctx, ctx, state, asm_slice_one(arr), dst_list,
+						                             bindings, label_map, macro_outer_scope, call_pos);
+					}
+				}
+			}
+			continue;
+		}
+
+		if (node->kind == Ast_AsmMacroCall) {
+			asm_expand_macro_call(asm_ctx, ctx, state, node, dst_list, bindings, label_map, macro_outer_scope, call_pos);
+			continue;
+		}
+
+		if (bindings == nullptr && label_map == nullptr) {
+			array_add(dst_list, node);
+			continue;
+		}
+
+		switch (node->kind) {
+		case Ast_AsmLabelDecl:
+			array_add(dst_list, asm_macro_subst_expr(node, bindings, label_map, macro_outer_scope, call_pos));
+			break;
+		case Ast_AsmInstruction: {
+			Ast *cloned = clone_ast(node, nullptr);
+			cloned->AsmInstruction.facts = nullptr;
+			cloned->AsmInstruction.valid_form_index = -1;
+			for_array(oi, cloned->AsmInstruction.operands) {
+				cloned->AsmInstruction.operands[oi] = asm_macro_subst_expr(
+					cloned->AsmInstruction.operands[oi], bindings, label_map, macro_outer_scope, call_pos);
+			}
+			array_add(dst_list, cloned);
+			break;
+		}
+		case Ast_AsmDirective: {
+			Ast *cloned = clone_ast(node, nullptr);
+			for_array(oi, cloned->AsmDirective.operands) {
+				cloned->AsmDirective.operands[oi] = asm_macro_subst_expr(
+					cloned->AsmDirective.operands[oi], bindings, label_map, macro_outer_scope, call_pos);
+			}
+			array_add(dst_list, cloned);
+			break;
+		}
+		default:
+			array_add(dst_list, clone_ast(node, nullptr));
+			break;
+		}
+	}
+}
+
+gb_internal void asm_collect_labels_recursive(CheckerContext *ctx, Scope *scope, Slice<Ast *> const &list, bool allow_branch_scopes, PtrMap<Ast *, Scope *> *when_scopes) {
+	for (Ast *instruction_ : list) {
+		if (instruction_ == nullptr) {
+			continue;
+		}
+		if (instruction_->kind == Ast_WhenStmt) {
+			AstWhenStmt *ws = &instruction_->WhenStmt;
+			if (ws->body != nullptr && ws->body->kind == Ast_BlockStmt) {
+				Scope *then_scope = allow_branch_scopes ? create_scope(ctx->info, scope) : scope;
+				if (allow_branch_scopes && when_scopes != nullptr) {
+					map_set(when_scopes, ws->body, then_scope);
+				}
+				asm_collect_labels_recursive(ctx, then_scope, ws->body->BlockStmt.stmts, allow_branch_scopes, when_scopes);
+			}
+			if (ws->else_stmt != nullptr) {
+				Scope *else_scope = allow_branch_scopes ? create_scope(ctx->info, scope) : scope;
+				if (allow_branch_scopes && when_scopes != nullptr) {
+					map_set(when_scopes, ws->else_stmt, else_scope);
+				}
+				if (ws->else_stmt->kind == Ast_BlockStmt) {
+					asm_collect_labels_recursive(ctx, else_scope, ws->else_stmt->BlockStmt.stmts, allow_branch_scopes, when_scopes);
+				} else if (ws->else_stmt->kind == Ast_WhenStmt) {
+					Ast *arr[1] = {ws->else_stmt};
+					asm_collect_labels_recursive(ctx, else_scope, asm_slice_one(arr), allow_branch_scopes, when_scopes);
+				}
+			}
+			continue;
+		}
+		if (instruction_->kind == Ast_AsmLabelDecl) {
+			ast_node(label, AsmLabelDecl, instruction_);
+			GB_ASSERT(label->name->kind == Ast_Ident);
+			Ast *name = label->name;
+			if (is_blank_ident(name)) {
+				error(name, "Asm label definition cannot be '_'");
+				continue;
+			}
+			Entity *label_entity = alloc_entity_label(scope, name->Ident.token, nullptr, instruction_, nullptr);
+			Entity *found = scope_insert(scope, label_entity);
+			if (found != nullptr) {
+				TokenPos pos = found->token.pos;
+				error(name,
+				      "Redeclaration of the label '%.*s' in this scope\n"
+				      "\tat %s",
+				      LIT(name->Ident.token.string), token_pos_to_string(pos));
+				continue;
+			}
+			name->Ident.entity = label_entity;
+		}
+	}
+}
+
+template <typename AsmCtx>
+gb_internal void asm_check_instructions_recursive(
+	AsmCtx *asm_ctx,
+	CheckerContext *ctx,
+	Entity *entity,
+	Slice<Ast *> const &list,
+	AsmCfg *cfg,
+	Array<Operand> *operands,
+	bool *all_instructions_good,
+	PtrMap<Ast *, Scope *> *when_scopes
+) {
+	u8 previous_prefix = 0;
+	Ast *previous_prefix_instr = nullptr; // for a good error location
+
+	for (Ast *instruction_ : list) {
+		if (instruction_ == nullptr) {
+			continue;
+		}
+		switch (instruction_->kind) {
+		case_ast_node(ws, WhenStmt, instruction_);
+			if (previous_prefix != 0) {
+				error(previous_prefix_instr, "A prefix must be immediately followed by an instruction, but a 'when' block was found");
+				previous_prefix = 0;
+				previous_prefix_instr = nullptr;
+			}
+			if (ws->body != nullptr && ws->body->kind == Ast_BlockStmt) {
+				Scope *saved_ls = entity->AsmTemplate->label_scope;
+				if (when_scopes != nullptr) {
+					if (Scope **bs = map_get(when_scopes, ws->body)) {
+						entity->AsmTemplate->label_scope = *bs;
+					}
+				}
+				asm_check_instructions_recursive(asm_ctx, ctx, entity, ws->body->BlockStmt.stmts, cfg, operands, all_instructions_good, when_scopes);
+				entity->AsmTemplate->label_scope = saved_ls;
+			}
+			if (ws->else_stmt != nullptr) {
+				Scope *saved_ls = entity->AsmTemplate->label_scope;
+				if (when_scopes != nullptr) {
+					if (Scope **bs = map_get(when_scopes, ws->else_stmt)) {
+						entity->AsmTemplate->label_scope = *bs;
+					}
+				}
+				if (ws->else_stmt->kind == Ast_BlockStmt) {
+					asm_check_instructions_recursive(asm_ctx, ctx, entity, ws->else_stmt->BlockStmt.stmts, cfg, operands, all_instructions_good, when_scopes);
+				} else if (ws->else_stmt->kind == Ast_WhenStmt) {
+					Ast *arr[1] = {ws->else_stmt};
+					asm_check_instructions_recursive(asm_ctx, ctx, entity, asm_slice_one(arr), cfg, operands, all_instructions_good, when_scopes);
+				}
+				entity->AsmTemplate->label_scope = saved_ls;
+			}
+		case_end;
+
+		case_ast_node(instr, AsmInstruction, instruction_);
+			GB_ASSERT(instr->name->kind == Ast_Ident);
+
+			u16 mnemonic     = 0;
+			u8  suffix_flags = 0;
+			CheckMnemomicResult res = check_mnemonic_name(asm_ctx, instr, &mnemonic, &suffix_flags);
+
+			array_clear(operands);
+			for (Ast *expr : instr->operands) {
+				Operand operand = {};
+				check_asm_instruction_operand(asm_ctx, ctx, entity, &operand, expr, /*allow_memory_operands*/true);
+				array_add(operands, operand);
+			}
+
+			if (res == CheckMnemomic_Prefix) {
+				if (instr->operands.count != 0) {
+					error(instr->name, "A prefix must not have any operands, and be separate from the instruction it is prefixing");
+				}
+				if (previous_prefix != 0) {
+					error(instr->name, "A prefix cannot immediately follow another prefix");
+				}
+				previous_prefix = cast(u8)mnemonic;
+				previous_prefix_instr = instruction_;
+				break;
+			}
+
+			instr->suffix_flags = suffix_flags;
+			switch (res) {
+			case CheckMnemomic_Mnemonic:
+				*all_instructions_good &= check_mnemonic(asm_ctx, ctx, entity, instr, mnemonic, 0, slice_from_array(*operands),
+				                                         previous_prefix, previous_prefix_instr,
+				                                         cfg);
+				break;
+			case CheckMnemomic_PseudoMnemonic: {
+				u16 target_mnemonic = cast(u16)asm_ctx->pseudo_alias(mnemonic).target;
+				*all_instructions_good &= check_mnemonic(asm_ctx, ctx, entity, instr, target_mnemonic, mnemonic, slice_from_array(*operands),
+				                                         previous_prefix, previous_prefix_instr,
+				                                         cfg);
+				break;
+			}
+			case CheckMnemomic_PseudoMacroMnemonic:
+				*all_instructions_good &= check_pseudo_macro_mnemonic(asm_ctx, entity, instr, slice_from_array(*operands));
+				break;
+			}
+			cfg->saw_any_instructions |= res != CheckMnemomic_Invalid;
+
+			// NOTE(bill): an invalid mnemonic was already reported, and a pending prefix now has no target
+			previous_prefix = 0;
+			previous_prefix_instr = nullptr;
+		case_end;
+
+		case_ast_node(label, AsmLabelDecl, instruction_);
+			if (previous_prefix != 0) {
+				error(previous_prefix_instr, "A prefix must be immediately followed by an instruction, but a label declaration was found");
+				previous_prefix = 0;
+				previous_prefix_instr = nullptr;
+			}
+		case_end;
+
+		case_ast_node(dir, AsmDirective, instruction_);
+			String name     = dir->name.string;
+			bool   is_byte  = name == "byte";
+			bool   is_align = name == "align";
+			if (!is_byte && !is_align && name != "skip" && name != "nop") {
+				error(dir->name, "Unknown asm directive: #%.*s", LIT(name));
+				break;
+			}
+			if (is_byte && dir->operands.count == 0) {
+				error(dir->name, "Expected 1 or more integers for the asm directive #%.*s", LIT(name));
+				break;
+			}
+			if (!is_byte && dir->operands.count != 1) {
+				error(dir->name, "Expected 1 integer for the asm directive #%.*s", LIT(name));
+				break;
+			}
+
+			array_clear(operands);
+			for (Ast *expr : dir->operands) {
+				Operand operand = {};
+				check_asm_instruction_operand(asm_ctx, ctx, entity, &operand, expr, /*allow_memory_operands*/true);
+				array_add(operands, operand);
+			}
+
+			char const *expected = is_byte ? "an integer" : is_align ? "a power-of-two integer" : "an integer >0";
+			for (auto &op : *operands) {
+				ExactValue ev = exact_value_to_integer(op.value);
+				if (op.mode != Addressing_Constant || (!is_byte && ev.kind != ExactValue_Integer)) {
+					error(op.expr, "Expected %s for the asm directive #%.*s", expected, LIT(name));
+					continue;
+				}
+				if (is_byte) {
+					check_assignment(ctx, &op, t_u8, str_lit("asm '#byte' directive"));
+					continue;
+				}
+				i64 iv = exact_value_to_i64(ev);
+				if (iv < 0 || (is_align && !is_power_of_two(iv))) {
+					error(op.expr, "Expected %s for the asm directive #%.*s, got %lld", expected, LIT(name), cast(long long)iv);
+				}
+			}
+		case_end;
+
+		default:
+			error(instruction_, "Unexpected instruction in asm template");
+			break;
+		}
+	}
+	if (previous_prefix != 0) {
+		error(previous_prefix_instr, "A prefix must be immediately followed by an instruction, but the template ended");
+	}
+}
+
+gb_internal void asm_enumerate_when_paths(Slice<Ast *> const &list, isize idx, Array<Ast *> *cur_path, Array<Slice<Ast *>> *out_paths, isize max_paths) {
+	if (out_paths->count >= max_paths) {
+		return;
+	}
+	for (isize i = idx; i < list.count; i++) {
+		Ast *node = list[i];
+		if (node == nullptr) {
+			continue;
+		}
+		if (node->kind == Ast_WhenStmt) {
+			isize saved_len = cur_path->count;
+			AstWhenStmt *ws = &node->WhenStmt;
+			// True branch
+			if (ws->body != nullptr && ws->body->kind == Ast_BlockStmt) {
+				auto merged = array_make<Ast *>(heap_allocator());
+				for (Ast *s : ws->body->BlockStmt.stmts) array_add(&merged, s);
+				for (isize j = i + 1; j < list.count; j++) array_add(&merged, list[j]);
+				asm_enumerate_when_paths(slice_from_array(merged), 0, cur_path, out_paths, max_paths);
+				array_free(&merged);
+			}
+			cur_path->count = saved_len;
+			// False branch
+			if (ws->else_stmt != nullptr) {
+				auto merged = array_make<Ast *>(heap_allocator());
+				if (ws->else_stmt->kind == Ast_BlockStmt) {
+					for (Ast *s : ws->else_stmt->BlockStmt.stmts) array_add(&merged, s);
+				} else if (ws->else_stmt->kind == Ast_WhenStmt) {
+					array_add(&merged, ws->else_stmt);
+				}
+				for (isize j = i + 1; j < list.count; j++) array_add(&merged, list[j]);
+				asm_enumerate_when_paths(slice_from_array(merged), 0, cur_path, out_paths, max_paths);
+				array_free(&merged);
+			} else {
+				asm_enumerate_when_paths(list, i + 1, cur_path, out_paths, max_paths);
+			}
+			cur_path->count = saved_len;
+			return;
+		}
+		array_add(cur_path, node);
+	}
+	Slice<Ast *> copy = slice_make<Ast *>(heap_allocator(), cur_path->count);
+	for_array(k, *cur_path) {
+		copy[k] = (*cur_path)[k];
+	}
+	array_add(out_paths, copy);
+}
+
 // NOTE(bill): the specification block, the clobbers, and the instructions
 template <typename AsmCtx>
 gb_internal void check_asm_template_body(AsmCtx *asm_ctx, CheckerContext *ctx, Entity *entity, DeclInfo *d) {
@@ -4279,6 +6005,33 @@ gb_internal void check_asm_template_body(AsmCtx *asm_ctx, CheckerContext *ctx, E
 	}
 
 
+	// Expand compile-time `when` blocks and inline asm macro calls into at->expanded_instructions
+	// while keeping the raw parsed at->instructions immutable for concurrent readers.
+	{
+		AsmExpandState expand_state = {};
+		expand_state.caller_entity = entity;
+		expand_state.caller_ate    = ate;
+		expand_state.caller_at     = at;
+		expand_state.call_stack.allocator = heap_allocator();
+		expand_state.ok = true;
+		array_add(&expand_state.call_stack, entity);
+		defer (array_free(&expand_state.call_stack));
+
+		Array<Ast *> expanded = {};
+		expanded.allocator = heap_allocator();
+		asm_expand_instructions_list(
+			asm_ctx, ctx, &expand_state,
+			at->instructions, &expanded,
+			nullptr, nullptr, nullptr, {});
+
+		at->expanded_instructions = slice_from_array(expanded);
+		at->has_expanded = true;
+		at->has_dynamic_when = expand_state.has_dynamic_when;
+		if (!expand_state.ok) {
+			return;
+		}
+	}
+
 	// Two distinct operands pinned to the same physical register only makes sense when
 	// they are tied (they intentionally share one register). Compared by register family so
 	// %eax and %rax collide. Flag pins ("flags") have no family and are skipped.
@@ -4324,29 +6077,10 @@ gb_internal void check_asm_template_body(AsmCtx *asm_ctx, CheckerContext *ctx, E
 	}
 
 	// collect label decls
-	for (Ast *instruction_ : at->instructions) {
-		switch (instruction_->kind) {
-		case_ast_node(label, AsmLabelDecl, instruction_);
-			GB_ASSERT(label->name->kind == Ast_Ident);
-			Ast *name = label->name;
-			if (is_blank_ident(name)) {
-				error(name, "Asm label definition cannot be '_'");
-				continue;
-			}
-			Entity *label_entity = alloc_entity_label(ate->label_scope, name->Ident.token, nullptr, instruction_, nullptr);
-			Entity *found = scope_insert(ate->label_scope, label_entity);
-			if (found != nullptr) {
-				TokenPos pos = found->token.pos;
-				error(name,
-				      "Redeclaration of the label '%.*s' in this scope\n"
-				      "\tat %s",
-				      LIT(name->Ident.token.string), token_pos_to_string(pos));
-				continue;
-			}
-			name->Ident.entity = label_entity;
-		case_end;
-		}
-	}
+	PtrMap<Ast *, Scope *> when_scopes = {};
+	map_init(&when_scopes);
+	defer (map_destroy(&when_scopes));
+	asm_collect_labels_recursive(ctx, ate->label_scope, at->expanded_instructions, at->has_dynamic_when, &when_scopes);
 
 	// NOTE(bill, 2026-08-24): Construct a control-flow graph (CFG) from the instructions
 	// to do further analysis which is not possible with an conservative straight-line approximation
@@ -4371,121 +6105,8 @@ gb_internal void check_asm_template_body(AsmCtx *asm_ctx, CheckerContext *ctx, E
 	array_reserve(&operands, 16);
 	defer (array_free(&operands));
 
-	u8 previous_prefix = 0;
-	Ast *previous_prefix_instr = nullptr; // for a good error location
 	bool all_instructions_good = true;
-
-	for (Ast *instruction_ : at->instructions) {
-		switch (instruction_->kind) {
-		case_ast_node(instr, AsmInstruction, instruction_);
-			GB_ASSERT(instr->name->kind == Ast_Ident);
-
-			u16 mnemonic     = 0;
-			u8  suffix_flags = 0;
-			CheckMnemomicResult res = check_mnemonic_name(asm_ctx, instr, &mnemonic, &suffix_flags);
-
-			array_clear(&operands);
-			for (Ast *expr : instr->operands) {
-				Operand operand = {};
-				check_asm_instruction_operand(asm_ctx, ctx, entity, &operand, expr, /*allow_memory_operands*/true);
-				array_add(&operands, operand);
-			}
-
-			if (res == CheckMnemomic_Prefix) {
-				if (instr->operands.count != 0) {
-					error(instr->name, "A prefix must not have any operands, and be separate from the instruction it is prefixing");
-				}
-				if (previous_prefix != 0) {
-					error(instr->name, "A prefix cannot immediately follow another prefix");
-				}
-				previous_prefix = cast(u8)mnemonic;
-				previous_prefix_instr = instruction_;
-				break;
-			}
-
-			instr->suffix_flags = suffix_flags;
-			switch (res) {
-			case CheckMnemomic_Mnemonic:
-				all_instructions_good &= check_mnemonic(asm_ctx, ctx, entity, instr, mnemonic, 0, slice_from_array(operands),
-				                                        previous_prefix, previous_prefix_instr,
-				                                        &cfg);
-				break;
-			case CheckMnemomic_PseudoMnemonic: {
-				u16 target_mnemonic = cast(u16)asm_ctx->pseudo_alias(mnemonic).target;
-				all_instructions_good &= check_mnemonic(asm_ctx, ctx, entity, instr, target_mnemonic, mnemonic, slice_from_array(operands),
-				                                        previous_prefix, previous_prefix_instr,
-				                                        &cfg);
-				break;
-			}
-			case CheckMnemomic_PseudoMacroMnemonic:
-				all_instructions_good &= check_pseudo_macro_mnemonic(asm_ctx, entity, instr, slice_from_array(operands));
-				break;
-			}
-			cfg.saw_any_instructions |= res != CheckMnemomic_Invalid;
-
-			// NOTE(bill): an invalid mnemonic was already reported, and a pending prefix now has no target
-			previous_prefix = 0;
-			previous_prefix_instr = nullptr;
-		case_end;
-
-		case_ast_node(label, AsmLabelDecl, instruction_);
-			if (previous_prefix != 0) {
-				error(previous_prefix_instr, "A prefix must be immediately followed by an instruction, but a label declaration was found");
-				previous_prefix = 0;
-				previous_prefix_instr = nullptr;
-			}
-		case_end;
-
-		case_ast_node(dir, AsmDirective, instruction_);
-			String name     = dir->name.string;
-			bool   is_byte  = name == "byte";
-			bool   is_align = name == "align";
-			if (!is_byte && !is_align && name != "skip" && name != "nop") {
-				error(dir->name, "Unknown asm directive: #%.*s", LIT(name));
-				break;
-			}
-			if (is_byte && dir->operands.count == 0) {
-				error(dir->name, "Expected 1 or more integers for the asm directive #%.*s", LIT(name));
-				break;
-			}
-			if (!is_byte && dir->operands.count != 1) {
-				error(dir->name, "Expected 1 integer for the asm directive #%.*s", LIT(name));
-				break;
-			}
-
-			array_clear(&operands);
-			for (Ast *expr : dir->operands) {
-				Operand operand = {};
-				check_asm_instruction_operand(asm_ctx, ctx, entity, &operand, expr, /*allow_memory_operands*/true);
-				array_add(&operands, operand);
-			}
-
-			char const *expected = is_byte ? "an integer" : is_align ? "a power-of-two integer" : "an integer >0";
-			for (auto &op : operands) {
-				ExactValue ev = exact_value_to_integer(op.value);
-				if (op.mode != Addressing_Constant || (!is_byte && ev.kind != ExactValue_Integer)) {
-					error(op.expr, "Expected %s for the asm directive #%.*s", expected, LIT(name));
-					continue;
-				}
-				if (is_byte) {
-					check_assignment(ctx, &op, t_u8, str_lit("asm '#byte' directive"));
-					continue;
-				}
-				i64 i = exact_value_to_i64(ev);
-				if (i < 0 || (is_align && !is_power_of_two(i))) {
-					error(op.expr, "Expected %s for the asm directive #%.*s, got %lld", expected, LIT(name), cast(long long)i);
-				}
-			}
-		case_end;
-
-		default:
-			error(instruction_, "Unexpected instruction in asm template");
-			break;
-		}
-	}
-	if (previous_prefix != 0) {
-		error(previous_prefix_instr, "A prefix must be immediately followed by an instruction, but the template ended");
-	}
+	asm_check_instructions_recursive(asm_ctx, ctx, entity, at->expanded_instructions, &cfg, &operands, &all_instructions_good, &when_scopes);
 
 
 	for (auto const &ed : ate->decls) {
@@ -4517,12 +6138,89 @@ gb_internal void check_asm_template_body(AsmCtx *asm_ctx, CheckerContext *ctx, E
 
 	// NOTE(bill): After the linear collection pass of the mnemonics,
 	// now do the CFG building, analysis, and liveness checks (only if everything was correct)
+	if (!at->has_dynamic_when) {
+		Ast dummy_at = {};
+		dummy_at.kind = Ast_AsmTemplate;
+		dummy_at.AsmTemplate = *at;
+		dummy_at.AsmTemplate.instructions = at->expanded_instructions;
+		check_asm_cfg_build(asm_ctx, &cfg, &dummy_at, entity);
+		check_asm_cfg_analyse(asm_ctx, &cfg, entity);
+		if (all_instructions_good) {
+			check_asm_cfg_liveness(asm_ctx, &cfg, entity);
+			check_asm_cfg_coalesce_scratch(asm_ctx, &cfg, entity);
+		}
+	} else {
+		auto cur_path = array_make<Ast *>(heap_allocator());
+		auto paths = array_make<Slice<Ast *>>(heap_allocator());
+		defer (array_free(&cur_path));
+		defer ({
+			for (Slice<Ast *> p : paths) {
+				slice_free(&p, heap_allocator());
+			}
+			array_free(&paths);
+		});
+		asm_enumerate_when_paths(at->expanded_instructions, 0, &cur_path, &paths, 64);
 
-	check_asm_cfg_build(asm_ctx, &cfg, d->init_expr, entity);
-	check_asm_cfg_analyse(asm_ctx, &cfg, entity);
-	if (all_instructions_good) {
-		check_asm_cfg_liveness(asm_ctx, &cfg, entity);
-		check_asm_cfg_coalesce_scratch(asm_ctx, &cfg, entity);
+		bool merged_can_be_pure = true;
+		bool merged_calls_out = false;
+		char const *merged_stack_use = nullptr;
+		Ast *merged_stack_use_node = nullptr;
+		char const *merged_impure_reason = nullptr;
+		Ast *merged_impure_reason_node = nullptr;
+		for (Slice<Ast *> path : paths) {
+			for (Ast *pn : path) {
+				if (pn != nullptr && pn->kind == Ast_AsmLabelDecl &&
+				    pn->AsmLabelDecl.name != nullptr) {
+					Entity *le = pn->AsmLabelDecl.name->Ident.entity.load();
+					if (le != nullptr && le->kind == Entity_Label) {
+						le->Label.asm_block_index = -1;
+					}
+				}
+			}
+			AsmCfg path_cfg = {};
+			asm_cfg_init(&path_cfg);
+			path_cfg.saw_any_instructions = false;
+			for (Ast *pn : path) {
+				if (pn != nullptr && pn->kind == Ast_AsmInstruction && pn->AsmInstruction.facts != nullptr) {
+					path_cfg.saw_any_instructions = true;
+					break;
+				}
+			}
+			Ast dummy_at = {};
+			dummy_at.kind = Ast_AsmTemplate;
+			dummy_at.AsmTemplate = *at;
+			dummy_at.AsmTemplate.instructions = path;
+			check_asm_cfg_build(asm_ctx, &path_cfg, &dummy_at, entity);
+			check_asm_cfg_analyse(asm_ctx, &path_cfg, entity);
+			if (path_cfg.blocks.count == 0 && !type->Proc.diverging) {
+				for (auto const &ed : ate->decls) {
+					if (ed.param_group == AsmTemplateEntityDeclParamGroup_Output && ed.tie < 0 && !ed.no_init) {
+						error(ed.entity->token, "'asm' output parameter '%.*s' is not assigned on all paths through this template; its value is undefined",
+						      LIT(ed.entity->token.string));
+					}
+				}
+			}
+			if (all_instructions_good) {
+				check_asm_cfg_liveness(asm_ctx, &path_cfg, entity);
+			}
+			merged_can_be_pure &= path_cfg.can_be_pure;
+			merged_calls_out   |= path_cfg.calls_out;
+			if (path_cfg.stack_use != nullptr && merged_stack_use == nullptr) {
+				merged_stack_use = path_cfg.stack_use;
+				merged_stack_use_node = path_cfg.stack_use_node;
+			}
+			if (path_cfg.impure_reason != nullptr && merged_impure_reason == nullptr) {
+				merged_impure_reason = path_cfg.impure_reason;
+				merged_impure_reason_node = path_cfg.impure_reason_node;
+			}
+			asm_cfg_destroy(&path_cfg);
+		}
+		cfg.can_be_pure = merged_can_be_pure;
+		cfg.calls_out = merged_calls_out;
+		cfg.stack_use = merged_stack_use;
+		cfg.stack_use_node = merged_stack_use_node;
+		cfg.impure_reason = merged_impure_reason;
+		cfg.impure_reason_node = merged_impure_reason_node;
 	}
 
 
@@ -4530,7 +6228,7 @@ gb_internal void check_asm_template_body(AsmCtx *asm_ctx, CheckerContext *ctx, E
 	if (ast_file_vet_flags(file) & VetFlag_UnusedVariables) {
 		for (auto const &entry : ate->label_scope->elements) {
 			Entity *le = entry.value;
-			if ((le->flags & EntityFlag_Used) == 0) {
+			if ((le->flags & EntityFlag_Used) == 0 && !asm_str_starts_with(le->token.string, "__asm_l")) {
 				error(le->token, "'asm' label '.%.*s' is declared but never referenced by any instruction", LIT(le->token.string));
 			}
 		}
@@ -4539,7 +6237,20 @@ gb_internal void check_asm_template_body(AsmCtx *asm_ctx, CheckerContext *ctx, E
 		asm_body_refs_init(asm_ctx, &refs, at);
 		defer (asm_body_refs_destroy(&refs));
 
+		// A reference to a width-view (or synthesized macro view) also uses its source root register.
 		for (auto const &ed : ate->decls) {
+			if (ed.view_of >= 0 && ptr_set_exists(&refs.entities, ed.entity)) {
+				i32 root_idx = asm_decl_resolve_root(ate->decls, ed.view_of);
+				if (root_idx >= 0 && root_idx < ate->decls.count) {
+					ptr_set_update(&refs.entities, ate->decls[root_idx].entity);
+				}
+			}
+		}
+
+		for (auto const &ed : ate->decls) {
+			if (asm_str_starts_with(ed.entity->token.string, "__asm_m")) {
+				continue;
+			}
 			bool is_scratch   = ed.param_group == AsmTemplateEntityDeclParamGroup_Scratch && ed.view_of < 0;
 			bool is_immediate = ed.kind        == AsmTemplateEntityDecl_Immediate;
 			bool is_input     = ed.param_group == AsmTemplateEntityDeclParamGroup_Input;

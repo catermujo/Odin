@@ -583,11 +583,14 @@ gb_internal Ast *clone_ast(Ast *node, AstFile *f) {
 		break;
 
 	case Ast_AsmTemplate:
-		n->AsmTemplate.signature    = clone_ast(n->AsmTemplate.signature, f);
-		n->AsmTemplate.specs        = clone_ast_array(n->AsmTemplate.specs, f);
-		n->AsmTemplate.clobbers     = clone_ast_array(n->AsmTemplate.clobbers, f);
-		n->AsmTemplate.instructions = clone_ast_array(n->AsmTemplate.instructions, f);
-		n->AsmTemplate.anonymous_entity = nullptr;
+		n->AsmTemplate.signature             = clone_ast(n->AsmTemplate.signature, f);
+		n->AsmTemplate.specs                 = clone_ast_array(n->AsmTemplate.specs, f);
+		n->AsmTemplate.clobbers              = clone_ast_array(n->AsmTemplate.clobbers, f);
+		n->AsmTemplate.instructions          = clone_ast_array(n->AsmTemplate.instructions, f);
+		n->AsmTemplate.expanded_instructions = {};
+		n->AsmTemplate.anonymous_entity      = nullptr;
+		n->AsmTemplate.has_expanded          = false;
+		n->AsmTemplate.has_dynamic_when      = false;
 		break;
 	case Ast_AsmRegister:
 		break;
@@ -625,6 +628,11 @@ gb_internal Ast *clone_ast(Ast *node, AstFile *f) {
 		break;
 	case Ast_AsmDirective:
 		n->AsmDirective.operands = clone_ast_array(n->AsmDirective.operands, f);
+		break;
+	case Ast_AsmMacroCall:
+		n->AsmMacroCall.lhs    = clone_ast_array(n->AsmMacroCall.lhs, f);
+		n->AsmMacroCall.callee = clone_ast(n->AsmMacroCall.callee, f);
+		n->AsmMacroCall.args   = clone_ast_array(n->AsmMacroCall.args, f);
 		break;
 	}
 	return n;
@@ -2948,9 +2956,213 @@ gb_internal Ast *parse_asm_ident(AstFile *f, bool allow_poly_names=false) {
 }
 
 
+gb_internal Ast *parse_asm_instruction(AstFile *f);
+
+gb_internal Ast *parse_asm_block(AstFile *f) {
+	Token open = expect_token(f, Token_OpenBrace);
+	Array<Ast *> stmts = {};
+	stmts.allocator = heap_allocator();
+
+	while (f->curr_token.kind != Token_CloseBrace &&
+	       f->curr_token.kind != Token_EOF) {
+		Ast *item = parse_asm_instruction(f);
+		if (item != nullptr) {
+			array_add(&stmts, item);
+		}
+	}
+
+	Token close = expect_token(f, Token_CloseBrace);
+	return ast_block_stmt(f, stmts, open, close);
+}
+
+gb_internal Ast *parse_asm_when_stmt(AstFile *f) {
+	Token token = expect_token(f, Token_when);
+	isize prev_level = f->expr_level;
+	f->expr_level = -1;
+	bool prev_allow_in_expr = f->allow_in_expr;
+	f->allow_in_expr = true;
+
+	Ast *cond = parse_expr(f, false);
+
+	f->allow_in_expr = prev_allow_in_expr;
+	f->expr_level = prev_level;
+
+	if (cond == nullptr) {
+		syntax_error(f->curr_token, "Expected condition for when statement");
+	}
+
+	Ast *body = parse_asm_block(f);
+	Ast *else_stmt = nullptr;
+
+	skip_possible_newline_for_literal(f, true);
+	if (f->curr_token.kind == Token_else) {
+		expect_token(f, Token_else);
+		switch (f->curr_token.kind) {
+		case Token_when:
+			parse_nesting_push(f);
+			else_stmt = parse_asm_when_stmt(f);
+			parse_nesting_pop(f);
+			break;
+		case Token_OpenBrace:
+			else_stmt = parse_asm_block(f);
+			break;
+		default:
+			syntax_error(f->curr_token, "Expected '{' or 'when' after 'else' in asm template");
+			break;
+		}
+	}
+	allow_token(f, Token_Semicolon);
+	return ast_when_stmt(f, token, cond, body, else_stmt);
+}
+
+gb_internal bool asm_lookahead_is_call_after_paren(AstFile *f, isize open_idx) {
+	isize depth = 1;
+	for (isize idx = open_idx + 1; ; idx++) {
+		Token tok = peek_token_n(f, idx);
+		if (tok.kind == Token_EOF || tok.kind == Token_Invalid) {
+			return false;
+		}
+		if (tok.kind == Token_OpenParen) {
+			depth += 1;
+		} else if (tok.kind == Token_CloseParen) {
+			depth -= 1;
+			if (depth == 0) {
+				Token after = peek_token_n(f, idx + 1);
+				return after.kind != Token_Comma;
+			}
+		}
+	}
+}
+
+gb_internal bool is_asm_macro_call_start(AstFile *f, bool *has_lhs_) {
+	if (has_lhs_ != nullptr) {
+		*has_lhs_ = false;
+	}
+	TokenKind first = f->curr_token.kind;
+	if (first != Token_Ident && first != Token_Mod) {
+		return false;
+	}
+
+	// Case 1: `foo(...)` or `pkg.foo(...)`
+	if (first == Token_Ident) {
+		Token t0 = peek_token_n(f, 0);
+		if (t0.kind == Token_OpenParen && asm_lookahead_is_call_after_paren(f, 0)) {
+			return true;
+		}
+		if (t0.kind == Token_Period &&
+		    peek_token_n(f, 1).kind == Token_Ident &&
+		    peek_token_n(f, 2).kind == Token_OpenParen &&
+		    asm_lookahead_is_call_after_paren(f, 2)) {
+			return true;
+		}
+	}
+
+	// Case 2: `dst = foo(...)` or `dst0, dst1 = foo(...)` (each dst is ident or %reg)
+	isize idx = 0;
+	TokenKind cur_kind = first;
+	for (;;) {
+		if (cur_kind == Token_Mod) {
+			Token reg_name = peek_token_n(f, idx++);
+			if (reg_name.kind != Token_Ident) {
+				return false;
+			}
+			if (peek_token_n(f, idx).kind == Token_Period) {
+				idx += 1;
+				if (peek_token_n(f, idx++).kind != Token_Ident) {
+					return false;
+				}
+			}
+		} else if (cur_kind != Token_Ident) {
+			return false;
+		}
+		Token sep_tok = peek_token_n(f, idx++);
+		if (sep_tok.kind == Token_Eq) {
+			if (has_lhs_ != nullptr) {
+				*has_lhs_ = true;
+			}
+			return true;
+		}
+		if (sep_tok.kind != Token_Comma) {
+			return false;
+		}
+		cur_kind = peek_token_n(f, idx++).kind;
+	}
+}
+
+gb_internal Ast *parse_asm_macro_call(AstFile *f, bool has_lhs) {
+	Array<Ast *> lhs = {};
+	lhs.allocator = heap_allocator();
+	if (has_lhs) {
+		while (f->curr_token.kind != Token_Eq && f->curr_token.kind != Token_EOF) {
+			Ast *dst = nullptr;
+			if (f->curr_token.kind == Token_Mod) {
+				dst = parse_asm_register(f);
+			} else {
+				dst = parse_ident(f);
+			}
+			if (dst != nullptr) {
+				array_add(&lhs, dst);
+			}
+			if (!allow_token(f, Token_Comma)) {
+				break;
+			}
+		}
+		expect_token(f, Token_Eq);
+	}
+
+	Ast *callee = parse_ident(f);
+	if (f->curr_token.kind == Token_Period) {
+		Token dot = expect_token(f, Token_Period);
+		Ast *sel = parse_ident(f);
+		callee = ast_selector_expr(f, dot, callee, sel);
+	}
+
+	Token open = expect_token(f, Token_OpenParen);
+	f->expr_level++;
+	Array<Ast *> args = {};
+	args.allocator = heap_allocator();
+	while (f->curr_token.kind != Token_CloseParen &&
+	       f->curr_token.kind != Token_EOF) {
+		Ast *arg = nullptr;
+		if (f->curr_token.kind == Token_Mod) {
+			arg = parse_asm_register(f);
+		} else if (f->curr_token.kind == Token_OpenBracket || f->curr_token.kind == Token_OpenBrace) {
+			arg = parse_asm_operand(f, true);
+		} else {
+			arg = parse_expr(f, false);
+		}
+		if (arg != nullptr) {
+			array_add(&args, arg);
+		}
+		if (!allow_token(f, Token_Comma)) {
+			break;
+		}
+	}
+	f->expr_level--;
+	Token close = expect_token_after(f, Token_CloseParen, "asm macro call arguments");
+	allow_token(f, Token_Semicolon);
+
+	Ast *mc = alloc_ast_node(f, Ast_AsmMacroCall);
+	mc->AsmMacroCall.lhs    = slice_from_array(lhs);
+	mc->AsmMacroCall.callee = callee;
+	mc->AsmMacroCall.args   = slice_from_array(args);
+	mc->AsmMacroCall.open   = open;
+	mc->AsmMacroCall.close  = close;
+	return mc;
+}
+
 gb_internal Ast *parse_asm_instruction(AstFile *f) {
 	if (allow_token(f, Token_Semicolon)) {
 		return nullptr;
+	}
+
+	if (f->curr_token.kind == Token_when) {
+		return parse_asm_when_stmt(f);
+	}
+
+	bool has_macro_lhs = false;
+	if (is_asm_macro_call_start(f, &has_macro_lhs)) {
+		return parse_asm_macro_call(f, has_macro_lhs);
 	}
 
 	if (f->curr_token.kind == Token_Ident || token_is_keyword(f->curr_token.kind)) {
@@ -3027,13 +3239,33 @@ gb_internal Ast *parse_asm_signature(AstFile *f, Token asm_token) {
 	return ast_proc_type(f, asm_token, params, results, tags, cc, is_generic, diverging, false, {});
 }
 
-gb_internal Ast *parse_asm_spec(AstFile *f) {
-	Ast *name      = parse_ident(f);
+gb_internal void parse_asm_specs(AstFile *f, Array<Ast *> *out_specs) {
+	Ast *first_name = parse_ident(f);
+	Array<Ast *> names = {};
+	names.allocator = heap_allocator();
+	defer (array_free(&names));
+	array_add(&names, first_name);
+
 	Ast *tied_name = nullptr;
 	Ast *type      = nullptr;
 	Ast *value     = nullptr;
 	if (allow_token(f, Token_ArrowRight)) {
 		tied_name = parse_ident(f);
+	}
+	if (f->curr_token.kind == Token_Comma && tied_name == nullptr) {
+		while (f->curr_token.kind == Token_Comma) {
+			if (peek_token(f).kind != Token_Ident) {
+				break;
+			}
+			advance_token(f); // consume ','
+			array_add(&names, parse_ident(f));
+			if (f->curr_token.kind == Token_ArrowRight) {
+				syntax_error(f->curr_token, "Grouped asm specifications cannot use '->'");
+				advance_token(f);
+				tied_name = parse_ident(f);
+				break;
+			}
+		}
 	}
 	if (allow_token(f, Token_Colon)) {
 		type = parse_type(f);
@@ -3050,6 +3282,9 @@ gb_internal Ast *parse_asm_spec(AstFile *f) {
 		}
 	}
 
+	if (names.count > 1 && tied_name == nullptr && type == nullptr) {
+		syntax_error(first_name, "Grouped asm specifications must declare a shared type");
+	}
 	if (tied_name != nullptr) {
 		if (type != nullptr) {
 			syntax_error(f->curr_token, "An asm specification for tied values cannot declare a type");
@@ -3070,14 +3305,15 @@ gb_internal Ast *parse_asm_spec(AstFile *f) {
 		}
 	}
 
-
-	Ast *spec = alloc_ast_node(f, Ast_AsmSpec);
-	spec->AsmSpec.name       = name;
-	spec->AsmSpec.tied_name  = tied_name;
-	spec->AsmSpec.type       = type;
-	spec->AsmSpec.value      = value;
-	spec->AsmSpec.directives = directives;
-	return spec;
+	for_array(i, names) {
+		Ast *spec = alloc_ast_node(f, Ast_AsmSpec);
+		spec->AsmSpec.name       = names[i];
+		spec->AsmSpec.tied_name  = (i == 0) ? tied_name : clone_ast(tied_name, f);
+		spec->AsmSpec.type       = (i == 0) ? type      : clone_ast(type, f);
+		spec->AsmSpec.value      = (i == 0) ? value     : clone_ast(value, f);
+		spec->AsmSpec.directives = (i == 0) ? directives : clone_ast_array(directives, f);
+		array_add(out_specs, spec);
+	}
 }
 
 
@@ -3103,9 +3339,8 @@ gb_internal Ast *parse_asm_template(AstFile *f) {
 		Token open = expect_token(f, Token_OpenBracket);
 		while (f->curr_token.kind != Token_CloseBracket &&
 		       f->curr_token.kind != Token_EOF) {
-			Ast *spec = nullptr;
 			if (f->curr_token.kind == Token_Ident) {
-				spec = parse_asm_spec(f);
+				parse_asm_specs(f, &specs);
 			} else if (f->curr_token.kind == Token_Hash) {
 				Token hash = expect_token(f, Token_Hash);
 				Token name = expect_token(f, Token_Ident);
@@ -3131,9 +3366,6 @@ gb_internal Ast *parse_asm_template(AstFile *f) {
 			} else {
 				syntax_error(f->curr_token, "Expected am asm specification which begins with a identifier, got '%.*s'", LIT(f->curr_token.string));
 				advance_token(f);
-			}
-			if (spec != nullptr) {
-				array_add(&specs, spec);
 			}
 			if (!allow_token(f, Token_Comma)) {
 				break;

@@ -32,6 +32,11 @@ gb_internal Token ast_token(Ast *node) {
 		return node->AsmRegisterGroup.open;
 	case Ast_AsmDirective:
 		return node->AsmDirective.token;
+	case Ast_AsmMacroCall:
+		if (node->AsmMacroCall.lhs.count > 0) {
+			return ast_token(node->AsmMacroCall.lhs[0]);
+		}
+		return ast_token(node->AsmMacroCall.callee);
 
 	case Ast_TagExpr:       return node->TagExpr.token;
 	case Ast_BadExpr:       return node->BadExpr.begin;
@@ -215,6 +220,8 @@ Token ast_end_token(Ast *node) {
 			return ast_end_token(node->AsmDirective.operands[node->AsmDirective.operands.count-1]);
 		}
 		return node->AsmDirective.name;
+	case Ast_AsmMacroCall:
+		return node->AsmMacroCall.close;
 	case Ast_AsmMemoryOperand:
 		if (node->AsmMemoryOperand.type) {
 			return ast_end_token(node->AsmMemoryOperand.type);

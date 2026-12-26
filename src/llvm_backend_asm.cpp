@@ -184,6 +184,189 @@ struct lbAsmGenerate {
 		array_add(call_args, v);
 	}
 
+	bool lb_eval_asm_when_value(Ast *expr, ExactValue *out) {
+		if (expr == nullptr) {
+			return false;
+		}
+		switch (expr->kind) {
+		case Ast_ParenExpr:
+			return this->lb_eval_asm_when_value(expr->ParenExpr.expr, out);
+		case Ast_BasicLit:
+			if (expr->tav.mode == Addressing_Constant) {
+				*out = expr->tav.value();
+				return out->kind != ExactValue_Invalid;
+			}
+			*out = exact_value_from_basic_literal(expr->BasicLit.token.kind, expr->BasicLit.token.string);
+			return out->kind != ExactValue_Invalid;
+		case Ast_Ident: {
+			if (expr->tav.mode == Addressing_Constant) {
+				*out = expr->tav.value();
+				return out->kind != ExactValue_Invalid;
+			}
+			Entity *e = entity_of_node(expr);
+			if (e == nullptr) {
+				return false;
+			}
+			if (e->kind == Entity_Constant) {
+				*out = e->Constant.value;
+				return out->kind != ExactValue_Invalid;
+			}
+			if (e->kind == Entity_Variable && (e->flags & EntityFlag_PolyConst) != 0) {
+				AsmTemplateEntityDecl *ed = this->entity_op(e);
+				if (ed == nullptr || this->curr_args == nullptr || ed->param_index < 0 || ed->param_index >= this->curr_args->count) {
+					return false;
+				}
+				LLVMValueRef v = (*this->curr_args)[ed->param_index].value;
+				if (!LLVMIsAConstantInt(v)) {
+					error(expr, "asm: 'when' immediate parameter '%.*s' must be a compile-time constant", LIT(e->token.string));
+					return false;
+				}
+				if (is_type_boolean(e->type)) {
+					*out = exact_value_bool(LLVMConstIntGetZExtValue(v) != 0);
+				} else if (is_type_unsigned(e->type)) {
+					*out = exact_value_u64(LLVMConstIntGetZExtValue(v));
+				} else {
+					*out = exact_value_i64(LLVMConstIntGetSExtValue(v));
+				}
+				return true;
+			}
+			return false;
+		}
+		case Ast_SelectorExpr:
+			if (expr->tav.mode == Addressing_Constant) {
+				*out = expr->tav.value();
+				return out->kind != ExactValue_Invalid;
+			}
+			return false;
+		case Ast_UnaryExpr: {
+			ExactValue inner = {};
+			if (!this->lb_eval_asm_when_value(expr->UnaryExpr.expr, &inner)) {
+				return false;
+			}
+			TokenKind opk = expr->UnaryExpr.op.kind;
+			if (opk == Token_Not) {
+				if (inner.kind != ExactValue_Bool) {
+					return false;
+				}
+				*out = exact_value_bool(!inner.value_bool);
+				return true;
+			}
+			if (opk == Token_Add || opk == Token_Sub || opk == Token_Xor) {
+				*out = exact_unary_operator_value(opk, inner, 0, false);
+				return out->kind != ExactValue_Invalid;
+			}
+			return false;
+		}
+		case Ast_BinaryExpr: {
+			TokenKind opk = expr->BinaryExpr.op.kind;
+			if (opk == Token_CmpAnd) {
+				ExactValue lv = {};
+				if (!this->lb_eval_asm_when_value(expr->BinaryExpr.left, &lv) || lv.kind != ExactValue_Bool) {
+					return false;
+				}
+				if (!lv.value_bool) {
+					*out = exact_value_bool(false);
+					return true;
+				}
+				ExactValue rv = {};
+				if (!this->lb_eval_asm_when_value(expr->BinaryExpr.right, &rv) || rv.kind != ExactValue_Bool) {
+					return false;
+				}
+				*out = exact_value_bool(rv.value_bool);
+				return true;
+			}
+			if (opk == Token_CmpOr) {
+				ExactValue lv = {};
+				if (!this->lb_eval_asm_when_value(expr->BinaryExpr.left, &lv) || lv.kind != ExactValue_Bool) {
+					return false;
+				}
+				if (lv.value_bool) {
+					*out = exact_value_bool(true);
+					return true;
+				}
+				ExactValue rv = {};
+				if (!this->lb_eval_asm_when_value(expr->BinaryExpr.right, &rv) || rv.kind != ExactValue_Bool) {
+					return false;
+				}
+				*out = exact_value_bool(rv.value_bool);
+				return true;
+			}
+			ExactValue lv = {};
+			ExactValue rv = {};
+			if (!this->lb_eval_asm_when_value(expr->BinaryExpr.left, &lv) ||
+			    !this->lb_eval_asm_when_value(expr->BinaryExpr.right, &rv)) {
+				return false;
+			}
+			switch (opk) {
+			case Token_CmpEq:
+			case Token_NotEq:
+			case Token_Lt:
+			case Token_LtEq:
+			case Token_Gt:
+			case Token_GtEq:
+				*out = exact_value_bool(compare_exact_values(opk, lv, rv));
+				return true;
+			case Token_Shl:
+			case Token_Shr:
+				*out = exact_value_shift(opk, lv, rv);
+				return out->kind != ExactValue_Invalid;
+			case Token_Quo:
+			case Token_Mod:
+			case Token_ModMod:
+				if (rv.kind == ExactValue_Integer && mp_iszero(&rv.value_integer)) {
+					error(expr, "asm: division by zero in 'when' condition");
+					return false;
+				}
+				// fallthrough
+			case Token_Add:
+			case Token_Sub:
+			case Token_Mul:
+			case Token_And:
+			case Token_Or:
+			case Token_Xor:
+			case Token_AndNot:
+				*out = exact_binary_operator_value(opk, lv, rv);
+				return out->kind != ExactValue_Invalid;
+			}
+			return false;
+		}
+		}
+		return false;
+	}
+
+	void lb_flatten_when_instructions(Slice<Ast *> const &src, Array<Ast *> *dst) {
+		for (Ast *node : src) {
+			if (node == nullptr) {
+				continue;
+			}
+			if (node->kind == Ast_WhenStmt) {
+				AstWhenStmt *ws = &node->WhenStmt;
+				ExactValue cv = {};
+				if (!this->lb_eval_asm_when_value(ws->cond, &cv) || cv.kind != ExactValue_Bool) {
+					error(ws->cond, "asm: could not evaluate 'when' condition at call site");
+					continue;
+				}
+				if (cv.value_bool) {
+					if (ws->body != nullptr && ws->body->kind == Ast_BlockStmt) {
+						this->lb_flatten_when_instructions(ws->body->BlockStmt.stmts, dst);
+					}
+				} else if (ws->else_stmt != nullptr) {
+					if (ws->else_stmt->kind == Ast_BlockStmt) {
+						this->lb_flatten_when_instructions(ws->else_stmt->BlockStmt.stmts, dst);
+					} else if (ws->else_stmt->kind == Ast_WhenStmt) {
+						Ast *arr[1] = {ws->else_stmt};
+						Slice<Ast *> one = {};
+						one.data = arr;
+						one.count = 1;
+						this->lb_flatten_when_instructions(one, dst);
+					}
+				}
+				continue;
+			}
+			array_add(dst, node);
+		}
+	}
+
 	lbValue emit_call(lbProcedure *p, Array<lbValue> const &args) {
 		lbModule *m = p->module;
 		LLVMContextRef ctx = m->ctx;
@@ -194,6 +377,19 @@ struct lbAsmGenerate {
 		this->curr_args = &args;
 
 		TEMPORARY_ALLOCATOR_GUARD();
+
+		AstAsmTemplate *orig_tmpl_node = this->tmpl_node;
+		AstAsmTemplate active_tmpl = *this->tmpl_node;
+		defer (this->tmpl_node = orig_tmpl_node);
+		if (orig_tmpl_node->has_expanded) {
+			active_tmpl.instructions = orig_tmpl_node->expanded_instructions;
+		}
+		if (orig_tmpl_node->has_dynamic_when) {
+			auto flat_instrs = array_make<Ast *>(temporary_allocator());
+			this->lb_flatten_when_instructions(active_tmpl.instructions, &flat_instrs);
+			active_tmpl.instructions = slice_from_array(flat_instrs);
+		}
+		this->tmpl_node = &active_tmpl;
 
 		auto param_types = array_make<LLVMTypeRef> (temporary_allocator(), 0, ops->count);
 		auto call_args   = array_make<LLVMValueRef>(temporary_allocator(), 0, ops->count);

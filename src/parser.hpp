@@ -571,13 +571,16 @@ struct AsmMemClassify {
 		Type *soa_backing; /*the #soa[N]T an #soa[]T literal is a slice of*/ \
 	}) \
 	AST_KIND(AsmTemplate, "asm template", struct { \
-		Token        token;            \
-		Ast *        signature;        \
-		Slice<Ast *> specs;            \
-		Slice<Ast *> clobbers;         \
-		Slice<Ast *> instructions;     \
-		Token        end;              \
-		Entity *     anonymous_entity; \
+		Token        token;                 \
+		Ast *        signature;             \
+		Slice<Ast *> specs;                 \
+		Slice<Ast *> clobbers;              \
+		Slice<Ast *> instructions;          \
+		Slice<Ast *> expanded_instructions; \
+		Token        end;                   \
+		Entity *     anonymous_entity;      \
+		bool         has_expanded;          \
+		bool         has_dynamic_when;      \
 	}) \
 	AST_KIND(AsmRegister, "asm register", struct { \
 		Token token; \
@@ -634,6 +637,13 @@ struct AsmMemClassify {
 		Token        token;    \
 		Token        name;     \
 		Slice<Ast *> operands; \
+	}) \
+	AST_KIND(AsmMacroCall, "asm macro call", struct { \
+		Slice<Ast *> lhs;    \
+		Ast *        callee; \
+		Slice<Ast *> args;   \
+		Token        open;   \
+		Token        close;  \
 	}) \
 AST_KIND(_ExprBegin,  "",  bool) \
 	AST_KIND(BadExpr,      "bad expression",         struct { Token begin, end; }) \
