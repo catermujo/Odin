@@ -907,6 +907,7 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 			// so earlier stores cannot clobber a later RHS (e.g. a.digit, b.digit = b.digit, a.digit).
 			if (lhs.count > 1) {
 				for (isize i = 0; i < rhs_vals.count; i++) {
+					rhs_vals[i].has_src_ptr = false;
 					if (rhs_vals[i].kind == cbVal_Addr && rhs_vals[i].type != nullptr) {
 						i64 sz = type_size_of(rhs_vals[i].type);
 						i64 al = gb_max(1, type_align_of(rhs_vals[i].type));
