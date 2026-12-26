@@ -275,3 +275,138 @@ mu_cond_2 :: proc() -> u32 {
 	defer sync.mutex_unlock(&mu_cond)
 	return intrinsics.atomic_load_explicit(&mu_cond_a, .Acquire)
 }
+
+// Early break from a labeled block bypasses a mutex barrier before the load
+mu_brk: sync.Mutex
+mu_brk_a, mu_brk_b: u32
+mu_brk_1 :: proc(cond, early: bool) -> u32 {
+	blk: if cond {
+		intrinsics.atomic_store_explicit(&mu_brk_a, 1, .Release) // warning
+		if early {
+			break blk
+		}
+		sync.mutex_lock(&mu_brk)
+		sync.mutex_unlock(&mu_brk)
+	}
+	return intrinsics.atomic_load_explicit(&mu_brk_b, .Acquire)
+}
+mu_brk_2 :: proc() -> u32 {
+	intrinsics.atomic_store_explicit(&mu_brk_b, 1, .Release)
+	sync.mutex_lock(&mu_brk)
+	defer sync.mutex_unlock(&mu_brk)
+	return intrinsics.atomic_load_explicit(&mu_brk_a, .Acquire)
+}
+
+// Early continue in a loop bypasses a mutex barrier before a later iteration's load
+mu_cont: sync.Mutex
+mu_cont_a, mu_cont_b: u32
+mu_cont_1 :: proc(n: int, cond, early: bool) -> u32 {
+	for _ in 0..<n {
+		if cond {
+			intrinsics.atomic_store_explicit(&mu_cont_a, 1, .Release) // warning
+			if early {
+				continue
+			}
+			sync.mutex_lock(&mu_cont)
+			sync.mutex_unlock(&mu_cont)
+		}
+		return intrinsics.atomic_load_explicit(&mu_cont_b, .Acquire)
+	}
+	return 0
+}
+mu_cont_2 :: proc() -> u32 {
+	intrinsics.atomic_store_explicit(&mu_cont_b, 1, .Release)
+	sync.mutex_lock(&mu_cont)
+	defer sync.mutex_unlock(&mu_cont)
+	return intrinsics.atomic_load_explicit(&mu_cont_a, .Acquire)
+}
+
+// or_break bypasses a mutex barrier before the load
+orbrk_helper :: proc(ok: bool) -> (int, bool) { return 0, ok }
+mu_orbrk: sync.Mutex
+mu_orbrk_a, mu_orbrk_b: u32
+mu_orbrk_1 :: proc(cond, ok: bool) -> u32 {
+	blk: if cond {
+		intrinsics.atomic_store_explicit(&mu_orbrk_a, 1, .Release) // warning
+		_ = orbrk_helper(ok) or_break blk
+		sync.mutex_lock(&mu_orbrk)
+		sync.mutex_unlock(&mu_orbrk)
+	}
+	return intrinsics.atomic_load_explicit(&mu_orbrk_b, .Acquire)
+}
+mu_orbrk_2 :: proc() -> u32 {
+	intrinsics.atomic_store_explicit(&mu_orbrk_b, 1, .Release)
+	sync.mutex_lock(&mu_orbrk)
+	defer sync.mutex_unlock(&mu_orbrk)
+	return intrinsics.atomic_load_explicit(&mu_orbrk_a, .Acquire)
+}
+
+// Short-circuit && bypasses an .Acq_Rel RMW barrier before the load
+rmw_sc: i32
+rmw_sc_a, rmw_sc_b: u32
+rmw_sc_1 :: proc(cond: bool) -> u32 {
+	intrinsics.atomic_store_explicit(&rmw_sc_a, 1, .Release) // warning
+	_ = cond && intrinsics.atomic_sub_explicit(&rmw_sc, 1, .Acq_Rel) != 0
+	return intrinsics.atomic_load_explicit(&rmw_sc_b, .Acquire)
+}
+rmw_sc_2 :: proc() -> u32 {
+	intrinsics.atomic_store_explicit(&rmw_sc_b, 1, .Release)
+	intrinsics.atomic_sub_explicit(&rmw_sc, 1, .Acq_Rel)
+	return intrinsics.atomic_load_explicit(&rmw_sc_a, .Acquire)
+}
+
+// Early return exits before the load, so remaining paths still pass the mutex barrier
+mu_ret: sync.Mutex
+mu_ret_a, mu_ret_b: u32
+mu_ret_1 :: proc(cond, early: bool) -> u32 {
+	if cond {
+		intrinsics.atomic_store_explicit(&mu_ret_a, 1, .Release)
+		if early {
+			return 0
+		}
+		sync.mutex_lock(&mu_ret)
+		sync.mutex_unlock(&mu_ret)
+	}
+	return intrinsics.atomic_load_explicit(&mu_ret_b, .Acquire)
+}
+mu_ret_2 :: proc() -> u32 {
+	intrinsics.atomic_store_explicit(&mu_ret_b, 1, .Release)
+	sync.mutex_lock(&mu_ret)
+	defer sync.mutex_unlock(&mu_ret)
+	return intrinsics.atomic_load_explicit(&mu_ret_a, .Acquire)
+}
+
+// Both arms of a branch lock the same mutex before the load
+mu_dia: sync.Mutex
+mu_dia_a, mu_dia_b: u32
+mu_dia_1 :: proc(cond: bool) -> u32 {
+	intrinsics.atomic_store_explicit(&mu_dia_a, 1, .Release)
+	if cond {
+		sync.mutex_lock(&mu_dia)
+		sync.mutex_unlock(&mu_dia)
+	} else {
+		sync.mutex_lock(&mu_dia)
+		sync.mutex_unlock(&mu_dia)
+	}
+	return intrinsics.atomic_load_explicit(&mu_dia_b, .Acquire)
+}
+mu_dia_2 :: proc() -> u32 {
+	intrinsics.atomic_store_explicit(&mu_dia_b, 1, .Release)
+	sync.mutex_lock(&mu_dia)
+	defer sync.mutex_unlock(&mu_dia)
+	return intrinsics.atomic_load_explicit(&mu_dia_a, .Acquire)
+}
+
+// Load is unreachable from store due to unconditional return in the store branch
+unreach_a, unreach_b: u32
+unreach_1 :: proc(cond: bool) -> u32 {
+	if cond {
+		intrinsics.atomic_store_explicit(&unreach_a, 1, .Release)
+		return 0
+	}
+	return intrinsics.atomic_load_explicit(&unreach_b, .Acquire)
+}
+unreach_2 :: proc() -> u32 {
+	intrinsics.atomic_store_explicit(&unreach_b, 1, .Release)
+	return intrinsics.atomic_load_explicit(&unreach_a, .Acquire)
+}

@@ -85,12 +85,40 @@ struct AtomicPlace {
 	bool             discards; // its second result, as a statement or into `_`
 };
 
+struct AtomicCFGNode {
+	Ast *      call;
+	Array<i32> succs;
+	bool       has_in;
+};
+
+struct AtomicCFG {
+	Array<AtomicCFGNode> nodes;
+	PtrMap<Ast *, i32>   call_node;
+};
+
+struct AtomicCFGTarget {
+	String label;
+	i32    break_target;
+	i32    continue_target;
+	bool   unlabeled_break;
+};
+
+struct AtomicCFGBuilder {
+	AtomicCFG *            cfg;
+	i32                    curr;
+	i32                    fallthrough;
+	Array<AtomicCFGTarget> targets;
+};
+
 struct AtomicProcedure {
+	DeclInfo *                 decl;
 	Array<Ast *>               acquires;        // its fences with acquire ordering
 	Array<Ast *>               releases;        // and with release ordering
 	Array<Ast *>               signal_acquires; // likewise, its signal fences
 	Array<Ast *>               signal_releases;
 	PtrMap<Ast *, AtomicPlace> places;          // of each call within it
+	AtomicCFG                  cfg;
+	bool                       cfg_built;
 };
 
 struct AtomicLocal {
@@ -566,6 +594,7 @@ gb_internal AtomicProcedure *check_atomic_procedure(PtrMap<DeclInfo *, AtomicPro
 		return p;
 	}
 	AtomicProcedure p = {};
+	p.decl            = decl;
 	p.acquires        = array_make<Ast *>(temporary_allocator(), 0, 0);
 	p.releases        = array_make<Ast *>(temporary_allocator(), 0, 0);
 	p.signal_acquires = array_make<Ast *>(temporary_allocator(), 0, 0);
@@ -768,57 +797,619 @@ gb_internal Entity *check_atomic_barrier_location(PtrMap<Ast *, Entity *> *rmw_b
 	return check_atomic_location(arg);
 }
 
-gb_internal bool check_atomic_has_dominating_barrier(AtomicProcedure *p, PtrMap<Ast *, Entity *> *rmw_barriers, AtomicStoreLoad const &sl, Entity *barrier_loc) {
-	AtomicPlace *store_place = map_get(&p->places, sl.store->call);
-	AtomicPlace *load_place  = map_get(&p->places, sl.load->call);
-	TokenPos from = ast_token(sl.store->call).pos;
-	TokenPos to   = ast_token(sl.load->call).pos;
-	for (auto const &place : p->places) {
-		if (place.value.deferred) {
-			continue;
+gb_internal String check_atomic_label_name(Ast *label) {
+	if (label == nullptr) {
+		return {};
+	}
+	if (label->kind == Ast_Ident) {
+		return label->Ident.token.string;
+	}
+	if (label->kind == Ast_Label) {
+		return check_atomic_label_name(label->Label.name);
+	}
+	return {};
+}
+
+gb_internal i32 check_atomic_cfg_node(AtomicCFG *cfg, Ast *call=nullptr) {
+	i32 idx = cast(i32)cfg->nodes.count;
+	array_add(&cfg->nodes, AtomicCFGNode{call, array_make<i32>(temporary_allocator(), 0, 0), false});
+	return idx;
+}
+
+gb_internal void check_atomic_cfg_edge(AtomicCFG *cfg, i32 from, i32 to) {
+	if (from < 0 || to < 0) {
+		return;
+	}
+	for (i32 s : cfg->nodes[from].succs) {
+		if (s == to) {
+			return;
 		}
-		TokenPos pos = ast_token(place.key).pos;
-		if (token_pos_cmp(from, pos) >= 0 || token_pos_cmp(pos, to) >= 0) {
-			continue;
+	}
+	array_add(&cfg->nodes[from].succs, to);
+	cfg->nodes[to].has_in = true;
+}
+
+gb_internal i32 check_atomic_cfg_find_target(AtomicCFGBuilder *b, Ast *label, bool is_continue) {
+	if (label != nullptr) {
+		String name = check_atomic_label_name(label);
+		for (isize i = b->targets.count - 1; i >= 0; i--) {
+			AtomicCFGTarget const &t = b->targets[i];
+			if (t.label == name) {
+				return is_continue ? t.continue_target : t.break_target;
+			}
 		}
-		bool covers = (load_place == nullptr && store_place == nullptr) ||
-		              (load_place != nullptr && check_atomic_encloses(place.value.arms, load_place->arms)) ||
-		              (store_place != nullptr && check_atomic_encloses(place.value.arms, store_place->arms));
-		if (!covers) {
-			continue;
+		return -1;
+	}
+	for (isize i = b->targets.count - 1; i >= 0; i--) {
+		AtomicCFGTarget const &t = b->targets[i];
+		if (is_continue) {
+			if (t.continue_target >= 0) {
+				return t.continue_target;
+			}
+		} else {
+			if (t.unlabeled_break && t.break_target >= 0) {
+				return t.break_target;
+			}
 		}
-		if (check_atomic_barrier_location(rmw_barriers, place.key) == barrier_loc) {
-			return true;
+	}
+	return -1;
+}
+
+gb_internal void check_atomic_cfg_build(AtomicCFGBuilder *b, Ast *node);
+
+gb_internal void check_atomic_cfg_build_switch(AtomicCFGBuilder *b, Ast *label, Ast *body) {
+	AtomicCFG *cfg = b->cfg;
+	i32 dispatch = b->curr;
+	i32 after = check_atomic_cfg_node(cfg);
+	array_add(&b->targets, AtomicCFGTarget{check_atomic_label_name(label), after, -1, true});
+
+	if (body != nullptr && body->kind == Ast_BlockStmt) {
+		Slice<Ast *> const &clauses = body->BlockStmt.stmts;
+		Array<i32> case_entries = array_make<i32>(temporary_allocator(), 0, clauses.count);
+		for_array(k, clauses) {
+			array_add(&case_entries, check_atomic_cfg_node(cfg));
+		}
+
+		i32 cond_curr = dispatch;
+		isize default_idx = -1;
+		for_array(k, clauses) {
+			if (clauses[k]->kind != Ast_CaseClause) {
+				continue;
+			}
+			ast_node(cc, CaseClause, clauses[k]);
+			if (cc->list.count == 0) {
+				default_idx = k;
+				continue;
+			}
+			b->curr = cond_curr;
+			for (Ast *expr : cc->list) {
+				check_atomic_cfg_build(b, expr);
+			}
+			check_atomic_cfg_edge(cfg, b->curr, case_entries[k]);
+			cond_curr = b->curr;
+		}
+		if (default_idx >= 0) {
+			check_atomic_cfg_edge(cfg, cond_curr, case_entries[default_idx]);
+		} else {
+			check_atomic_cfg_edge(cfg, cond_curr, after);
+		}
+
+		for_array(k, clauses) {
+			if (clauses[k]->kind != Ast_CaseClause) {
+				continue;
+			}
+			ast_node(cc, CaseClause, clauses[k]);
+			i32 prev_ft = b->fallthrough;
+			b->fallthrough = (k + 1 < clauses.count) ? case_entries[k + 1] : -1;
+			b->curr = cfg->nodes[case_entries[k]].has_in ? case_entries[k] : -1;
+			for (Ast *stmt : cc->stmts) {
+				check_atomic_cfg_build(b, stmt);
+			}
+			check_atomic_cfg_edge(cfg, b->curr, after);
+			b->fallthrough = prev_ft;
+		}
+	} else {
+		check_atomic_cfg_build(b, body);
+		check_atomic_cfg_edge(cfg, b->curr, after);
+	}
+
+	array_pop(&b->targets);
+	b->curr = cfg->nodes[after].has_in ? after : -1;
+}
+
+gb_internal void check_atomic_cfg_build(AtomicCFGBuilder *b, Ast *node) {
+	if (b->curr < 0 || node == nullptr || node->tav.mode == Addressing_Constant || node->tav.mode == Addressing_Type) {
+		return;
+	}
+	AtomicCFG *cfg = b->cfg;
+
+	switch (node->kind) {
+	case_ast_node(pe, ParenExpr, node);
+		check_atomic_cfg_build(b, pe->expr);
+	case_end;
+
+	case_ast_node(ue, UnaryExpr, node);
+		check_atomic_cfg_build(b, ue->expr);
+	case_end;
+
+	case_ast_node(be, BinaryExpr, node);
+		if (be->op.kind == Token_CmpAnd || be->op.kind == Token_CmpOr) {
+			check_atomic_cfg_build(b, be->left);
+			if (b->curr >= 0) {
+				i32 after_left = b->curr;
+				i32 join = check_atomic_cfg_node(cfg);
+				check_atomic_cfg_edge(cfg, after_left, join);
+				check_atomic_cfg_build(b, be->right);
+				check_atomic_cfg_edge(cfg, b->curr, join);
+				b->curr = cfg->nodes[join].has_in ? join : -1;
+			}
+		} else {
+			check_atomic_cfg_build(b, be->left);
+			check_atomic_cfg_build(b, be->right);
+		}
+	case_end;
+
+	case_ast_node(se, SelectorExpr, node);
+		Entity *pkg = entity_of_node(se->expr);
+		if (pkg != nullptr && pkg->kind == Entity_ImportName) {
+			break;
+		}
+		check_atomic_cfg_build(b, se->expr);
+	case_end;
+
+	case_ast_node(ie, IndexExpr, node);
+		check_atomic_cfg_build(b, ie->expr);
+		check_atomic_cfg_build(b, ie->index);
+	case_end;
+
+	case_ast_node(mie, MatrixIndexExpr, node);
+		check_atomic_cfg_build(b, mie->expr);
+		check_atomic_cfg_build(b, mie->row_index);
+		check_atomic_cfg_build(b, mie->column_index);
+	case_end;
+
+	case_ast_node(de, DerefExpr, node);
+		check_atomic_cfg_build(b, de->expr);
+	case_end;
+
+	case_ast_node(se, SliceExpr, node);
+		check_atomic_cfg_build(b, se->expr);
+		check_atomic_cfg_build(b, se->low);
+		check_atomic_cfg_build(b, se->high);
+	case_end;
+
+	case_ast_node(ce, CallExpr, node);
+		Ast *proc = unparen_expr(ce->proc);
+		if (proc->tav.mode != Addressing_Type && proc->tav.mode != Addressing_Builtin) {
+			check_atomic_cfg_build(b, proc);
+		}
+		for (Ast *arg : ce->args) {
+			check_atomic_cfg_build(b, arg);
+		}
+		if (b->curr >= 0) {
+			i32 n = check_atomic_cfg_node(cfg, node);
+			check_atomic_cfg_edge(cfg, b->curr, n);
+			map_set(&cfg->call_node, node, n);
+			b->curr = n;
+		}
+	case_end;
+
+	case_ast_node(sce, SelectorCallExpr, node);
+		check_atomic_cfg_build(b, sce->call);
+	case_end;
+
+	case_ast_node(el, Ellipsis, node);
+		check_atomic_cfg_build(b, el->expr);
+	case_end;
+
+	case_ast_node(cl, CompoundLit, node);
+		for (Ast *elem : cl->elems) {
+			check_atomic_cfg_build(b, elem);
+		}
+	case_end;
+
+	case_ast_node(fv, FieldValue, node);
+		check_atomic_cfg_build(b, fv->value);
+	case_end;
+
+	case_ast_node(te, TernaryIfExpr, node);
+		check_atomic_cfg_build(b, te->cond);
+		if (b->curr >= 0) {
+			i32 br = b->curr;
+			i32 join = check_atomic_cfg_node(cfg);
+			b->curr = br;
+			check_atomic_cfg_build(b, te->x);
+			check_atomic_cfg_edge(cfg, b->curr, join);
+			b->curr = br;
+			check_atomic_cfg_build(b, te->y);
+			check_atomic_cfg_edge(cfg, b->curr, join);
+			b->curr = cfg->nodes[join].has_in ? join : -1;
+		}
+	case_end;
+
+	case_ast_node(te, TernaryWhenExpr, node);
+		if (te->cond != nullptr && te->cond->tav.value().kind == ExactValue_Bool) {
+			if (te->cond->tav.value().value_bool) {
+				check_atomic_cfg_build(b, te->x);
+			} else {
+				check_atomic_cfg_build(b, te->y);
+			}
+		}
+	case_end;
+
+	case_ast_node(oe, OrElseExpr, node);
+		check_atomic_cfg_build(b, oe->x);
+		if (b->curr >= 0) {
+			i32 after_x = b->curr;
+			i32 join = check_atomic_cfg_node(cfg);
+			check_atomic_cfg_edge(cfg, after_x, join);
+			check_atomic_cfg_build(b, oe->y);
+			check_atomic_cfg_edge(cfg, b->curr, join);
+			b->curr = cfg->nodes[join].has_in ? join : -1;
+		}
+	case_end;
+
+	case_ast_node(re, OrReturnExpr, node);
+		check_atomic_cfg_build(b, re->expr);
+	case_end;
+
+	case_ast_node(be, OrBranchExpr, node);
+		check_atomic_cfg_build(b, be->expr);
+		if (b->curr >= 0) {
+			bool is_cont = (be->token.kind == Token_or_continue);
+			i32 tgt = check_atomic_cfg_find_target(b, be->label, is_cont);
+			check_atomic_cfg_edge(cfg, b->curr, tgt);
+		}
+	case_end;
+
+	case_ast_node(ta, TypeAssertion, node);
+		check_atomic_cfg_build(b, ta->expr);
+	case_end;
+
+	case_ast_node(tc, TypeCast, node);
+		check_atomic_cfg_build(b, tc->expr);
+	case_end;
+
+	case_ast_node(ac, AutoCast, node);
+		check_atomic_cfg_build(b, ac->expr);
+	case_end;
+
+	case_ast_node(te, TagExpr, node);
+		check_atomic_cfg_build(b, te->expr);
+	case_end;
+
+	case_ast_node(es, ExprStmt, node);
+		check_atomic_cfg_build(b, es->expr);
+	case_end;
+
+	case_ast_node(vd, ValueDecl, node);
+		if (vd->is_mutable) {
+			for (Ast *value : vd->values) {
+				check_atomic_cfg_build(b, value);
+			}
+		}
+	case_end;
+
+	case_ast_node(as, AssignStmt, node);
+		for (Ast *rhs : as->rhs) {
+			check_atomic_cfg_build(b, rhs);
+		}
+		for (Ast *lhs : as->lhs) {
+			check_atomic_cfg_build(b, lhs);
+		}
+	case_end;
+
+	case_ast_node(us, UsingStmt, node);
+		for (Ast *expr : us->list) {
+			check_atomic_cfg_build(b, expr);
+		}
+	case_end;
+
+	case_ast_node(ds, DeferStmt, node);
+		// Deferred calls are excluded from the main CFG.
+	case_end;
+
+	case_ast_node(rs, ReturnStmt, node);
+		for (Ast *result : rs->results) {
+			check_atomic_cfg_build(b, result);
+		}
+		b->curr = -1;
+	case_end;
+
+	case_ast_node(bs, BranchStmt, node);
+		switch (bs->token.kind) {
+		case Token_break:
+			check_atomic_cfg_edge(cfg, b->curr, check_atomic_cfg_find_target(b, bs->label, false));
+			b->curr = -1;
+			break;
+		case Token_continue:
+			check_atomic_cfg_edge(cfg, b->curr, check_atomic_cfg_find_target(b, bs->label, true));
+			b->curr = -1;
+			break;
+		case Token_fallthrough:
+			check_atomic_cfg_edge(cfg, b->curr, b->fallthrough);
+			b->curr = -1;
+			break;
+		}
+	case_end;
+
+	case_ast_node(bs, BlockStmt, node);
+		if (bs->label != nullptr) {
+			i32 after = check_atomic_cfg_node(cfg);
+			array_add(&b->targets, AtomicCFGTarget{check_atomic_label_name(bs->label), after, -1, false});
+			for (Ast *stmt : bs->stmts) {
+				check_atomic_cfg_build(b, stmt);
+			}
+			check_atomic_cfg_edge(cfg, b->curr, after);
+			array_pop(&b->targets);
+			b->curr = cfg->nodes[after].has_in ? after : -1;
+		} else {
+			for (Ast *stmt : bs->stmts) {
+				check_atomic_cfg_build(b, stmt);
+			}
+		}
+	case_end;
+
+	case_ast_node(is, IfStmt, node);
+		i32 after = check_atomic_cfg_node(cfg);
+		if (is->label != nullptr) {
+			array_add(&b->targets, AtomicCFGTarget{check_atomic_label_name(is->label), after, -1, false});
+		}
+		check_atomic_cfg_build(b, is->init);
+		check_atomic_cfg_build(b, is->cond);
+		if (b->curr >= 0) {
+			i32 br = b->curr;
+			b->curr = br;
+			check_atomic_cfg_build(b, is->body);
+			check_atomic_cfg_edge(cfg, b->curr, after);
+			if (is->else_stmt != nullptr) {
+				b->curr = br;
+				check_atomic_cfg_build(b, is->else_stmt);
+				check_atomic_cfg_edge(cfg, b->curr, after);
+			} else {
+				check_atomic_cfg_edge(cfg, br, after);
+			}
+		}
+		if (is->label != nullptr) {
+			array_pop(&b->targets);
+		}
+		b->curr = cfg->nodes[after].has_in ? after : -1;
+	case_end;
+
+	case_ast_node(ws, WithStmt, node);
+		i32 after = check_atomic_cfg_node(cfg);
+		if (ws->label != nullptr) {
+			array_add(&b->targets, AtomicCFGTarget{check_atomic_label_name(ws->label), after, -1, false});
+		}
+		check_atomic_cfg_build(b, ws->opener);
+		check_atomic_cfg_build(b, ws->body);
+		check_atomic_cfg_edge(cfg, b->curr, after);
+		if (ws->label != nullptr) {
+			array_pop(&b->targets);
+		}
+		b->curr = cfg->nodes[after].has_in ? after : -1;
+	case_end;
+
+	case_ast_node(ws, WhenStmt, node);
+		if (ws->is_cond_determined) {
+			if (ws->determined_cond) {
+				check_atomic_cfg_build(b, ws->body);
+			} else {
+				check_atomic_cfg_build(b, ws->else_stmt);
+			}
+		}
+	case_end;
+
+	case_ast_node(fs, ForStmt, node);
+		check_atomic_cfg_build(b, fs->init);
+		if (b->curr < 0) {
+			break;
+		}
+		i32 header = check_atomic_cfg_node(cfg);
+		i32 post   = check_atomic_cfg_node(cfg);
+		i32 after  = check_atomic_cfg_node(cfg);
+		check_atomic_cfg_edge(cfg, b->curr, header);
+		b->curr = header;
+		check_atomic_cfg_build(b, fs->cond);
+		if (b->curr >= 0) {
+			bool always_true = fs->cond == nullptr ||
+			                   (fs->cond->tav.mode == Addressing_Constant &&
+			                    fs->cond->tav.value().kind == ExactValue_Bool &&
+			                    fs->cond->tav.value().value_bool);
+			if (!always_true) {
+				check_atomic_cfg_edge(cfg, b->curr, after);
+			}
+		}
+		i32 prev_ft = b->fallthrough;
+		b->fallthrough = -1;
+		array_add(&b->targets, AtomicCFGTarget{check_atomic_label_name(fs->label), after, post, true});
+		check_atomic_cfg_build(b, fs->body);
+		check_atomic_cfg_edge(cfg, b->curr, post);
+		array_pop(&b->targets);
+		b->fallthrough = prev_ft;
+		if (cfg->nodes[post].has_in) {
+			b->curr = post;
+			check_atomic_cfg_build(b, fs->post);
+			check_atomic_cfg_edge(cfg, b->curr, header);
+		}
+		b->curr = cfg->nodes[after].has_in ? after : -1;
+	case_end;
+
+	case_ast_node(rs, RangeStmt, node);
+		check_atomic_cfg_build(b, rs->init);
+		check_atomic_cfg_build(b, rs->expr);
+		if (b->curr < 0) {
+			break;
+		}
+		i32 header = check_atomic_cfg_node(cfg);
+		i32 after  = check_atomic_cfg_node(cfg);
+		check_atomic_cfg_edge(cfg, b->curr, header);
+		check_atomic_cfg_edge(cfg, header, after);
+		i32 prev_ft = b->fallthrough;
+		b->fallthrough = -1;
+		array_add(&b->targets, AtomicCFGTarget{check_atomic_label_name(rs->label), after, header, true});
+		b->curr = header;
+		check_atomic_cfg_build(b, rs->body);
+		check_atomic_cfg_edge(cfg, b->curr, header);
+		array_pop(&b->targets);
+		b->fallthrough = prev_ft;
+		b->curr = cfg->nodes[after].has_in ? after : -1;
+	case_end;
+
+	case_ast_node(ss, SwitchStmt, node);
+		check_atomic_cfg_build(b, ss->init);
+		check_atomic_cfg_build(b, ss->tag);
+		if (b->curr < 0) {
+			break;
+		}
+		check_atomic_cfg_build_switch(b, ss->label, ss->body);
+	case_end;
+
+	case_ast_node(ss, TypeSwitchStmt, node);
+		if (ss->tag != nullptr) {
+			if (ss->tag->kind == Ast_AssignStmt) {
+				for (Ast *rhs : ss->tag->AssignStmt.rhs) {
+					check_atomic_cfg_build(b, rhs);
+				}
+			} else {
+				check_atomic_cfg_build(b, ss->tag);
+			}
+		}
+		if (b->curr < 0) {
+			break;
+		}
+		check_atomic_cfg_build_switch(b, ss->label, ss->body);
+	case_end;
+	}
+}
+
+gb_internal AtomicCFG *check_atomic_cfg(AtomicProcedure *p) {
+	if (!p->cfg_built) {
+		p->cfg_built = true;
+		p->cfg.nodes = array_make<AtomicCFGNode>(temporary_allocator(), 0, 16);
+		if (p->decl != nullptr && p->decl->proc != nullptr && p->decl->proc->proc_info != nullptr && p->decl->proc->proc_info->body != nullptr) {
+			i32 entry = check_atomic_cfg_node(&p->cfg, nullptr);
+			p->cfg.nodes[entry].has_in = true;
+			AtomicCFGBuilder b = {
+				&p->cfg,
+				entry,
+				-1,
+				array_make<AtomicCFGTarget>(temporary_allocator(), 0, 8),
+			};
+			check_atomic_cfg_build(&b, p->decl->proc->proc_info->body);
+		}
+	}
+	return &p->cfg;
+}
+
+gb_internal bool check_atomic_cfg_reaches(AtomicCFG *cfg, PtrMap<Ast *, Entity *> *rmw_barriers, i32 from, i32 to, Entity *blocked_barrier, Array<i32> *out_path=nullptr) {
+	isize n = cfg->nodes.count;
+	if (from < 0 || to < 0 || from >= n || to >= n) {
+		return false;
+	}
+	Array<bool> visited = array_make<bool>(temporary_allocator(), n, n);
+	for (isize i = 0; i < n; i++) {
+		visited[i] = false;
+	}
+	Array<i32> parent = {};
+	if (out_path != nullptr) {
+		parent = array_make<i32>(temporary_allocator(), n, n);
+		for (isize i = 0; i < n; i++) {
+			parent[i] = -1;
+		}
+	}
+	Array<i32> queue = array_make<i32>(temporary_allocator(), 0, 16);
+	array_add(&queue, from);
+	visited[from] = true;
+
+	for (isize qh = 0; qh < queue.count; qh++) {
+		i32 u = queue[qh];
+		if (u != from && u != to && blocked_barrier != nullptr && cfg->nodes[u].call != nullptr) {
+			if (check_atomic_barrier_location(rmw_barriers, cfg->nodes[u].call) == blocked_barrier) {
+				continue;
+			}
+		}
+		for (i32 v : cfg->nodes[u].succs) {
+			if (v == to) {
+				if (out_path != nullptr) {
+					i32 cur = u;
+					while (cur >= 0 && cur != from) {
+						array_add(out_path, cur);
+						cur = parent[cur];
+					}
+				}
+				return true;
+			}
+			if (!visited[v]) {
+				visited[v] = true;
+				if (out_path != nullptr) {
+					parent[v] = u;
+				}
+				array_add(&queue, v);
+			}
 		}
 	}
 	return false;
 }
 
+gb_internal bool check_atomic_cfg_may_reach(AtomicProcedure *p, Ast *from_call, Ast *to_call) {
+	AtomicCFG *cfg = check_atomic_cfg(p);
+	i32 *from = map_get(&cfg->call_node, from_call);
+	i32 *to   = map_get(&cfg->call_node, to_call);
+	if (from == nullptr || to == nullptr) {
+		return true;
+	}
+	return check_atomic_cfg_reaches(cfg, nullptr, *from, *to, nullptr, nullptr);
+}
+
+gb_internal bool check_atomic_has_dominating_barrier(AtomicProcedure *p, PtrMap<Ast *, Entity *> *rmw_barriers, AtomicStoreLoad const &sl, Entity *barrier_loc) {
+	AtomicCFG *cfg = check_atomic_cfg(p);
+	i32 *from = map_get(&cfg->call_node, sl.store->call);
+	i32 *to   = map_get(&cfg->call_node, sl.load->call);
+	if (from == nullptr || to == nullptr) {
+		return false;
+	}
+	return !check_atomic_cfg_reaches(cfg, rmw_barriers, *from, *to, barrier_loc, nullptr);
+}
+
 gb_internal bool check_atomic_pair_mutually_ordered(PtrMap<DeclInfo *, AtomicProcedure> *procedures, PtrMap<Ast *, Entity *> *rmw_barriers, AtomicStoreLoad const &x, AtomicStoreLoad const &y) {
 	AtomicProcedure *px = check_atomic_procedure(procedures, x.store->decl);
 	AtomicProcedure *py = check_atomic_procedure(procedures, y.store->decl);
-	AtomicPlace *x_store_place = map_get(&px->places, x.store->call);
-	AtomicPlace *x_load_place  = map_get(&px->places, x.load->call);
-	TokenPos x_from = ast_token(x.store->call).pos;
-	TokenPos x_to   = ast_token(x.load->call).pos;
-	for (auto const &place : px->places) {
-		if (place.value.deferred) {
+	AtomicCFG *cfg_x = check_atomic_cfg(px);
+	i32 *x_from = map_get(&cfg_x->call_node, x.store->call);
+	i32 *x_to   = map_get(&cfg_x->call_node, x.load->call);
+	if (x_from == nullptr || x_to == nullptr) {
+		return false;
+	}
+	Array<i32> path = array_make<i32>(temporary_allocator(), 0, 16);
+	if (!check_atomic_cfg_reaches(cfg_x, rmw_barriers, *x_from, *x_to, nullptr, &path)) {
+		return true;
+	}
+	Array<Entity *> candidates = array_make<Entity *>(temporary_allocator(), 0, 8);
+	for (i32 u : path) {
+		Ast *call = cfg_x->nodes[u].call;
+		if (call == nullptr) {
 			continue;
 		}
-		TokenPos pos = ast_token(place.key).pos;
-		if (token_pos_cmp(x_from, pos) >= 0 || token_pos_cmp(pos, x_to) >= 0) {
+		Entity *bloc = check_atomic_barrier_location(rmw_barriers, call);
+		if (bloc == nullptr) {
 			continue;
 		}
-		bool covers = (x_load_place == nullptr && x_store_place == nullptr) ||
-		              (x_load_place != nullptr && check_atomic_encloses(place.value.arms, x_load_place->arms)) ||
-		              (x_store_place != nullptr && check_atomic_encloses(place.value.arms, x_store_place->arms));
-		if (!covers) {
-			continue;
-		}
-		if (Entity *bloc = check_atomic_barrier_location(rmw_barriers, place.key)) {
-			if (check_atomic_has_dominating_barrier(py, rmw_barriers, y, bloc)) {
-				return true;
+		bool seen = false;
+		for (Entity *existing : candidates) {
+			if (existing == bloc) {
+				seen = true;
+				break;
 			}
+		}
+		if (!seen) {
+			array_add(&candidates, bloc);
+		}
+	}
+	for (Entity *bloc : candidates) {
+		if (!check_atomic_cfg_reaches(cfg_x, rmw_barriers, *x_from, *x_to, bloc, nullptr) &&
+		    check_atomic_has_dominating_barrier(py, rmw_barriers, y, bloc)) {
+			return true;
 		}
 	}
 	return false;
@@ -2042,12 +2633,18 @@ gb_internal void check_atomics(Checker *c) {
 				if (!check_atomic_may_precede(px, sl_x.store->call, sl_x.load->call)) {
 					continue;
 				}
+				if (!check_atomic_cfg_may_reach(px, sl_x.store->call, sl_x.load->call)) {
+					continue;
+				}
 				check_atomic_first(&x_first, sl_x.store->call);
 				bool x_seq = check_atomic_seq_cst_ordered(&procedures, sl_x);
 				for (isize ky = lo; ky < end; ky++) {
 					AtomicStoreLoad const &sl_y = store_loads[ky];
 					AtomicProcedure *py = check_atomic_procedure(&procedures, sl_y.store->decl);
 					if (!check_atomic_may_precede(py, sl_y.store->call, sl_y.load->call)) {
+						continue;
+					}
+					if (!check_atomic_cfg_may_reach(py, sl_y.store->call, sl_y.load->call)) {
 						continue;
 					}
 					check_atomic_first(&y_first, sl_y.store->call);
