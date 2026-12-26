@@ -1472,6 +1472,35 @@ struct lbAsmGenerate_arm64 : lbAsmGenerate {
 		return g_asm_arm64.operand_type_is_cond_code(form.ops[slot]);
 	}
 
+	bool arm64_is_hw_shift_slot(AstAsmInstruction *instr, isize i) {
+		if (instr == nullptr || instr->mnemonic == 0 || instr->valid_form_index < 0) {
+			return false;
+		}
+		auto forms = g_asm_arm64.encoding_forms(instr->mnemonic);
+		if (instr->valid_form_index >= forms.count) {
+			return false;
+		}
+		auto const &form = forms[instr->valid_form_index];
+		if (i < 0 || i >= cast(isize)gb_count_of(form.ops)) {
+			return false;
+		}
+		return form.ops[i] == Asm_arm64::OP_HW_SHIFT;
+	}
+
+	// MOVZ/MOVN/MOVK encode shift as a 2-bit hw index (0..3 -> lsl #0/16/32/48).
+	void arm64_write_hw_shift(AstAsmInstruction *instr, Ast *op, i64 hw) {
+		auto forms = g_asm_arm64.encoding_forms(instr->mnemonic);
+		auto const &form = forms[instr->valid_form_index];
+		i32 dst_bits = g_asm_arm64.operand_type_bit_width(form.ops[0]);
+		i64 max_hw = (dst_bits == 32) ? 1 : 3;
+		if (hw < 0 || hw > max_hw) {
+			error(op, "asm: ARM64 mov wide shift index must be between 0 and %lld for a %d-bit register, got %lld",
+			      cast(long long)max_hw, dst_bits, cast(long long)hw);
+			return;
+		}
+		asm_string = gb_string_append_fmt(asm_string, "lsl #%lld", cast(long long)(hw * 16));
+	}
+
 	// The register-name modifier this *form slot* mandates, independent of the
 	// operand's Odin type. ldrb/strb want W even for an i64 param; a 128-bit vector
 	// load wants the Q name; scalar FP wants s/d. Returns 0 when bare $N is correct.
@@ -1757,6 +1786,14 @@ struct lbAsmGenerate_arm64 : lbAsmGenerate {
 				write_cstr(cc);
 				return;
 			}
+			if (instr != nullptr && this->arm64_is_hw_shift_slot(instr, opi)) {
+				i64 hw = exact_value_to_i64(exact_value_to_integer(op->tav.value()));
+				if (flags & WriteOperandFlag_Negate) {
+					hw = -hw;
+				}
+				this->arm64_write_hw_shift(instr, op, hw);
+				return;
+			}
 			this->write_constant_operand(op, flags);
 			return;
 		}
@@ -1821,8 +1858,19 @@ struct lbAsmGenerate_arm64 : lbAsmGenerate {
 				i32 idx = op_number[ed->total_index];
 				GB_ASSERT(idx >= 0);
 				if (ed->kind == AsmTemplateEntityDecl_Immediate) {
-					// Immediate parameter: '#' prefix, then LLVM substitutes the bare value.
-					if (negate) {
+					if (instr != nullptr && this->arm64_is_hw_shift_slot(instr, opi)) {
+						GB_ASSERT(ed->param_index >= 0);
+						lbValue v = (*this->curr_args)[ed->param_index];
+						GB_ASSERT_MSG(LLVMIsAConstantInt(v.value),
+						              "asm: ARM64 mov wide shift immediate '%.*s' is not a constant",
+						              LIT(ed->entity->token.string));
+						i64 hw = cast(i64)LLVMConstIntGetSExtValue(v.value);
+						if (negate) {
+							hw = -hw;
+						}
+						this->arm64_write_hw_shift(instr, op, hw);
+					} else if (negate) {
+						// Immediate parameter: '#' prefix, then LLVM substitutes the bare value.
 						asm_string = gb_string_append_fmt(asm_string, "#-$%d", idx);
 					} else {
 						asm_string = gb_string_append_fmt(asm_string, "#$%d", idx);
