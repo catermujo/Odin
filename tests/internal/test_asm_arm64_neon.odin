@@ -350,3 +350,71 @@ test_asm_arm64_neon_sqneg :: proc(t: ^testing.T) {
 	want4 := [4]i16{32767, -32767, 0, 42}
 	testing.expect_value(t, transmute([4]i16)asm_neon_sqneg_4h(transmute(#simd[4]i16)a4), want4)
 }
+
+// Force LLVM to allocate >16 vector registers simultaneously while using a
+// halfword by-element smull/smlal operand that AArch64 restricts to v0..v15.
+asm_neon_v0_v15_pressure :: asm(
+	r0, r1, r2, r3, r4, r5, r6, r7: #simd[8]i16,
+	c_ptr: [^]i16,
+) -> (
+	o0, o1, o2, o3, o4, o5, o6, o7: #simd[8]i16,
+) [
+	r0 -> o0, r1 -> o1, r2 -> o2, r3 -> o3,
+	r4 -> o4, r5 -> o5, r6 -> o6, r7 -> o7,
+	o0_lo: #simd[4]i16 = o0,
+	o1_lo: #simd[4]i16 = o1,
+	c0: #simd[8]i16,
+	c1: #simd[8]i16,
+	c2: #simd[8]i16,
+	t0: #simd[4]i32,
+	t1: #simd[4]i32,
+	t2: #simd[4]i32,
+	t3: #simd[4]i32,
+	t4: #simd[4]i32,
+	t5: #simd[4]i32,
+	t6: #simd[4]i32,
+	t7: #simd[4]i32,
+	p: [^]i16,
+] {
+	ld1 c0, [c_ptr]
+	add p, c_ptr, 16
+	ld1 c1, [p]
+	ld1 c2, [c_ptr]
+	smull t0, o0_lo, c0[0]
+	smlal t0, o1_lo, c1[1]
+	smull2 t1, o0, c2[2]
+	smlal2 t1, o1, c1[3]
+	smull t2, o0_lo, c1[0]
+	smull t3, o1_lo, c1[1]
+	smull t4, o0_lo, c1[2]
+	smull t5, o1_lo, c1[3]
+	smull t6, o0_lo, c1[4]
+	smull t7, o1_lo, c1[5]
+	add t0, t0, t2
+	add t0, t0, t3
+	add t0, t0, t4
+	add t0, t0, t5
+	add t0, t0, t6
+	add t0, t0, t7
+	add t0, t0, t1
+	mov o0, t0
+}
+
+@(test)
+test_asm_arm64_neon_v0_v15_elem_h_constraint :: proc(t: ^testing.T) {
+	c := [16]i16{2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53}
+	a := [8]i16{1, 2, 3, 4, 5, 6, 7, 8}
+	b := [8]i16{10, 20, 30, 40, 50, 60, 70, 80}
+	va := transmute(#simd[8]i16)a
+	vb := transmute(#simd[8]i16)b
+	o0, _, _, _, _, _, _, _ := asm_neon_v0_v15_pressure(va, vb, va, vb, va, vb, va, vb, &c[0])
+	got := transmute([4]i32)o0
+	for i in 0 ..< 4 {
+		want := i32(a[i]) * i32(c[0]) + i32(b[i]) * i32(c[9]) +
+		        i32(a[i+4]) * i32(c[2]) + i32(b[i+4]) * i32(c[11]) +
+		        i32(a[i]) * i32(c[8]) + i32(b[i]) * i32(c[9]) +
+		        i32(a[i]) * i32(c[10]) + i32(b[i]) * i32(c[11]) +
+		        i32(a[i]) * i32(c[12]) + i32(b[i]) * i32(c[13])
+		testing.expect_value(t, got[i], want)
+	}
+}
