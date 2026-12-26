@@ -77,7 +77,7 @@ build_operand :: proc(t: x.Operand_Type) -> (op: x.Operand, ok: bool) {
 		return x.Operand{reg = x.CR0, kind = .REGISTER, size = 8}, true
 	case .DR:
 		return x.Operand{reg = x.DR0, kind = .REGISTER, size = 8}, true
-	case .XMM, .XMM_M32, .XMM_M64, .XMM_M128:
+	case .XMM, .XMM_M16, .XMM_M32, .XMM_M64, .XMM_M128:
 		return x.Operand{reg = x.XMM0, kind = .REGISTER, size = 16}, true
 	case .YMM, .YMM_M256:
 		return x.Operand{reg = x.YMM0, kind = .REGISTER, size = 32}, true

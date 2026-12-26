@@ -467,7 +467,7 @@ is_rm_operand :: proc(op: x86.Operand_Type) -> bool {
 	#partial switch op {
 	case .RM8, .RM16, .RM32, .RM64:
 		return true
-	case .XMM_M32, .XMM_M64, .XMM_M128:
+	case .XMM_M16, .XMM_M32, .XMM_M64, .XMM_M128:
 		return true
 	case .YMM_M256:
 		return true
@@ -531,7 +531,7 @@ can_generate_operand :: proc(info: Operand_Info) -> bool {
 	case .XMM, .YMM, .ZMM:
 		return true
 	// Vector reg or memory
-	case .XMM_M32, .XMM_M64, .XMM_M128, .YMM_M256, .ZMM_M512:
+	case .XMM_M16, .XMM_M32, .XMM_M64, .XMM_M128, .YMM_M256, .ZMM_M512:
 		return true
 	// MMX
 	case .MM, .MM_M64:
@@ -601,6 +601,7 @@ operand_suffix :: proc(info: Operand_Info) -> string {
 		case .RM16:     return "m16"
 		case .RM32:     return "m32"
 		case .RM64:     return "m64"
+		case .XMM_M16:  return "m16"
 		case .XMM_M32:  return "m32"
 		case .XMM_M64:  return "m64"
 		case .XMM_M128: return "m128"
@@ -630,7 +631,7 @@ operand_suffix :: proc(info: Operand_Info) -> string {
 		case .RM16:                         return "r16"
 		case .RM32:                         return "r32"
 		case .RM64:                         return "r64"
-		case .XMM_M32, .XMM_M64, .XMM_M128: return "xmm"
+		case .XMM_M16, .XMM_M32, .XMM_M64, .XMM_M128: return "xmm"
 		case .YMM_M256:                     return "ymm"
 		case .ZMM_M512:                     return "zmm"
 		case .MM_M64:                       return "mm"
@@ -680,7 +681,7 @@ operand_odin_type :: proc(info: Operand_Info) -> string {
 	if info.is_memory {
 		#partial switch op {
 		case .RM8, .K_M8:                      return "Mem8"
-		case .RM16, .K_M16:                    return "Mem16"
+		case .RM16, .XMM_M16, .K_M16:          return "Mem16"
 		case .RM32, .XMM_M32, .K_M32:          return "Mem32"
 		case .RM64, .XMM_M64, .MM_M64, .K_M64: return "Mem64"
 		case .XMM_M128:                        return "Mem128"
@@ -703,7 +704,7 @@ operand_odin_type :: proc(info: Operand_Info) -> string {
 		case .RM16:                         return "GPR16"
 		case .RM32:                         return "GPR32"
 		case .RM64:                         return "GPR64"
-		case .XMM_M32, .XMM_M64, .XMM_M128: return "XMM"
+		case .XMM_M16, .XMM_M32, .XMM_M64, .XMM_M128: return "XMM"
 		case .YMM_M256:                     return "YMM"
 		case .ZMM_M512:                     return "ZMM"
 		case .MM_M64:                       return "MM"
@@ -752,7 +753,7 @@ operand_size :: proc(info: Operand_Info) -> u8 {
 	#partial switch op {
 	case .R8, .RM8, .M8, .IMM8, .K_M8:
 		return 1
-	case .R16, .RM16, .M16, .IMM16, .K_M16:
+	case .R16, .RM16, .M16, .IMM16, .XMM_M16, .K_M16:
 		return 2
 	case .R32, .RM32, .M32, .IMM32, .XMM_M32, .K_M32, .REL32:
 		return 4
@@ -803,7 +804,7 @@ generate_operand_expr :: proc(sb: ^strings.Builder, info: Operand_Info, param_na
 	case .R16, .RM16:                         fmt.sbprintf(sb, "op_gpr16(%s)", param_name)
 	case .R32, .RM32:                         fmt.sbprintf(sb, "op_gpr32(%s)", param_name)
 	case .R64, .RM64:                         fmt.sbprintf(sb, "op_gpr64(%s)", param_name)
-	case .XMM, .XMM_M32, .XMM_M64, .XMM_M128: fmt.sbprintf(sb, "op_xmm(%s)", param_name)
+	case .XMM, .XMM_M16, .XMM_M32, .XMM_M64, .XMM_M128: fmt.sbprintf(sb, "op_xmm(%s)", param_name)
 	case .YMM, .YMM_M256:                     fmt.sbprintf(sb, "op_ymm(%s)", param_name)
 	case .ZMM, .ZMM_M512:                     fmt.sbprintf(sb, "op_zmm(%s)", param_name)
 	case .MM, .MM_M64:                        fmt.sbprintf(sb, "op_mm(%s)", param_name)

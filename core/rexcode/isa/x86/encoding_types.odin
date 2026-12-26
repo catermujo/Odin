@@ -129,6 +129,7 @@ Operand_Type :: enum u8 {
 	ZMM,            // ZMM register
 
 	// Vector register or memory
+	XMM_M16,        // xmm or m16
 	XMM_M32,        // xmm or m32
 	XMM_M64,        // xmm or m64
 	XMM_M128,       // xmm or m128
@@ -374,7 +375,7 @@ encoding_flags :: #force_inline proc "contextless" (
 op_type_to_size :: proc(op_type: Operand_Type) -> u8 {
 	#partial switch op_type {
 	case .R8,  .RM8,      .M8,  .IMM8:            return 1
-	case .R16, .RM16,     .M16, .IMM16:           return 2
+	case .R16, .RM16,     .M16, .IMM16, .XMM_M16: return 2
 	case .R32, .RM32,     .M32, .IMM32, .XMM_M32: return 4
 	case .R64, .RM64,     .M64, .IMM64, .XMM_M64: return 8
 	case .M80:                                    return 10

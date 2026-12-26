@@ -1389,4 +1389,24 @@ Mnemonic :: enum u16 {
 	MWAITX,
 	RDPRU,
 	MCOMMIT,
+
+	// -------------------------------------------------------------------------
+	// SECTION: 4.36 Additional AVX2 Integer Instructions
+	// -------------------------------------------------------------------------
+	VPADDSB,
+	VPADDSW,
+	VPADDUSB,
+	VPADDUSW,
+	VPSUBSB,
+	VPSUBSW,
+	VPSUBUSB,
+	VPSUBUSW,
+	VPAVGB,
+	VPAVGW,
+	VPMINSW,
+	VPMINUB,
+	VPMAXSW,
+	VPMAXUB,
+	VPSRLDQ,
+	VPSLLDQ,
 }

@@ -819,6 +819,21 @@ decode_opcode_vex :: #force_inline proc(state: ^Decoder_State) -> (entry: ^Decod
 			continue
 		}
 
+		// Match ModR/M reg extension (/digit) or fixed ModR/M byte when required.
+		if e.ext != 0xFF {
+			if state.position >= len(state.data) {
+				return nil, nil, .BUFFER_TOO_SHORT
+			}
+			modrm := state.data[state.position]
+			if e.ext >= 0xC0 {
+				if modrm != e.ext {
+					continue
+				}
+			} else if ((modrm >> 3) & 0x7) != e.ext {
+				continue
+			}
+		}
+
 		return nil, e, .NONE
 	}
 
@@ -1189,7 +1204,7 @@ decode_register :: #force_inline proc "contextless" (num: u8, op_type: Operand_T
 		return gpr16_from_num(num)
 	case .R8, .RM8:
 		return gpr8_from_num(num, rex != 0)
-	case .XMM, .XMM_M32, .XMM_M64, .XMM_M128:
+	case .XMM, .XMM_M16, .XMM_M32, .XMM_M64, .XMM_M128:
 		return xmm_from_num(num)
 	case .YMM, .YMM_M256:
 		return ymm_from_num(num)

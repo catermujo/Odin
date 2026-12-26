@@ -8,7 +8,7 @@ package rexcode_x86_generated
 import lib "../.."
 
 @(rodata)
-ENCODE_FORMS := [2480]lib.Encoding{
+ENCODE_FORMS := [2512]lib.Encoding{
 	// .MOV
 	{.MOV,              {.RM8,       .R8,        .NONE,      .NONE}, {.MR,   .REG,  .NONE, .NONE}, 0x88, 0, {explicit_count=2}},
 	{.MOV,              {.RM16,      .R16,       .NONE,      .NONE}, {.MR,   .REG,  .NONE, .NONE}, 0x89, 0, {explicit_count=2}},
@@ -2152,7 +2152,7 @@ ENCODE_FORMS := [2480]lib.Encoding{
 	{.VPMOVSXBD,        {.XMM,       .XMM_M32,   .NONE,      .NONE}, {.REG,  .MR,   .NONE, .NONE}, 0x21, 0, {esc=._0F38, prefix=1, vex_type=.VEX, vex_l=.L0, explicit_count=2}},
 	{.VPMOVSXBD,        {.YMM,       .XMM_M64,   .NONE,      .NONE}, {.REG,  .MR,   .NONE, .NONE}, 0x21, 0, {esc=._0F38, prefix=1, vex_type=.VEX, vex_l=.L1, explicit_count=2}},
 	// .VPMOVSXBQ
-	{.VPMOVSXBQ,        {.XMM,       .XMM,       .NONE,      .NONE}, {.REG,  .MR,   .NONE, .NONE}, 0x22, 0, {esc=._0F38, prefix=1, vex_type=.VEX, vex_l=.L0, explicit_count=2}},
+	{.VPMOVSXBQ,        {.XMM,       .XMM_M16,   .NONE,      .NONE}, {.REG,  .MR,   .NONE, .NONE}, 0x22, 0, {esc=._0F38, prefix=1, vex_type=.VEX, vex_l=.L0, explicit_count=2}},
 	{.VPMOVSXBQ,        {.YMM,       .XMM_M32,   .NONE,      .NONE}, {.REG,  .MR,   .NONE, .NONE}, 0x22, 0, {esc=._0F38, prefix=1, vex_type=.VEX, vex_l=.L1, explicit_count=2}},
 	// .VPMOVSXWD
 	{.VPMOVSXWD,        {.XMM,       .XMM_M64,   .NONE,      .NONE}, {.REG,  .MR,   .NONE, .NONE}, 0x23, 0, {esc=._0F38, prefix=1, vex_type=.VEX, vex_l=.L0, explicit_count=2}},
@@ -2170,7 +2170,7 @@ ENCODE_FORMS := [2480]lib.Encoding{
 	{.VPMOVZXBD,        {.XMM,       .XMM_M32,   .NONE,      .NONE}, {.REG,  .MR,   .NONE, .NONE}, 0x31, 0, {esc=._0F38, prefix=1, vex_type=.VEX, vex_l=.L0, explicit_count=2}},
 	{.VPMOVZXBD,        {.YMM,       .XMM_M64,   .NONE,      .NONE}, {.REG,  .MR,   .NONE, .NONE}, 0x31, 0, {esc=._0F38, prefix=1, vex_type=.VEX, vex_l=.L1, explicit_count=2}},
 	// .VPMOVZXBQ
-	{.VPMOVZXBQ,        {.XMM,       .XMM,       .NONE,      .NONE}, {.REG,  .MR,   .NONE, .NONE}, 0x32, 0, {esc=._0F38, prefix=1, vex_type=.VEX, vex_l=.L0, explicit_count=2}},
+	{.VPMOVZXBQ,        {.XMM,       .XMM_M16,   .NONE,      .NONE}, {.REG,  .MR,   .NONE, .NONE}, 0x32, 0, {esc=._0F38, prefix=1, vex_type=.VEX, vex_l=.L0, explicit_count=2}},
 	{.VPMOVZXBQ,        {.YMM,       .XMM_M32,   .NONE,      .NONE}, {.REG,  .MR,   .NONE, .NONE}, 0x32, 0, {esc=._0F38, prefix=1, vex_type=.VEX, vex_l=.L1, explicit_count=2}},
 	// .VPMOVZXWD
 	{.VPMOVZXWD,        {.XMM,       .XMM_M64,   .NONE,      .NONE}, {.REG,  .MR,   .NONE, .NONE}, 0x33, 0, {esc=._0F38, prefix=1, vex_type=.VEX, vex_l=.L0, explicit_count=2}},
@@ -3730,10 +3730,58 @@ ENCODE_FORMS := [2480]lib.Encoding{
 	{.RDPRU,            {.NONE,      .NONE,      .NONE,      .NONE}, {.NONE, .NONE, .NONE, .NONE}, 0x01, 253, {esc=._0F}},
 	// .MCOMMIT
 	{.MCOMMIT,          {.NONE,      .NONE,      .NONE,      .NONE}, {.NONE, .NONE, .NONE, .NONE}, 0x01, 250, {esc=._0F, prefix=2}},
+	// .VPADDSB
+	{.VPADDSB,          {.XMM,       .XMM,       .XMM_M128,  .NONE}, {.REG,  .VVVV, .MR,   .NONE}, 0xEC, 0, {esc=._0F, prefix=1, vex_type=.VEX, vex_l=.L0, explicit_count=3}},
+	{.VPADDSB,          {.YMM,       .YMM,       .YMM_M256,  .NONE}, {.REG,  .VVVV, .MR,   .NONE}, 0xEC, 0, {esc=._0F, prefix=1, vex_type=.VEX, vex_l=.L1, explicit_count=3}},
+	// .VPADDSW
+	{.VPADDSW,          {.XMM,       .XMM,       .XMM_M128,  .NONE}, {.REG,  .VVVV, .MR,   .NONE}, 0xED, 0, {esc=._0F, prefix=1, vex_type=.VEX, vex_l=.L0, explicit_count=3}},
+	{.VPADDSW,          {.YMM,       .YMM,       .YMM_M256,  .NONE}, {.REG,  .VVVV, .MR,   .NONE}, 0xED, 0, {esc=._0F, prefix=1, vex_type=.VEX, vex_l=.L1, explicit_count=3}},
+	// .VPADDUSB
+	{.VPADDUSB,         {.XMM,       .XMM,       .XMM_M128,  .NONE}, {.REG,  .VVVV, .MR,   .NONE}, 0xDC, 0, {esc=._0F, prefix=1, vex_type=.VEX, vex_l=.L0, explicit_count=3}},
+	{.VPADDUSB,         {.YMM,       .YMM,       .YMM_M256,  .NONE}, {.REG,  .VVVV, .MR,   .NONE}, 0xDC, 0, {esc=._0F, prefix=1, vex_type=.VEX, vex_l=.L1, explicit_count=3}},
+	// .VPADDUSW
+	{.VPADDUSW,         {.XMM,       .XMM,       .XMM_M128,  .NONE}, {.REG,  .VVVV, .MR,   .NONE}, 0xDD, 0, {esc=._0F, prefix=1, vex_type=.VEX, vex_l=.L0, explicit_count=3}},
+	{.VPADDUSW,         {.YMM,       .YMM,       .YMM_M256,  .NONE}, {.REG,  .VVVV, .MR,   .NONE}, 0xDD, 0, {esc=._0F, prefix=1, vex_type=.VEX, vex_l=.L1, explicit_count=3}},
+	// .VPSUBSB
+	{.VPSUBSB,          {.XMM,       .XMM,       .XMM_M128,  .NONE}, {.REG,  .VVVV, .MR,   .NONE}, 0xE8, 0, {esc=._0F, prefix=1, vex_type=.VEX, vex_l=.L0, explicit_count=3}},
+	{.VPSUBSB,          {.YMM,       .YMM,       .YMM_M256,  .NONE}, {.REG,  .VVVV, .MR,   .NONE}, 0xE8, 0, {esc=._0F, prefix=1, vex_type=.VEX, vex_l=.L1, explicit_count=3}},
+	// .VPSUBSW
+	{.VPSUBSW,          {.XMM,       .XMM,       .XMM_M128,  .NONE}, {.REG,  .VVVV, .MR,   .NONE}, 0xE9, 0, {esc=._0F, prefix=1, vex_type=.VEX, vex_l=.L0, explicit_count=3}},
+	{.VPSUBSW,          {.YMM,       .YMM,       .YMM_M256,  .NONE}, {.REG,  .VVVV, .MR,   .NONE}, 0xE9, 0, {esc=._0F, prefix=1, vex_type=.VEX, vex_l=.L1, explicit_count=3}},
+	// .VPSUBUSB
+	{.VPSUBUSB,         {.XMM,       .XMM,       .XMM_M128,  .NONE}, {.REG,  .VVVV, .MR,   .NONE}, 0xD8, 0, {esc=._0F, prefix=1, vex_type=.VEX, vex_l=.L0, explicit_count=3}},
+	{.VPSUBUSB,         {.YMM,       .YMM,       .YMM_M256,  .NONE}, {.REG,  .VVVV, .MR,   .NONE}, 0xD8, 0, {esc=._0F, prefix=1, vex_type=.VEX, vex_l=.L1, explicit_count=3}},
+	// .VPSUBUSW
+	{.VPSUBUSW,         {.XMM,       .XMM,       .XMM_M128,  .NONE}, {.REG,  .VVVV, .MR,   .NONE}, 0xD9, 0, {esc=._0F, prefix=1, vex_type=.VEX, vex_l=.L0, explicit_count=3}},
+	{.VPSUBUSW,         {.YMM,       .YMM,       .YMM_M256,  .NONE}, {.REG,  .VVVV, .MR,   .NONE}, 0xD9, 0, {esc=._0F, prefix=1, vex_type=.VEX, vex_l=.L1, explicit_count=3}},
+	// .VPAVGB
+	{.VPAVGB,           {.XMM,       .XMM,       .XMM_M128,  .NONE}, {.REG,  .VVVV, .MR,   .NONE}, 0xE0, 0, {esc=._0F, prefix=1, vex_type=.VEX, vex_l=.L0, explicit_count=3}},
+	{.VPAVGB,           {.YMM,       .YMM,       .YMM_M256,  .NONE}, {.REG,  .VVVV, .MR,   .NONE}, 0xE0, 0, {esc=._0F, prefix=1, vex_type=.VEX, vex_l=.L1, explicit_count=3}},
+	// .VPAVGW
+	{.VPAVGW,           {.XMM,       .XMM,       .XMM_M128,  .NONE}, {.REG,  .VVVV, .MR,   .NONE}, 0xE3, 0, {esc=._0F, prefix=1, vex_type=.VEX, vex_l=.L0, explicit_count=3}},
+	{.VPAVGW,           {.YMM,       .YMM,       .YMM_M256,  .NONE}, {.REG,  .VVVV, .MR,   .NONE}, 0xE3, 0, {esc=._0F, prefix=1, vex_type=.VEX, vex_l=.L1, explicit_count=3}},
+	// .VPMINSW
+	{.VPMINSW,          {.XMM,       .XMM,       .XMM_M128,  .NONE}, {.REG,  .VVVV, .MR,   .NONE}, 0xEA, 0, {esc=._0F, prefix=1, vex_type=.VEX, vex_l=.L0, explicit_count=3}},
+	{.VPMINSW,          {.YMM,       .YMM,       .YMM_M256,  .NONE}, {.REG,  .VVVV, .MR,   .NONE}, 0xEA, 0, {esc=._0F, prefix=1, vex_type=.VEX, vex_l=.L1, explicit_count=3}},
+	// .VPMINUB
+	{.VPMINUB,          {.XMM,       .XMM,       .XMM_M128,  .NONE}, {.REG,  .VVVV, .MR,   .NONE}, 0xDA, 0, {esc=._0F, prefix=1, vex_type=.VEX, vex_l=.L0, explicit_count=3}},
+	{.VPMINUB,          {.YMM,       .YMM,       .YMM_M256,  .NONE}, {.REG,  .VVVV, .MR,   .NONE}, 0xDA, 0, {esc=._0F, prefix=1, vex_type=.VEX, vex_l=.L1, explicit_count=3}},
+	// .VPMAXSW
+	{.VPMAXSW,          {.XMM,       .XMM,       .XMM_M128,  .NONE}, {.REG,  .VVVV, .MR,   .NONE}, 0xEE, 0, {esc=._0F, prefix=1, vex_type=.VEX, vex_l=.L0, explicit_count=3}},
+	{.VPMAXSW,          {.YMM,       .YMM,       .YMM_M256,  .NONE}, {.REG,  .VVVV, .MR,   .NONE}, 0xEE, 0, {esc=._0F, prefix=1, vex_type=.VEX, vex_l=.L1, explicit_count=3}},
+	// .VPMAXUB
+	{.VPMAXUB,          {.XMM,       .XMM,       .XMM_M128,  .NONE}, {.REG,  .VVVV, .MR,   .NONE}, 0xDE, 0, {esc=._0F, prefix=1, vex_type=.VEX, vex_l=.L0, explicit_count=3}},
+	{.VPMAXUB,          {.YMM,       .YMM,       .YMM_M256,  .NONE}, {.REG,  .VVVV, .MR,   .NONE}, 0xDE, 0, {esc=._0F, prefix=1, vex_type=.VEX, vex_l=.L1, explicit_count=3}},
+	// .VPSRLDQ
+	{.VPSRLDQ,          {.XMM,       .XMM,       .IMM8,      .NONE}, {.VVVV, .MR,   .IB,   .NONE}, 0x73, 3, {esc=._0F, prefix=1, vex_type=.VEX, vex_l=.L0, modrm_reg_ext=true, explicit_count=3}},
+	{.VPSRLDQ,          {.YMM,       .YMM,       .IMM8,      .NONE}, {.VVVV, .MR,   .IB,   .NONE}, 0x73, 3, {esc=._0F, prefix=1, vex_type=.VEX, vex_l=.L1, modrm_reg_ext=true, explicit_count=3}},
+	// .VPSLLDQ
+	{.VPSLLDQ,          {.XMM,       .XMM,       .IMM8,      .NONE}, {.VVVV, .MR,   .IB,   .NONE}, 0x73, 7, {esc=._0F, prefix=1, vex_type=.VEX, vex_l=.L0, modrm_reg_ext=true, explicit_count=3}},
+	{.VPSLLDQ,          {.YMM,       .YMM,       .IMM8,      .NONE}, {.VVVV, .MR,   .IB,   .NONE}, 0x73, 7, {esc=._0F, prefix=1, vex_type=.VEX, vex_l=.L1, modrm_reg_ext=true, explicit_count=3}},
 }
 
 @(rodata)
-CLOBBER_FORMS := [2480]lib.Clobber{
+CLOBBER_FORMS := [2512]lib.Clobber{
 	// .MOV
 	{written={0}, read={1}, writes_mem=true, reads_mem=true},
 	{written={0}, read={1}, writes_mem=true, reads_mem=true},
@@ -5447,15 +5495,15 @@ CLOBBER_FORMS := [2480]lib.Clobber{
 	{written={0}, read={1}, writes_mem=true, reads_mem=true},
 	{written={0}, read={1, 2}},
 	// .VMOVDQA
-	{written={0}, read={1}, writes_mem=true, reads_mem=true},
-	{written={0}, read={1}, writes_mem=true, reads_mem=true},
-	{written={0}, read={1}, writes_mem=true, reads_mem=true},
-	{written={0}, read={1}, writes_mem=true, reads_mem=true},
+	{written={0}, read={1}, reads_mem=true},
+	{written={0}, read={1}, writes_mem=true},
+	{written={0}, read={1}, reads_mem=true},
+	{written={0}, read={1}, writes_mem=true},
 	// .VMOVDQU
-	{written={0}, read={1}, writes_mem=true, reads_mem=true},
-	{written={0}, read={1}, writes_mem=true, reads_mem=true},
-	{written={0}, read={1}, writes_mem=true, reads_mem=true},
-	{written={0}, read={1}, writes_mem=true, reads_mem=true},
+	{written={0}, read={1}, reads_mem=true},
+	{written={0}, read={1}, writes_mem=true},
+	{written={0}, read={1}, reads_mem=true},
+	{written={0}, read={1}, writes_mem=true},
 	// .VMOVQ
 	{written={0}, read={1}, writes_mem=true, reads_mem=true},
 	{written={0}, read={1}, writes_mem=true, reads_mem=true},
@@ -5877,7 +5925,7 @@ CLOBBER_FORMS := [2480]lib.Clobber{
 	{written={0}, read={1}, reads_mem=true},
 	{written={0}, read={1}, reads_mem=true},
 	// .VPMOVSXBQ
-	{written={0}, read={1}},
+	{written={0}, read={1}, reads_mem=true},
 	{written={0}, read={1}, reads_mem=true},
 	// .VPMOVSXWD
 	{written={0}, read={1}, reads_mem=true},
@@ -5895,7 +5943,7 @@ CLOBBER_FORMS := [2480]lib.Clobber{
 	{written={0}, read={1}, reads_mem=true},
 	{written={0}, read={1}, reads_mem=true},
 	// .VPMOVZXBQ
-	{written={0}, read={1}},
+	{written={0}, read={1}, reads_mem=true},
 	{written={0}, read={1}, reads_mem=true},
 	// .VPMOVZXWD
 	{written={0}, read={1}, reads_mem=true},
@@ -6213,32 +6261,32 @@ CLOBBER_FORMS := [2480]lib.Clobber{
 	{written={0}, read={1}, reads_mem=true},
 	// .VMOVDQU8
 	{written={0}, read={1}, reads_mem=true},
+	{written={0}, read={1}, writes_mem=true},
 	{written={0}, read={1}, reads_mem=true},
+	{written={0}, read={1}, writes_mem=true},
 	{written={0}, read={1}, reads_mem=true},
-	{written={0}, read={1}, reads_mem=true},
-	{written={0}, read={1}, reads_mem=true},
-	{written={0}, read={1}, reads_mem=true},
+	{written={0}, read={1}, writes_mem=true},
 	// .VMOVDQU16
 	{written={0}, read={1}, reads_mem=true},
+	{written={0}, read={1}, writes_mem=true},
 	{written={0}, read={1}, reads_mem=true},
+	{written={0}, read={1}, writes_mem=true},
 	{written={0}, read={1}, reads_mem=true},
-	{written={0}, read={1}, reads_mem=true},
-	{written={0}, read={1}, reads_mem=true},
-	{written={0}, read={1}, reads_mem=true},
+	{written={0}, read={1}, writes_mem=true},
 	// .VMOVDQU32
 	{written={0}, read={1}, reads_mem=true},
+	{written={0}, read={1}, writes_mem=true},
 	{written={0}, read={1}, reads_mem=true},
+	{written={0}, read={1}, writes_mem=true},
 	{written={0}, read={1}, reads_mem=true},
-	{written={0}, read={1}, reads_mem=true},
-	{written={0}, read={1}, reads_mem=true},
-	{written={0}, read={1}, reads_mem=true},
+	{written={0}, read={1}, writes_mem=true},
 	// .VMOVDQU64
 	{written={0}, read={1}, reads_mem=true},
+	{written={0}, read={1}, writes_mem=true},
 	{written={0}, read={1}, reads_mem=true},
+	{written={0}, read={1}, writes_mem=true},
 	{written={0}, read={1}, reads_mem=true},
-	{written={0}, read={1}, reads_mem=true},
-	{written={0}, read={1}, reads_mem=true},
-	{written={0}, read={1}, reads_mem=true},
+	{written={0}, read={1}, writes_mem=true},
 	// .VPBLENDMB
 	{written={0}, read={1, 2}, reads_mem=true},
 	{written={0}, read={1, 2}, reads_mem=true},
@@ -7455,6 +7503,54 @@ CLOBBER_FORMS := [2480]lib.Clobber{
 	{implicit_wr={.RAX, .RDX}, implicit_rd={.RCX}},
 	// .MCOMMIT
 	{flags_wr={.CF}, side_effects={.FENCE}},
+	// .VPADDSB
+	{written={0}, read={1, 2}, reads_mem=true},
+	{written={0}, read={1, 2}, reads_mem=true},
+	// .VPADDSW
+	{written={0}, read={1, 2}, reads_mem=true},
+	{written={0}, read={1, 2}, reads_mem=true},
+	// .VPADDUSB
+	{written={0}, read={1, 2}, reads_mem=true},
+	{written={0}, read={1, 2}, reads_mem=true},
+	// .VPADDUSW
+	{written={0}, read={1, 2}, reads_mem=true},
+	{written={0}, read={1, 2}, reads_mem=true},
+	// .VPSUBSB
+	{written={0}, read={1, 2}, reads_mem=true},
+	{written={0}, read={1, 2}, reads_mem=true},
+	// .VPSUBSW
+	{written={0}, read={1, 2}, reads_mem=true},
+	{written={0}, read={1, 2}, reads_mem=true},
+	// .VPSUBUSB
+	{written={0}, read={1, 2}, reads_mem=true},
+	{written={0}, read={1, 2}, reads_mem=true},
+	// .VPSUBUSW
+	{written={0}, read={1, 2}, reads_mem=true},
+	{written={0}, read={1, 2}, reads_mem=true},
+	// .VPAVGB
+	{written={0}, read={1, 2}, reads_mem=true},
+	{written={0}, read={1, 2}, reads_mem=true},
+	// .VPAVGW
+	{written={0}, read={1, 2}, reads_mem=true},
+	{written={0}, read={1, 2}, reads_mem=true},
+	// .VPMINSW
+	{written={0}, read={1, 2}, reads_mem=true},
+	{written={0}, read={1, 2}, reads_mem=true},
+	// .VPMINUB
+	{written={0}, read={1, 2}, reads_mem=true},
+	{written={0}, read={1, 2}, reads_mem=true},
+	// .VPMAXSW
+	{written={0}, read={1, 2}, reads_mem=true},
+	{written={0}, read={1, 2}, reads_mem=true},
+	// .VPMAXUB
+	{written={0}, read={1, 2}, reads_mem=true},
+	{written={0}, read={1, 2}, reads_mem=true},
+	// .VPSRLDQ
+	{written={0}, read={1, 2}},
+	{written={0}, read={1, 2}},
+	// .VPSLLDQ
+	{written={0}, read={1, 2}},
+	{written={0}, read={1, 2}},
 }
 
 @(rodata)
@@ -8701,10 +8797,26 @@ ENCODE_RUNS := [lib.Mnemonic]lib.Encode_Run{
 	.MWAITX           = { 2477,   1},
 	.RDPRU            = { 2478,   1},
 	.MCOMMIT          = { 2479,   1},
+	.VPADDSB          = { 2480,   2},
+	.VPADDSW          = { 2482,   2},
+	.VPADDUSB         = { 2484,   2},
+	.VPADDUSW         = { 2486,   2},
+	.VPSUBSB          = { 2488,   2},
+	.VPSUBSW          = { 2490,   2},
+	.VPSUBUSB         = { 2492,   2},
+	.VPSUBUSW         = { 2494,   2},
+	.VPAVGB           = { 2496,   2},
+	.VPAVGW           = { 2498,   2},
+	.VPMINSW          = { 2500,   2},
+	.VPMINUB          = { 2502,   2},
+	.VPMAXSW          = { 2504,   2},
+	.VPMAXUB          = { 2506,   2},
+	.VPSRLDQ          = { 2508,   2},
+	.VPSLLDQ          = { 2510,   2},
 }
 
 // Emit descriptor per form (derived from ENCODE_FORMS via lib.form_to_recipe).
-ENCODE_RECIPES: [2480]lib.Form_Recipe
+ENCODE_RECIPES: [2512]lib.Form_Recipe
 @(init) _fill_recipes :: proc "contextless" () {
 	for i in 0 ..< len(ENCODE_FORMS) {
 		ENCODE_RECIPES[i] = lib.form_to_recipe(&ENCODE_FORMS[i])

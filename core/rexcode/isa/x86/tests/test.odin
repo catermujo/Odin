@@ -3746,7 +3746,7 @@ main :: proc() {
 	fmt.printf("%s           x64 ENCODER/DECODER TEST SUITE                             %s\n", BOLD, RESET)
 	fmt.printf("%s======================================================================%s\n", BOLD, RESET)
 
-	when ODIN_OS != .Windows {
+	when ODIN_OS != .Windows && ODIN_ARCH == .amd64 {
 		log_header("INTEGER INSTRUCTION TESTS")
 		log_section("MOV")
 		run_mov_tests()
@@ -3786,6 +3786,9 @@ main :: proc() {
 	run_narrow_width_encoding_tests()
 	run_narrow_width_roundtrip_tests()
 	run_match_cache_regression_tests()
+
+	log_header("AVX2 ADDITIONS & CLOBBER METADATA TESTS")
+	run_avx2_addition_tests()
 
 	log_header("LABEL_MAP TESTS")
 	run_label_map_tests()

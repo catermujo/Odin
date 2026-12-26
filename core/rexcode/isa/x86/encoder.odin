@@ -1076,7 +1076,7 @@ reg_matches_inline :: #force_inline proc "contextless" (op: ^Operand, op_type: O
 	case .R16, .RM16:                         return class == REG_GPR16
 	case .R32, .RM32:                         return class == REG_GPR32
 	case .R64, .RM64:                         return class == REG_GPR64
-	case .XMM, .XMM_M32, .XMM_M64, .XMM_M128: return class == REG_XMM
+	case .XMM, .XMM_M16, .XMM_M32, .XMM_M64, .XMM_M128: return class == REG_XMM
 	case .YMM, .YMM_M256:                     return class == REG_YMM
 	case .ZMM, .ZMM_M512:                     return class == REG_ZMM
 	case .MM, .MM_M64:                        return class == REG_MM
@@ -1104,6 +1104,7 @@ mem_matches_inline :: #force_inline proc "contextless" (op: ^Operand, op_type: O
 	case .M128:     return op.size == 16
 	case .M256:     return op.size == 32
 	case .M512:     return op.size == 64
+	case .XMM_M16:  return op.size == 2
 	case .XMM_M32:  return op.size == 4
 	case .XMM_M64, .MM_M64: return op.size == 8
 	case .XMM_M128: return op.size == 16

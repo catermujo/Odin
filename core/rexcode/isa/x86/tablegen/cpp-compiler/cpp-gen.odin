@@ -197,6 +197,20 @@ main :: proc() {
 			fmt.sbprintf(&sb, "return ((flags>>%du)&1) != 0;", bit_offset)
 			strings.write_string(&sb, " }\n")
 		}
+		{
+			bit_offset := intrinsics.type_field_bit_offset(Encoding_Flags, "vex_type")
+			bit_size   := intrinsics.type_field_bit_size(Encoding_Flags, "vex_type")
+			strings.write_string(&sb, "\t\tu8   vex_type      () const { ")
+			fmt.sbprintf(&sb, "return cast(u8)((flags>>%du)&((1u<<%d)-1));", bit_offset, bit_size)
+			strings.write_string(&sb, " }\n")
+		}
+		{
+			bit_offset := intrinsics.type_field_bit_offset(Encoding_Flags, "vex_l")
+			bit_size   := intrinsics.type_field_bit_size(Encoding_Flags, "vex_l")
+			strings.write_string(&sb, "\t\tu8   vex_l         () const { ")
+			fmt.sbprintf(&sb, "return cast(u8)((flags>>%du)&((1u<<%d)-1));", bit_offset, bit_size)
+			strings.write_string(&sb, " }\n")
+		}
 	}
 	strings.write_string(&sb, "\n");
 	strings.write_string(&sb, """
@@ -643,7 +657,7 @@ main :: proc() {
 			case OP_ST0_IMPL: case OP_XMM0_IMPL:
 				return AsmOperand_Register;
 			case OP_RM8: case OP_RM16: case OP_RM32: case OP_RM64:
-			case OP_XMM_M32: case OP_XMM_M64: case OP_XMM_M128:
+			case OP_XMM_M16: case OP_XMM_M32: case OP_XMM_M64: case OP_XMM_M128:
 			case OP_YMM_M256: case OP_ZMM_M512:
 			case OP_MM_M64:
 			case OP_K_M8: case OP_K_M16: case OP_K_M32: case OP_K_M64:
@@ -678,7 +692,7 @@ main :: proc() {
 				return AsmRegClass_Integer;
 
 			case OP_XMM: case OP_YMM: case OP_ZMM:
-			case OP_XMM_M32: case OP_XMM_M64: case OP_XMM_M128:
+			case OP_XMM_M16: case OP_XMM_M32: case OP_XMM_M64: case OP_XMM_M128:
 			case OP_YMM_M256: case OP_ZMM_M512:
 			case OP_XMM0_IMPL:
 				return AsmRegClass_Vector;
@@ -767,7 +781,7 @@ main :: proc() {
 			case OP_CL_IMPL: case OP_DX_IMPL:
 				return AsmRegClass_Integer;
 			case OP_XMM: case OP_YMM: case OP_ZMM:
-			case OP_XMM_M32: case OP_XMM_M64: case OP_XMM_M128:
+			case OP_XMM_M16: case OP_XMM_M32: case OP_XMM_M64: case OP_XMM_M128:
 			case OP_YMM_M256: case OP_ZMM_M512:
 			case OP_XMM0_IMPL:
 				return AsmRegClass_Vector; // xmm/ymm/zmm; float scalars also land here (see note)
@@ -816,7 +830,7 @@ main :: proc() {
 		u16 operand_type_bit_width(OperandType t) const {
 			switch (t) {
 			case OP_R8:  case OP_RM8:  case OP_M8:  case OP_AL_IMPL:  case OP_CL_IMPL: case OP_K_M8:  return 8;
-			case OP_R16: case OP_RM16: case OP_M16: case OP_AX_IMPL:  case OP_DX_IMPL: case OP_K_M16: return 16;
+			case OP_R16: case OP_RM16: case OP_M16: case OP_AX_IMPL:  case OP_DX_IMPL: case OP_XMM_M16: case OP_K_M16: return 16;
 			case OP_R32: case OP_RM32: case OP_M32: case OP_EAX_IMPL: case OP_XMM_M32: case OP_K_M32: return 32;
 			case OP_R64: case OP_RM64: case OP_M64: case OP_RAX_IMPL: case OP_XMM_M64: case OP_K_M64: case OP_MM: case OP_MM_M64: return 64;
 			case OP_M128: case OP_XMM: case OP_XMM_M128: case OP_XMM0_IMPL: return 128;
@@ -846,11 +860,55 @@ main :: proc() {
 		bool operand_type_is_lane(OperandType t) const {
 			return false;
 		}
-
-		String feature_name_from_form(Encoding const &form) const {
-			return {};
-		}
 	""")
+	strings.write_string(&sb, "\n\tString feature_name_from_form(Encoding const &form) const {\n")
+	fmt.sbprintf(&sb, "\t\tif (form.vex_type() == %du && form.vex_l() == %du) {{\n", u8(x86.VEX_Type.VEX), u8(x86.VEX_L.L1))
+	strings.write_string(&sb, "\t\t\tswitch (form.mnemonic) {\n")
+	strings.write_string(&sb, "\t\t\tcase M_VBROADCASTI128: case M_VEXTRACTI128: case M_VINSERTI128:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VGATHERDPD: case M_VGATHERDPS: case M_VGATHERQPD: case M_VGATHERQPS:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VMOVNTDQA: case M_VMPSADBW:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPABSB: case M_VPABSD: case M_VPABSW:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPACKSSDW: case M_VPACKSSWB: case M_VPACKUSDW: case M_VPACKUSWB:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPADDB: case M_VPADDD: case M_VPADDQ: case M_VPADDW:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPADDSB: case M_VPADDSW: case M_VPADDUSB: case M_VPADDUSW:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPALIGNR: case M_VPAND: case M_VPANDN: case M_VPAVGB: case M_VPAVGW:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPBLENDD: case M_VPBLENDVB: case M_VPBLENDW:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPBROADCASTB: case M_VPBROADCASTD: case M_VPBROADCASTQ: case M_VPBROADCASTW:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPCMPEQB: case M_VPCMPEQD: case M_VPCMPEQQ: case M_VPCMPEQW:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPCMPGTB: case M_VPCMPGTD: case M_VPCMPGTQ: case M_VPCMPGTW:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPERM2I128: case M_VPERMD: case M_VPERMPD: case M_VPERMPS: case M_VPERMQ:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPGATHERDD: case M_VPGATHERDQ: case M_VPGATHERQD: case M_VPGATHERQQ:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPHADDD: case M_VPHADDSW: case M_VPHADDW:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPHSUBD: case M_VPHSUBSW: case M_VPHSUBW:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPMADDUBSW: case M_VPMADDWD: case M_VPMASKMOVD: case M_VPMASKMOVQ:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPMAXSB: case M_VPMAXSD: case M_VPMAXSW:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPMAXUB: case M_VPMAXUD: case M_VPMAXUW:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPMINSB: case M_VPMINSD: case M_VPMINSW:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPMINUB: case M_VPMINUD: case M_VPMINUW:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPMOVMSKB:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPMOVSXBD: case M_VPMOVSXBQ: case M_VPMOVSXBW:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPMOVSXDQ: case M_VPMOVSXWD: case M_VPMOVSXWQ:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPMOVZXBD: case M_VPMOVZXBQ: case M_VPMOVZXBW:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPMOVZXDQ: case M_VPMOVZXWD: case M_VPMOVZXWQ:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPMULDQ: case M_VPMULHRSW: case M_VPMULHUW: case M_VPMULHW:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPMULLD: case M_VPMULLW: case M_VPMULUDQ:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPOR: case M_VPSHUFB: case M_VPSHUFD: case M_VPSHUFHW: case M_VPSHUFLW:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPSIGNB: case M_VPSIGND: case M_VPSIGNW:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPSLLD: case M_VPSLLDQ: case M_VPSLLQ:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPSLLVD: case M_VPSLLVQ: case M_VPSLLW:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPSRAD: case M_VPSRAVD: case M_VPSRAW:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPSRLD: case M_VPSRLDQ: case M_VPSRLQ:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPSRLVD: case M_VPSRLVQ: case M_VPSRLW:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPSUBB: case M_VPSUBD: case M_VPSUBQ: case M_VPSUBW:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPSUBSB: case M_VPSUBSW: case M_VPSUBUSB: case M_VPSUBUSW:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPUNPCKHBW: case M_VPUNPCKHDQ: case M_VPUNPCKHQDQ: case M_VPUNPCKHWD:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPUNPCKLBW: case M_VPUNPCKLDQ: case M_VPUNPCKLQDQ: case M_VPUNPCKLWD:\n")
+	strings.write_string(&sb, "\t\t\tcase M_VPXOR:\n")
+	strings.write_string(&sb, "\t\t\t\treturn str_lit(\"avx2\");\n")
+	strings.write_string(&sb, "\t\t\t}\n")
+	strings.write_string(&sb, "\t\t}\n")
+	strings.write_string(&sb, "\t\treturn {};\n")
+	strings.write_string(&sb, "\t}\n")
 
 	strings.write_string(&sb, "\n\n")
 

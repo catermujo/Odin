@@ -2354,16 +2354,16 @@ INSTRUCTION_TABLE := [Mnemonic][]Form{
 		{{.VMOVSD, {.XMM, .XMM, .XMM,  .NONE}, {.REG, .VVVV, .MR,   .NONE}, 0x10, 0, {esc=._0F, prefix=PREFIX_F2, vex_type=.VEX}}, {written={0}, read={1, 2}}},
 	},
 	.VMOVDQA = {
-		{{.VMOVDQA, {.XMM,      .XMM_M128, .NONE, .NONE}, {.REG, .MR,  .NONE, .NONE}, 0x6F, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L0}}, {written={0}, read={1}, writes_mem=true, reads_mem=true}},
-		{{.VMOVDQA, {.XMM_M128, .XMM,      .NONE, .NONE}, {.MR,  .REG, .NONE, .NONE}, 0x7F, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L0}}, {written={0}, read={1}, writes_mem=true, reads_mem=true}},
-		{{.VMOVDQA, {.YMM,      .YMM_M256, .NONE, .NONE}, {.REG, .MR,  .NONE, .NONE}, 0x6F, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L1}}, {written={0}, read={1}, writes_mem=true, reads_mem=true}},
-		{{.VMOVDQA, {.YMM_M256, .YMM,      .NONE, .NONE}, {.MR,  .REG, .NONE, .NONE}, 0x7F, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L1}}, {written={0}, read={1}, writes_mem=true, reads_mem=true}},
+		{{.VMOVDQA, {.XMM,      .XMM_M128, .NONE, .NONE}, {.REG, .MR,  .NONE, .NONE}, 0x6F, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L0}}, {written={0}, read={1}, reads_mem=true}},
+		{{.VMOVDQA, {.XMM_M128, .XMM,      .NONE, .NONE}, {.MR,  .REG, .NONE, .NONE}, 0x7F, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L0}}, {written={0}, read={1}, writes_mem=true}},
+		{{.VMOVDQA, {.YMM,      .YMM_M256, .NONE, .NONE}, {.REG, .MR,  .NONE, .NONE}, 0x6F, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L1}}, {written={0}, read={1}, reads_mem=true}},
+		{{.VMOVDQA, {.YMM_M256, .YMM,      .NONE, .NONE}, {.MR,  .REG, .NONE, .NONE}, 0x7F, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L1}}, {written={0}, read={1}, writes_mem=true}},
 	},
 	.VMOVDQU = {
-		{{.VMOVDQU, {.XMM,      .XMM_M128, .NONE, .NONE}, {.REG, .MR,  .NONE, .NONE}, 0x6F, 0, {esc=._0F, prefix=PREFIX_F3, vex_type=.VEX, vex_l=.L0}}, {written={0}, read={1}, writes_mem=true, reads_mem=true}},
-		{{.VMOVDQU, {.XMM_M128, .XMM,      .NONE, .NONE}, {.MR,  .REG, .NONE, .NONE}, 0x7F, 0, {esc=._0F, prefix=PREFIX_F3, vex_type=.VEX, vex_l=.L0}}, {written={0}, read={1}, writes_mem=true, reads_mem=true}},
-		{{.VMOVDQU, {.YMM,      .YMM_M256, .NONE, .NONE}, {.REG, .MR,  .NONE, .NONE}, 0x6F, 0, {esc=._0F, prefix=PREFIX_F3, vex_type=.VEX, vex_l=.L1}}, {written={0}, read={1}, writes_mem=true, reads_mem=true}},
-		{{.VMOVDQU, {.YMM_M256, .YMM,      .NONE, .NONE}, {.MR,  .REG, .NONE, .NONE}, 0x7F, 0, {esc=._0F, prefix=PREFIX_F3, vex_type=.VEX, vex_l=.L1}}, {written={0}, read={1}, writes_mem=true, reads_mem=true}},
+		{{.VMOVDQU, {.XMM,      .XMM_M128, .NONE, .NONE}, {.REG, .MR,  .NONE, .NONE}, 0x6F, 0, {esc=._0F, prefix=PREFIX_F3, vex_type=.VEX, vex_l=.L0}}, {written={0}, read={1}, reads_mem=true}},
+		{{.VMOVDQU, {.XMM_M128, .XMM,      .NONE, .NONE}, {.MR,  .REG, .NONE, .NONE}, 0x7F, 0, {esc=._0F, prefix=PREFIX_F3, vex_type=.VEX, vex_l=.L0}}, {written={0}, read={1}, writes_mem=true}},
+		{{.VMOVDQU, {.YMM,      .YMM_M256, .NONE, .NONE}, {.REG, .MR,  .NONE, .NONE}, 0x6F, 0, {esc=._0F, prefix=PREFIX_F3, vex_type=.VEX, vex_l=.L1}}, {written={0}, read={1}, reads_mem=true}},
+		{{.VMOVDQU, {.YMM_M256, .YMM,      .NONE, .NONE}, {.MR,  .REG, .NONE, .NONE}, 0x7F, 0, {esc=._0F, prefix=PREFIX_F3, vex_type=.VEX, vex_l=.L1}}, {written={0}, read={1}, writes_mem=true}},
 	},
 	.VMOVQ = {
 		{{.VMOVQ, {.XMM,     .XMM_M64, .NONE, .NONE}, {.REG, .MR,  .NONE, .NONE}, 0x7E, 0, {esc=._0F, prefix=PREFIX_F3, vex_type=.VEX, vex_l=.L0}},            {written={0}, read={1}, writes_mem=true, reads_mem=true}},
@@ -2922,7 +2922,7 @@ INSTRUCTION_TABLE := [Mnemonic][]Form{
 		{{.VPMOVSXBD, {.YMM, .XMM_M64, .NONE, .NONE}, {.REG, .MR, .NONE, .NONE}, 0x21, 0, {esc=._0F38, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L1}}, {written={0}, read={1}, reads_mem=true}},
 	},
 	.VPMOVSXBQ = {
-		{{.VPMOVSXBQ, {.XMM, .XMM,     .NONE, .NONE}, {.REG, .MR, .NONE, .NONE}, 0x22, 0, {esc=._0F38, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L0}}, {written={0}, read={1}}},
+		{{.VPMOVSXBQ, {.XMM, .XMM_M16, .NONE, .NONE}, {.REG, .MR, .NONE, .NONE}, 0x22, 0, {esc=._0F38, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L0}}, {written={0}, read={1}, reads_mem=true}},
 		{{.VPMOVSXBQ, {.YMM, .XMM_M32, .NONE, .NONE}, {.REG, .MR, .NONE, .NONE}, 0x22, 0, {esc=._0F38, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L1}}, {written={0}, read={1}, reads_mem=true}},
 	},
 	.VPMOVSXWD = {
@@ -2946,7 +2946,7 @@ INSTRUCTION_TABLE := [Mnemonic][]Form{
 		{{.VPMOVZXBD, {.YMM, .XMM_M64, .NONE, .NONE}, {.REG, .MR, .NONE, .NONE}, 0x31, 0, {esc=._0F38, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L1}}, {written={0}, read={1}, reads_mem=true}},
 	},
 	.VPMOVZXBQ = {
-		{{.VPMOVZXBQ, {.XMM, .XMM,     .NONE, .NONE}, {.REG, .MR, .NONE, .NONE}, 0x32, 0, {esc=._0F38, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L0}}, {written={0}, read={1}}},
+		{{.VPMOVZXBQ, {.XMM, .XMM_M16, .NONE, .NONE}, {.REG, .MR, .NONE, .NONE}, 0x32, 0, {esc=._0F38, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L0}}, {written={0}, read={1}, reads_mem=true}},
 		{{.VPMOVZXBQ, {.YMM, .XMM_M32, .NONE, .NONE}, {.REG, .MR, .NONE, .NONE}, 0x32, 0, {esc=._0F38, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L1}}, {written={0}, read={1}, reads_mem=true}},
 	},
 	.VPMOVZXWD = {
@@ -3378,35 +3378,35 @@ INSTRUCTION_TABLE := [Mnemonic][]Form{
 	},
 	.VMOVDQU8 = {
 		{{.VMOVDQU8, {.XMM,      .XMM_M128, .NONE, .NONE}, {.REG, .MR,  .NONE, .NONE}, 0x6F, 0, {esc=._0F, prefix=PREFIX_F2, vex_type=.EVEX, vex_w=.W0, vex_l=.L0}}, {written={0}, read={1}, reads_mem=true}},
-		{{.VMOVDQU8, {.XMM_M128, .XMM,      .NONE, .NONE}, {.MR,  .REG, .NONE, .NONE}, 0x7F, 0, {esc=._0F, prefix=PREFIX_F2, vex_type=.EVEX, vex_w=.W0, vex_l=.L0}}, {written={0}, read={1}, reads_mem=true}},
+		{{.VMOVDQU8, {.XMM_M128, .XMM,      .NONE, .NONE}, {.MR,  .REG, .NONE, .NONE}, 0x7F, 0, {esc=._0F, prefix=PREFIX_F2, vex_type=.EVEX, vex_w=.W0, vex_l=.L0}}, {written={0}, read={1}, writes_mem=true}},
 		{{.VMOVDQU8, {.YMM,      .YMM_M256, .NONE, .NONE}, {.REG, .MR,  .NONE, .NONE}, 0x6F, 0, {esc=._0F, prefix=PREFIX_F2, vex_type=.EVEX, vex_w=.W0, vex_l=.L1}}, {written={0}, read={1}, reads_mem=true}},
-		{{.VMOVDQU8, {.YMM_M256, .YMM,      .NONE, .NONE}, {.MR,  .REG, .NONE, .NONE}, 0x7F, 0, {esc=._0F, prefix=PREFIX_F2, vex_type=.EVEX, vex_w=.W0, vex_l=.L1}}, {written={0}, read={1}, reads_mem=true}},
+		{{.VMOVDQU8, {.YMM_M256, .YMM,      .NONE, .NONE}, {.MR,  .REG, .NONE, .NONE}, 0x7F, 0, {esc=._0F, prefix=PREFIX_F2, vex_type=.EVEX, vex_w=.W0, vex_l=.L1}}, {written={0}, read={1}, writes_mem=true}},
 		{{.VMOVDQU8, {.ZMM,      .ZMM_M512, .NONE, .NONE}, {.REG, .MR,  .NONE, .NONE}, 0x6F, 0, {esc=._0F, prefix=PREFIX_F2, vex_type=.EVEX, vex_w=.W0, vex_l=.L2}}, {written={0}, read={1}, reads_mem=true}},
-		{{.VMOVDQU8, {.ZMM_M512, .ZMM,      .NONE, .NONE}, {.MR,  .REG, .NONE, .NONE}, 0x7F, 0, {esc=._0F, prefix=PREFIX_F2, vex_type=.EVEX, vex_w=.W0, vex_l=.L2}}, {written={0}, read={1}, reads_mem=true}},
+		{{.VMOVDQU8, {.ZMM_M512, .ZMM,      .NONE, .NONE}, {.MR,  .REG, .NONE, .NONE}, 0x7F, 0, {esc=._0F, prefix=PREFIX_F2, vex_type=.EVEX, vex_w=.W0, vex_l=.L2}}, {written={0}, read={1}, writes_mem=true}},
 	},
 	.VMOVDQU16 = {
 		{{.VMOVDQU16, {.XMM,      .XMM_M128, .NONE, .NONE}, {.REG, .MR,  .NONE, .NONE}, 0x6F, 0, {esc=._0F, prefix=PREFIX_F2, vex_type=.EVEX, vex_w=.W1, vex_l=.L0}}, {written={0}, read={1}, reads_mem=true}},
-		{{.VMOVDQU16, {.XMM_M128, .XMM,      .NONE, .NONE}, {.MR,  .REG, .NONE, .NONE}, 0x7F, 0, {esc=._0F, prefix=PREFIX_F2, vex_type=.EVEX, vex_w=.W1, vex_l=.L0}}, {written={0}, read={1}, reads_mem=true}},
+		{{.VMOVDQU16, {.XMM_M128, .XMM,      .NONE, .NONE}, {.MR,  .REG, .NONE, .NONE}, 0x7F, 0, {esc=._0F, prefix=PREFIX_F2, vex_type=.EVEX, vex_w=.W1, vex_l=.L0}}, {written={0}, read={1}, writes_mem=true}},
 		{{.VMOVDQU16, {.YMM,      .YMM_M256, .NONE, .NONE}, {.REG, .MR,  .NONE, .NONE}, 0x6F, 0, {esc=._0F, prefix=PREFIX_F2, vex_type=.EVEX, vex_w=.W1, vex_l=.L1}}, {written={0}, read={1}, reads_mem=true}},
-		{{.VMOVDQU16, {.YMM_M256, .YMM,      .NONE, .NONE}, {.MR,  .REG, .NONE, .NONE}, 0x7F, 0, {esc=._0F, prefix=PREFIX_F2, vex_type=.EVEX, vex_w=.W1, vex_l=.L1}}, {written={0}, read={1}, reads_mem=true}},
+		{{.VMOVDQU16, {.YMM_M256, .YMM,      .NONE, .NONE}, {.MR,  .REG, .NONE, .NONE}, 0x7F, 0, {esc=._0F, prefix=PREFIX_F2, vex_type=.EVEX, vex_w=.W1, vex_l=.L1}}, {written={0}, read={1}, writes_mem=true}},
 		{{.VMOVDQU16, {.ZMM,      .ZMM_M512, .NONE, .NONE}, {.REG, .MR,  .NONE, .NONE}, 0x6F, 0, {esc=._0F, prefix=PREFIX_F2, vex_type=.EVEX, vex_w=.W1, vex_l=.L2}}, {written={0}, read={1}, reads_mem=true}},
-		{{.VMOVDQU16, {.ZMM_M512, .ZMM,      .NONE, .NONE}, {.MR,  .REG, .NONE, .NONE}, 0x7F, 0, {esc=._0F, prefix=PREFIX_F2, vex_type=.EVEX, vex_w=.W1, vex_l=.L2}}, {written={0}, read={1}, reads_mem=true}},
+		{{.VMOVDQU16, {.ZMM_M512, .ZMM,      .NONE, .NONE}, {.MR,  .REG, .NONE, .NONE}, 0x7F, 0, {esc=._0F, prefix=PREFIX_F2, vex_type=.EVEX, vex_w=.W1, vex_l=.L2}}, {written={0}, read={1}, writes_mem=true}},
 	},
 	.VMOVDQU32 = {
 		{{.VMOVDQU32, {.XMM,      .XMM_M128, .NONE, .NONE}, {.REG, .MR,  .NONE, .NONE}, 0x6F, 0, {esc=._0F, prefix=PREFIX_F3, vex_type=.EVEX, vex_w=.W0, vex_l=.L0}}, {written={0}, read={1}, reads_mem=true}},
-		{{.VMOVDQU32, {.XMM_M128, .XMM,      .NONE, .NONE}, {.MR,  .REG, .NONE, .NONE}, 0x7F, 0, {esc=._0F, prefix=PREFIX_F3, vex_type=.EVEX, vex_w=.W0, vex_l=.L0}}, {written={0}, read={1}, reads_mem=true}},
+		{{.VMOVDQU32, {.XMM_M128, .XMM,      .NONE, .NONE}, {.MR,  .REG, .NONE, .NONE}, 0x7F, 0, {esc=._0F, prefix=PREFIX_F3, vex_type=.EVEX, vex_w=.W0, vex_l=.L0}}, {written={0}, read={1}, writes_mem=true}},
 		{{.VMOVDQU32, {.YMM,      .YMM_M256, .NONE, .NONE}, {.REG, .MR,  .NONE, .NONE}, 0x6F, 0, {esc=._0F, prefix=PREFIX_F3, vex_type=.EVEX, vex_w=.W0, vex_l=.L1}}, {written={0}, read={1}, reads_mem=true}},
-		{{.VMOVDQU32, {.YMM_M256, .YMM,      .NONE, .NONE}, {.MR,  .REG, .NONE, .NONE}, 0x7F, 0, {esc=._0F, prefix=PREFIX_F3, vex_type=.EVEX, vex_w=.W0, vex_l=.L1}}, {written={0}, read={1}, reads_mem=true}},
+		{{.VMOVDQU32, {.YMM_M256, .YMM,      .NONE, .NONE}, {.MR,  .REG, .NONE, .NONE}, 0x7F, 0, {esc=._0F, prefix=PREFIX_F3, vex_type=.EVEX, vex_w=.W0, vex_l=.L1}}, {written={0}, read={1}, writes_mem=true}},
 		{{.VMOVDQU32, {.ZMM,      .ZMM_M512, .NONE, .NONE}, {.REG, .MR,  .NONE, .NONE}, 0x6F, 0, {esc=._0F, prefix=PREFIX_F3, vex_type=.EVEX, vex_w=.W0, vex_l=.L2}}, {written={0}, read={1}, reads_mem=true}},
-		{{.VMOVDQU32, {.ZMM_M512, .ZMM,      .NONE, .NONE}, {.MR,  .REG, .NONE, .NONE}, 0x7F, 0, {esc=._0F, prefix=PREFIX_F3, vex_type=.EVEX, vex_w=.W0, vex_l=.L2}}, {written={0}, read={1}, reads_mem=true}},
+		{{.VMOVDQU32, {.ZMM_M512, .ZMM,      .NONE, .NONE}, {.MR,  .REG, .NONE, .NONE}, 0x7F, 0, {esc=._0F, prefix=PREFIX_F3, vex_type=.EVEX, vex_w=.W0, vex_l=.L2}}, {written={0}, read={1}, writes_mem=true}},
 	},
 	.VMOVDQU64 = {
 		{{.VMOVDQU64, {.XMM,      .XMM_M128, .NONE, .NONE}, {.REG, .MR,  .NONE, .NONE}, 0x6F, 0, {esc=._0F, prefix=PREFIX_F3, vex_type=.EVEX, vex_w=.W1, vex_l=.L0}}, {written={0}, read={1}, reads_mem=true}},
-		{{.VMOVDQU64, {.XMM_M128, .XMM,      .NONE, .NONE}, {.MR,  .REG, .NONE, .NONE}, 0x7F, 0, {esc=._0F, prefix=PREFIX_F3, vex_type=.EVEX, vex_w=.W1, vex_l=.L0}}, {written={0}, read={1}, reads_mem=true}},
+		{{.VMOVDQU64, {.XMM_M128, .XMM,      .NONE, .NONE}, {.MR,  .REG, .NONE, .NONE}, 0x7F, 0, {esc=._0F, prefix=PREFIX_F3, vex_type=.EVEX, vex_w=.W1, vex_l=.L0}}, {written={0}, read={1}, writes_mem=true}},
 		{{.VMOVDQU64, {.YMM,      .YMM_M256, .NONE, .NONE}, {.REG, .MR,  .NONE, .NONE}, 0x6F, 0, {esc=._0F, prefix=PREFIX_F3, vex_type=.EVEX, vex_w=.W1, vex_l=.L1}}, {written={0}, read={1}, reads_mem=true}},
-		{{.VMOVDQU64, {.YMM_M256, .YMM,      .NONE, .NONE}, {.MR,  .REG, .NONE, .NONE}, 0x7F, 0, {esc=._0F, prefix=PREFIX_F3, vex_type=.EVEX, vex_w=.W1, vex_l=.L1}}, {written={0}, read={1}, reads_mem=true}},
+		{{.VMOVDQU64, {.YMM_M256, .YMM,      .NONE, .NONE}, {.MR,  .REG, .NONE, .NONE}, 0x7F, 0, {esc=._0F, prefix=PREFIX_F3, vex_type=.EVEX, vex_w=.W1, vex_l=.L1}}, {written={0}, read={1}, writes_mem=true}},
 		{{.VMOVDQU64, {.ZMM,      .ZMM_M512, .NONE, .NONE}, {.REG, .MR,  .NONE, .NONE}, 0x6F, 0, {esc=._0F, prefix=PREFIX_F3, vex_type=.EVEX, vex_w=.W1, vex_l=.L2}}, {written={0}, read={1}, reads_mem=true}},
-		{{.VMOVDQU64, {.ZMM_M512, .ZMM,      .NONE, .NONE}, {.MR,  .REG, .NONE, .NONE}, 0x7F, 0, {esc=._0F, prefix=PREFIX_F3, vex_type=.EVEX, vex_w=.W1, vex_l=.L2}}, {written={0}, read={1}, reads_mem=true}},
+		{{.VMOVDQU64, {.ZMM_M512, .ZMM,      .NONE, .NONE}, {.MR,  .REG, .NONE, .NONE}, 0x7F, 0, {esc=._0F, prefix=PREFIX_F3, vex_type=.EVEX, vex_w=.W1, vex_l=.L2}}, {written={0}, read={1}, writes_mem=true}},
 	},
 	.VPBLENDMB = {
 		{{.VPBLENDMB, {.XMM, .XMM, .XMM_M128, .NONE}, {.REG, .VVVV, .MR, .NONE}, 0x66, 0, {esc=._0F38, prefix=PREFIX_66, vex_type=.EVEX, vex_w=.W0, vex_l=.L0}}, {written={0}, read={1, 2}, reads_mem=true}},
@@ -5049,5 +5049,73 @@ INSTRUCTION_TABLE := [Mnemonic][]Form{
 	},
 	.MCOMMIT = {
 		{{.MCOMMIT, {.NONE, .NONE, .NONE, .NONE}, {.NONE, .NONE, .NONE, .NONE}, 0x01, 0xFA, {esc=._0F, prefix=PREFIX_F3}}, {flags_wr={.CF}, side_effects={.FENCE}}},
+	},
+
+	// -------------------------------------------------------------------------
+	// Additional AVX2 Integer Instructions
+	// -------------------------------------------------------------------------
+	.VPADDSB = {
+		{{.VPADDSB, {.XMM, .XMM, .XMM_M128, .NONE}, {.REG, .VVVV, .MR, .NONE}, 0xEC, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L0}}, {written={0}, read={1, 2}, reads_mem=true}},
+		{{.VPADDSB, {.YMM, .YMM, .YMM_M256, .NONE}, {.REG, .VVVV, .MR, .NONE}, 0xEC, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L1}}, {written={0}, read={1, 2}, reads_mem=true}},
+	},
+	.VPADDSW = {
+		{{.VPADDSW, {.XMM, .XMM, .XMM_M128, .NONE}, {.REG, .VVVV, .MR, .NONE}, 0xED, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L0}}, {written={0}, read={1, 2}, reads_mem=true}},
+		{{.VPADDSW, {.YMM, .YMM, .YMM_M256, .NONE}, {.REG, .VVVV, .MR, .NONE}, 0xED, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L1}}, {written={0}, read={1, 2}, reads_mem=true}},
+	},
+	.VPADDUSB = {
+		{{.VPADDUSB, {.XMM, .XMM, .XMM_M128, .NONE}, {.REG, .VVVV, .MR, .NONE}, 0xDC, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L0}}, {written={0}, read={1, 2}, reads_mem=true}},
+		{{.VPADDUSB, {.YMM, .YMM, .YMM_M256, .NONE}, {.REG, .VVVV, .MR, .NONE}, 0xDC, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L1}}, {written={0}, read={1, 2}, reads_mem=true}},
+	},
+	.VPADDUSW = {
+		{{.VPADDUSW, {.XMM, .XMM, .XMM_M128, .NONE}, {.REG, .VVVV, .MR, .NONE}, 0xDD, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L0}}, {written={0}, read={1, 2}, reads_mem=true}},
+		{{.VPADDUSW, {.YMM, .YMM, .YMM_M256, .NONE}, {.REG, .VVVV, .MR, .NONE}, 0xDD, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L1}}, {written={0}, read={1, 2}, reads_mem=true}},
+	},
+	.VPSUBSB = {
+		{{.VPSUBSB, {.XMM, .XMM, .XMM_M128, .NONE}, {.REG, .VVVV, .MR, .NONE}, 0xE8, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L0}}, {written={0}, read={1, 2}, reads_mem=true}},
+		{{.VPSUBSB, {.YMM, .YMM, .YMM_M256, .NONE}, {.REG, .VVVV, .MR, .NONE}, 0xE8, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L1}}, {written={0}, read={1, 2}, reads_mem=true}},
+	},
+	.VPSUBSW = {
+		{{.VPSUBSW, {.XMM, .XMM, .XMM_M128, .NONE}, {.REG, .VVVV, .MR, .NONE}, 0xE9, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L0}}, {written={0}, read={1, 2}, reads_mem=true}},
+		{{.VPSUBSW, {.YMM, .YMM, .YMM_M256, .NONE}, {.REG, .VVVV, .MR, .NONE}, 0xE9, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L1}}, {written={0}, read={1, 2}, reads_mem=true}},
+	},
+	.VPSUBUSB = {
+		{{.VPSUBUSB, {.XMM, .XMM, .XMM_M128, .NONE}, {.REG, .VVVV, .MR, .NONE}, 0xD8, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L0}}, {written={0}, read={1, 2}, reads_mem=true}},
+		{{.VPSUBUSB, {.YMM, .YMM, .YMM_M256, .NONE}, {.REG, .VVVV, .MR, .NONE}, 0xD8, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L1}}, {written={0}, read={1, 2}, reads_mem=true}},
+	},
+	.VPSUBUSW = {
+		{{.VPSUBUSW, {.XMM, .XMM, .XMM_M128, .NONE}, {.REG, .VVVV, .MR, .NONE}, 0xD9, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L0}}, {written={0}, read={1, 2}, reads_mem=true}},
+		{{.VPSUBUSW, {.YMM, .YMM, .YMM_M256, .NONE}, {.REG, .VVVV, .MR, .NONE}, 0xD9, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L1}}, {written={0}, read={1, 2}, reads_mem=true}},
+	},
+	.VPAVGB = {
+		{{.VPAVGB, {.XMM, .XMM, .XMM_M128, .NONE}, {.REG, .VVVV, .MR, .NONE}, 0xE0, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L0}}, {written={0}, read={1, 2}, reads_mem=true}},
+		{{.VPAVGB, {.YMM, .YMM, .YMM_M256, .NONE}, {.REG, .VVVV, .MR, .NONE}, 0xE0, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L1}}, {written={0}, read={1, 2}, reads_mem=true}},
+	},
+	.VPAVGW = {
+		{{.VPAVGW, {.XMM, .XMM, .XMM_M128, .NONE}, {.REG, .VVVV, .MR, .NONE}, 0xE3, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L0}}, {written={0}, read={1, 2}, reads_mem=true}},
+		{{.VPAVGW, {.YMM, .YMM, .YMM_M256, .NONE}, {.REG, .VVVV, .MR, .NONE}, 0xE3, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L1}}, {written={0}, read={1, 2}, reads_mem=true}},
+	},
+	.VPMINSW = {
+		{{.VPMINSW, {.XMM, .XMM, .XMM_M128, .NONE}, {.REG, .VVVV, .MR, .NONE}, 0xEA, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L0}}, {written={0}, read={1, 2}, reads_mem=true}},
+		{{.VPMINSW, {.YMM, .YMM, .YMM_M256, .NONE}, {.REG, .VVVV, .MR, .NONE}, 0xEA, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L1}}, {written={0}, read={1, 2}, reads_mem=true}},
+	},
+	.VPMINUB = {
+		{{.VPMINUB, {.XMM, .XMM, .XMM_M128, .NONE}, {.REG, .VVVV, .MR, .NONE}, 0xDA, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L0}}, {written={0}, read={1, 2}, reads_mem=true}},
+		{{.VPMINUB, {.YMM, .YMM, .YMM_M256, .NONE}, {.REG, .VVVV, .MR, .NONE}, 0xDA, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L1}}, {written={0}, read={1, 2}, reads_mem=true}},
+	},
+	.VPMAXSW = {
+		{{.VPMAXSW, {.XMM, .XMM, .XMM_M128, .NONE}, {.REG, .VVVV, .MR, .NONE}, 0xEE, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L0}}, {written={0}, read={1, 2}, reads_mem=true}},
+		{{.VPMAXSW, {.YMM, .YMM, .YMM_M256, .NONE}, {.REG, .VVVV, .MR, .NONE}, 0xEE, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L1}}, {written={0}, read={1, 2}, reads_mem=true}},
+	},
+	.VPMAXUB = {
+		{{.VPMAXUB, {.XMM, .XMM, .XMM_M128, .NONE}, {.REG, .VVVV, .MR, .NONE}, 0xDE, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L0}}, {written={0}, read={1, 2}, reads_mem=true}},
+		{{.VPMAXUB, {.YMM, .YMM, .YMM_M256, .NONE}, {.REG, .VVVV, .MR, .NONE}, 0xDE, 0, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L1}}, {written={0}, read={1, 2}, reads_mem=true}},
+	},
+	.VPSRLDQ = {
+		{{.VPSRLDQ, {.XMM, .XMM, .IMM8, .NONE}, {.VVVV, .MR, .IB, .NONE}, 0x73, 3, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L0, modrm_reg_ext=true}}, {written={0}, read={1, 2}}},
+		{{.VPSRLDQ, {.YMM, .YMM, .IMM8, .NONE}, {.VVVV, .MR, .IB, .NONE}, 0x73, 3, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L1, modrm_reg_ext=true}}, {written={0}, read={1, 2}}},
+	},
+	.VPSLLDQ = {
+		{{.VPSLLDQ, {.XMM, .XMM, .IMM8, .NONE}, {.VVVV, .MR, .IB, .NONE}, 0x73, 7, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L0, modrm_reg_ext=true}}, {written={0}, read={1, 2}}},
+		{{.VPSLLDQ, {.YMM, .YMM, .IMM8, .NONE}, {.VVVV, .MR, .IB, .NONE}, 0x73, 7, {esc=._0F, prefix=PREFIX_66, vex_type=.VEX, vex_l=.L1, modrm_reg_ext=true}}, {written={0}, read={1, 2}}},
 	},
 }

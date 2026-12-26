@@ -4764,9 +4764,11 @@ emit_vpmovsxbd_xmm_m32              :: #force_inline proc(instructions: ^[dynami
 emit_vpmovsxbd_ymm_xmm              :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: XMM) { append_elem(instructions, inst_vpmovsxbd_ymm_xmm(dst, src)) }
 emit_vpmovsxbd_ymm_m64              :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: Mem64) { append_elem(instructions, inst_vpmovsxbd_ymm_m64(dst, src)) }
 inst_vpmovsxbq_xmm_xmm              :: #force_inline proc "contextless" (dst: XMM, src: XMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPMOVSXBQ, operand_count = 2, ops = {op_xmm(dst), op_xmm(src), {}, {}} }, 1452) }
+inst_vpmovsxbq_xmm_m16              :: #force_inline proc "contextless" (dst: XMM, src: Mem16) -> Instruction { return with_hint(Instruction{ mnemonic = .VPMOVSXBQ, operand_count = 2, ops = {op_xmm(dst), op_mem(src.mem, 2), {}, {}} }, 1452) }
 inst_vpmovsxbq_ymm_xmm              :: #force_inline proc "contextless" (dst: YMM, src: XMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPMOVSXBQ, operand_count = 2, ops = {op_ymm(dst), op_xmm(src), {}, {}} }, 1453) }
 inst_vpmovsxbq_ymm_m32              :: #force_inline proc "contextless" (dst: YMM, src: Mem32) -> Instruction { return with_hint(Instruction{ mnemonic = .VPMOVSXBQ, operand_count = 2, ops = {op_ymm(dst), op_mem(src.mem, 4), {}, {}} }, 1453) }
 emit_vpmovsxbq_xmm_xmm              :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: XMM) { append_elem(instructions, inst_vpmovsxbq_xmm_xmm(dst, src)) }
+emit_vpmovsxbq_xmm_m16              :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: Mem16) { append_elem(instructions, inst_vpmovsxbq_xmm_m16(dst, src)) }
 emit_vpmovsxbq_ymm_xmm              :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: XMM) { append_elem(instructions, inst_vpmovsxbq_ymm_xmm(dst, src)) }
 emit_vpmovsxbq_ymm_m32              :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: Mem32) { append_elem(instructions, inst_vpmovsxbq_ymm_m32(dst, src)) }
 inst_vpmovsxwd_xmm_xmm              :: #force_inline proc "contextless" (dst: XMM, src: XMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPMOVSXWD, operand_count = 2, ops = {op_xmm(dst), op_xmm(src), {}, {}} }, 1454) }
@@ -4810,9 +4812,11 @@ emit_vpmovzxbd_xmm_m32              :: #force_inline proc(instructions: ^[dynami
 emit_vpmovzxbd_ymm_xmm              :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: XMM) { append_elem(instructions, inst_vpmovzxbd_ymm_xmm(dst, src)) }
 emit_vpmovzxbd_ymm_m64              :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: Mem64) { append_elem(instructions, inst_vpmovzxbd_ymm_m64(dst, src)) }
 inst_vpmovzxbq_xmm_xmm              :: #force_inline proc "contextless" (dst: XMM, src: XMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPMOVZXBQ, operand_count = 2, ops = {op_xmm(dst), op_xmm(src), {}, {}} }, 1464) }
+inst_vpmovzxbq_xmm_m16              :: #force_inline proc "contextless" (dst: XMM, src: Mem16) -> Instruction { return with_hint(Instruction{ mnemonic = .VPMOVZXBQ, operand_count = 2, ops = {op_xmm(dst), op_mem(src.mem, 2), {}, {}} }, 1464) }
 inst_vpmovzxbq_ymm_xmm              :: #force_inline proc "contextless" (dst: YMM, src: XMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPMOVZXBQ, operand_count = 2, ops = {op_ymm(dst), op_xmm(src), {}, {}} }, 1465) }
 inst_vpmovzxbq_ymm_m32              :: #force_inline proc "contextless" (dst: YMM, src: Mem32) -> Instruction { return with_hint(Instruction{ mnemonic = .VPMOVZXBQ, operand_count = 2, ops = {op_ymm(dst), op_mem(src.mem, 4), {}, {}} }, 1465) }
 emit_vpmovzxbq_xmm_xmm              :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: XMM) { append_elem(instructions, inst_vpmovzxbq_xmm_xmm(dst, src)) }
+emit_vpmovzxbq_xmm_m16              :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: Mem16) { append_elem(instructions, inst_vpmovzxbq_xmm_m16(dst, src)) }
 emit_vpmovzxbq_ymm_xmm              :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: XMM) { append_elem(instructions, inst_vpmovzxbq_ymm_xmm(dst, src)) }
 emit_vpmovzxbq_ymm_m32              :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: Mem32) { append_elem(instructions, inst_vpmovzxbq_ymm_m32(dst, src)) }
 inst_vpmovzxwd_xmm_xmm              :: #force_inline proc "contextless" (dst: XMM, src: XMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPMOVZXWD, operand_count = 2, ops = {op_xmm(dst), op_xmm(src), {}, {}} }, 1466) }
@@ -7853,6 +7857,126 @@ inst_rdpru_none                     :: #force_inline proc "contextless" () -> In
 emit_rdpru_none                     :: #force_inline proc(instructions: ^[dynamic]Instruction) { append_elem(instructions, inst_rdpru_none()) }
 inst_mcommit_none                   :: #force_inline proc "contextless" () -> Instruction { return with_hint(Instruction{ mnemonic = .MCOMMIT, operand_count = 0, ops = {{}, {}, {}, {}} }, 2480) }
 emit_mcommit_none                   :: #force_inline proc(instructions: ^[dynamic]Instruction) { append_elem(instructions, inst_mcommit_none()) }
+inst_vpaddsb_xmm_xmm_xmm            :: #force_inline proc "contextless" (dst: XMM, src: XMM, src2: XMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPADDSB, operand_count = 3, ops = {op_xmm(dst), op_xmm(src), op_xmm(src2), {}} }, 2481) }
+inst_vpaddsb_xmm_xmm_m128           :: #force_inline proc "contextless" (dst: XMM, src: XMM, src2: Mem128) -> Instruction { return with_hint(Instruction{ mnemonic = .VPADDSB, operand_count = 3, ops = {op_xmm(dst), op_xmm(src), op_mem(src2.mem, 16), {}} }, 2481) }
+inst_vpaddsb_ymm_ymm_ymm            :: #force_inline proc "contextless" (dst: YMM, src: YMM, src2: YMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPADDSB, operand_count = 3, ops = {op_ymm(dst), op_ymm(src), op_ymm(src2), {}} }, 2482) }
+inst_vpaddsb_ymm_ymm_m256           :: #force_inline proc "contextless" (dst: YMM, src: YMM, src2: Mem256) -> Instruction { return with_hint(Instruction{ mnemonic = .VPADDSB, operand_count = 3, ops = {op_ymm(dst), op_ymm(src), op_mem(src2.mem, 32), {}} }, 2482) }
+emit_vpaddsb_xmm_xmm_xmm            :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: XMM, src2: XMM) { append_elem(instructions, inst_vpaddsb_xmm_xmm_xmm(dst, src, src2)) }
+emit_vpaddsb_xmm_xmm_m128           :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: XMM, src2: Mem128) { append_elem(instructions, inst_vpaddsb_xmm_xmm_m128(dst, src, src2)) }
+emit_vpaddsb_ymm_ymm_ymm            :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: YMM, src2: YMM) { append_elem(instructions, inst_vpaddsb_ymm_ymm_ymm(dst, src, src2)) }
+emit_vpaddsb_ymm_ymm_m256           :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: YMM, src2: Mem256) { append_elem(instructions, inst_vpaddsb_ymm_ymm_m256(dst, src, src2)) }
+inst_vpaddsw_xmm_xmm_xmm            :: #force_inline proc "contextless" (dst: XMM, src: XMM, src2: XMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPADDSW, operand_count = 3, ops = {op_xmm(dst), op_xmm(src), op_xmm(src2), {}} }, 2483) }
+inst_vpaddsw_xmm_xmm_m128           :: #force_inline proc "contextless" (dst: XMM, src: XMM, src2: Mem128) -> Instruction { return with_hint(Instruction{ mnemonic = .VPADDSW, operand_count = 3, ops = {op_xmm(dst), op_xmm(src), op_mem(src2.mem, 16), {}} }, 2483) }
+inst_vpaddsw_ymm_ymm_ymm            :: #force_inline proc "contextless" (dst: YMM, src: YMM, src2: YMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPADDSW, operand_count = 3, ops = {op_ymm(dst), op_ymm(src), op_ymm(src2), {}} }, 2484) }
+inst_vpaddsw_ymm_ymm_m256           :: #force_inline proc "contextless" (dst: YMM, src: YMM, src2: Mem256) -> Instruction { return with_hint(Instruction{ mnemonic = .VPADDSW, operand_count = 3, ops = {op_ymm(dst), op_ymm(src), op_mem(src2.mem, 32), {}} }, 2484) }
+emit_vpaddsw_xmm_xmm_xmm            :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: XMM, src2: XMM) { append_elem(instructions, inst_vpaddsw_xmm_xmm_xmm(dst, src, src2)) }
+emit_vpaddsw_xmm_xmm_m128           :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: XMM, src2: Mem128) { append_elem(instructions, inst_vpaddsw_xmm_xmm_m128(dst, src, src2)) }
+emit_vpaddsw_ymm_ymm_ymm            :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: YMM, src2: YMM) { append_elem(instructions, inst_vpaddsw_ymm_ymm_ymm(dst, src, src2)) }
+emit_vpaddsw_ymm_ymm_m256           :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: YMM, src2: Mem256) { append_elem(instructions, inst_vpaddsw_ymm_ymm_m256(dst, src, src2)) }
+inst_vpaddusb_xmm_xmm_xmm           :: #force_inline proc "contextless" (dst: XMM, src: XMM, src2: XMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPADDUSB, operand_count = 3, ops = {op_xmm(dst), op_xmm(src), op_xmm(src2), {}} }, 2485) }
+inst_vpaddusb_xmm_xmm_m128          :: #force_inline proc "contextless" (dst: XMM, src: XMM, src2: Mem128) -> Instruction { return with_hint(Instruction{ mnemonic = .VPADDUSB, operand_count = 3, ops = {op_xmm(dst), op_xmm(src), op_mem(src2.mem, 16), {}} }, 2485) }
+inst_vpaddusb_ymm_ymm_ymm           :: #force_inline proc "contextless" (dst: YMM, src: YMM, src2: YMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPADDUSB, operand_count = 3, ops = {op_ymm(dst), op_ymm(src), op_ymm(src2), {}} }, 2486) }
+inst_vpaddusb_ymm_ymm_m256          :: #force_inline proc "contextless" (dst: YMM, src: YMM, src2: Mem256) -> Instruction { return with_hint(Instruction{ mnemonic = .VPADDUSB, operand_count = 3, ops = {op_ymm(dst), op_ymm(src), op_mem(src2.mem, 32), {}} }, 2486) }
+emit_vpaddusb_xmm_xmm_xmm           :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: XMM, src2: XMM) { append_elem(instructions, inst_vpaddusb_xmm_xmm_xmm(dst, src, src2)) }
+emit_vpaddusb_xmm_xmm_m128          :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: XMM, src2: Mem128) { append_elem(instructions, inst_vpaddusb_xmm_xmm_m128(dst, src, src2)) }
+emit_vpaddusb_ymm_ymm_ymm           :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: YMM, src2: YMM) { append_elem(instructions, inst_vpaddusb_ymm_ymm_ymm(dst, src, src2)) }
+emit_vpaddusb_ymm_ymm_m256          :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: YMM, src2: Mem256) { append_elem(instructions, inst_vpaddusb_ymm_ymm_m256(dst, src, src2)) }
+inst_vpaddusw_xmm_xmm_xmm           :: #force_inline proc "contextless" (dst: XMM, src: XMM, src2: XMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPADDUSW, operand_count = 3, ops = {op_xmm(dst), op_xmm(src), op_xmm(src2), {}} }, 2487) }
+inst_vpaddusw_xmm_xmm_m128          :: #force_inline proc "contextless" (dst: XMM, src: XMM, src2: Mem128) -> Instruction { return with_hint(Instruction{ mnemonic = .VPADDUSW, operand_count = 3, ops = {op_xmm(dst), op_xmm(src), op_mem(src2.mem, 16), {}} }, 2487) }
+inst_vpaddusw_ymm_ymm_ymm           :: #force_inline proc "contextless" (dst: YMM, src: YMM, src2: YMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPADDUSW, operand_count = 3, ops = {op_ymm(dst), op_ymm(src), op_ymm(src2), {}} }, 2488) }
+inst_vpaddusw_ymm_ymm_m256          :: #force_inline proc "contextless" (dst: YMM, src: YMM, src2: Mem256) -> Instruction { return with_hint(Instruction{ mnemonic = .VPADDUSW, operand_count = 3, ops = {op_ymm(dst), op_ymm(src), op_mem(src2.mem, 32), {}} }, 2488) }
+emit_vpaddusw_xmm_xmm_xmm           :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: XMM, src2: XMM) { append_elem(instructions, inst_vpaddusw_xmm_xmm_xmm(dst, src, src2)) }
+emit_vpaddusw_xmm_xmm_m128          :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: XMM, src2: Mem128) { append_elem(instructions, inst_vpaddusw_xmm_xmm_m128(dst, src, src2)) }
+emit_vpaddusw_ymm_ymm_ymm           :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: YMM, src2: YMM) { append_elem(instructions, inst_vpaddusw_ymm_ymm_ymm(dst, src, src2)) }
+emit_vpaddusw_ymm_ymm_m256          :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: YMM, src2: Mem256) { append_elem(instructions, inst_vpaddusw_ymm_ymm_m256(dst, src, src2)) }
+inst_vpsubsb_xmm_xmm_xmm            :: #force_inline proc "contextless" (dst: XMM, src: XMM, src2: XMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPSUBSB, operand_count = 3, ops = {op_xmm(dst), op_xmm(src), op_xmm(src2), {}} }, 2489) }
+inst_vpsubsb_xmm_xmm_m128           :: #force_inline proc "contextless" (dst: XMM, src: XMM, src2: Mem128) -> Instruction { return with_hint(Instruction{ mnemonic = .VPSUBSB, operand_count = 3, ops = {op_xmm(dst), op_xmm(src), op_mem(src2.mem, 16), {}} }, 2489) }
+inst_vpsubsb_ymm_ymm_ymm            :: #force_inline proc "contextless" (dst: YMM, src: YMM, src2: YMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPSUBSB, operand_count = 3, ops = {op_ymm(dst), op_ymm(src), op_ymm(src2), {}} }, 2490) }
+inst_vpsubsb_ymm_ymm_m256           :: #force_inline proc "contextless" (dst: YMM, src: YMM, src2: Mem256) -> Instruction { return with_hint(Instruction{ mnemonic = .VPSUBSB, operand_count = 3, ops = {op_ymm(dst), op_ymm(src), op_mem(src2.mem, 32), {}} }, 2490) }
+emit_vpsubsb_xmm_xmm_xmm            :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: XMM, src2: XMM) { append_elem(instructions, inst_vpsubsb_xmm_xmm_xmm(dst, src, src2)) }
+emit_vpsubsb_xmm_xmm_m128           :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: XMM, src2: Mem128) { append_elem(instructions, inst_vpsubsb_xmm_xmm_m128(dst, src, src2)) }
+emit_vpsubsb_ymm_ymm_ymm            :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: YMM, src2: YMM) { append_elem(instructions, inst_vpsubsb_ymm_ymm_ymm(dst, src, src2)) }
+emit_vpsubsb_ymm_ymm_m256           :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: YMM, src2: Mem256) { append_elem(instructions, inst_vpsubsb_ymm_ymm_m256(dst, src, src2)) }
+inst_vpsubsw_xmm_xmm_xmm            :: #force_inline proc "contextless" (dst: XMM, src: XMM, src2: XMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPSUBSW, operand_count = 3, ops = {op_xmm(dst), op_xmm(src), op_xmm(src2), {}} }, 2491) }
+inst_vpsubsw_xmm_xmm_m128           :: #force_inline proc "contextless" (dst: XMM, src: XMM, src2: Mem128) -> Instruction { return with_hint(Instruction{ mnemonic = .VPSUBSW, operand_count = 3, ops = {op_xmm(dst), op_xmm(src), op_mem(src2.mem, 16), {}} }, 2491) }
+inst_vpsubsw_ymm_ymm_ymm            :: #force_inline proc "contextless" (dst: YMM, src: YMM, src2: YMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPSUBSW, operand_count = 3, ops = {op_ymm(dst), op_ymm(src), op_ymm(src2), {}} }, 2492) }
+inst_vpsubsw_ymm_ymm_m256           :: #force_inline proc "contextless" (dst: YMM, src: YMM, src2: Mem256) -> Instruction { return with_hint(Instruction{ mnemonic = .VPSUBSW, operand_count = 3, ops = {op_ymm(dst), op_ymm(src), op_mem(src2.mem, 32), {}} }, 2492) }
+emit_vpsubsw_xmm_xmm_xmm            :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: XMM, src2: XMM) { append_elem(instructions, inst_vpsubsw_xmm_xmm_xmm(dst, src, src2)) }
+emit_vpsubsw_xmm_xmm_m128           :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: XMM, src2: Mem128) { append_elem(instructions, inst_vpsubsw_xmm_xmm_m128(dst, src, src2)) }
+emit_vpsubsw_ymm_ymm_ymm            :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: YMM, src2: YMM) { append_elem(instructions, inst_vpsubsw_ymm_ymm_ymm(dst, src, src2)) }
+emit_vpsubsw_ymm_ymm_m256           :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: YMM, src2: Mem256) { append_elem(instructions, inst_vpsubsw_ymm_ymm_m256(dst, src, src2)) }
+inst_vpsubusb_xmm_xmm_xmm           :: #force_inline proc "contextless" (dst: XMM, src: XMM, src2: XMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPSUBUSB, operand_count = 3, ops = {op_xmm(dst), op_xmm(src), op_xmm(src2), {}} }, 2493) }
+inst_vpsubusb_xmm_xmm_m128          :: #force_inline proc "contextless" (dst: XMM, src: XMM, src2: Mem128) -> Instruction { return with_hint(Instruction{ mnemonic = .VPSUBUSB, operand_count = 3, ops = {op_xmm(dst), op_xmm(src), op_mem(src2.mem, 16), {}} }, 2493) }
+inst_vpsubusb_ymm_ymm_ymm           :: #force_inline proc "contextless" (dst: YMM, src: YMM, src2: YMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPSUBUSB, operand_count = 3, ops = {op_ymm(dst), op_ymm(src), op_ymm(src2), {}} }, 2494) }
+inst_vpsubusb_ymm_ymm_m256          :: #force_inline proc "contextless" (dst: YMM, src: YMM, src2: Mem256) -> Instruction { return with_hint(Instruction{ mnemonic = .VPSUBUSB, operand_count = 3, ops = {op_ymm(dst), op_ymm(src), op_mem(src2.mem, 32), {}} }, 2494) }
+emit_vpsubusb_xmm_xmm_xmm           :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: XMM, src2: XMM) { append_elem(instructions, inst_vpsubusb_xmm_xmm_xmm(dst, src, src2)) }
+emit_vpsubusb_xmm_xmm_m128          :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: XMM, src2: Mem128) { append_elem(instructions, inst_vpsubusb_xmm_xmm_m128(dst, src, src2)) }
+emit_vpsubusb_ymm_ymm_ymm           :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: YMM, src2: YMM) { append_elem(instructions, inst_vpsubusb_ymm_ymm_ymm(dst, src, src2)) }
+emit_vpsubusb_ymm_ymm_m256          :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: YMM, src2: Mem256) { append_elem(instructions, inst_vpsubusb_ymm_ymm_m256(dst, src, src2)) }
+inst_vpsubusw_xmm_xmm_xmm           :: #force_inline proc "contextless" (dst: XMM, src: XMM, src2: XMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPSUBUSW, operand_count = 3, ops = {op_xmm(dst), op_xmm(src), op_xmm(src2), {}} }, 2495) }
+inst_vpsubusw_xmm_xmm_m128          :: #force_inline proc "contextless" (dst: XMM, src: XMM, src2: Mem128) -> Instruction { return with_hint(Instruction{ mnemonic = .VPSUBUSW, operand_count = 3, ops = {op_xmm(dst), op_xmm(src), op_mem(src2.mem, 16), {}} }, 2495) }
+inst_vpsubusw_ymm_ymm_ymm           :: #force_inline proc "contextless" (dst: YMM, src: YMM, src2: YMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPSUBUSW, operand_count = 3, ops = {op_ymm(dst), op_ymm(src), op_ymm(src2), {}} }, 2496) }
+inst_vpsubusw_ymm_ymm_m256          :: #force_inline proc "contextless" (dst: YMM, src: YMM, src2: Mem256) -> Instruction { return with_hint(Instruction{ mnemonic = .VPSUBUSW, operand_count = 3, ops = {op_ymm(dst), op_ymm(src), op_mem(src2.mem, 32), {}} }, 2496) }
+emit_vpsubusw_xmm_xmm_xmm           :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: XMM, src2: XMM) { append_elem(instructions, inst_vpsubusw_xmm_xmm_xmm(dst, src, src2)) }
+emit_vpsubusw_xmm_xmm_m128          :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: XMM, src2: Mem128) { append_elem(instructions, inst_vpsubusw_xmm_xmm_m128(dst, src, src2)) }
+emit_vpsubusw_ymm_ymm_ymm           :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: YMM, src2: YMM) { append_elem(instructions, inst_vpsubusw_ymm_ymm_ymm(dst, src, src2)) }
+emit_vpsubusw_ymm_ymm_m256          :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: YMM, src2: Mem256) { append_elem(instructions, inst_vpsubusw_ymm_ymm_m256(dst, src, src2)) }
+inst_vpavgb_xmm_xmm_xmm             :: #force_inline proc "contextless" (dst: XMM, src: XMM, src2: XMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPAVGB, operand_count = 3, ops = {op_xmm(dst), op_xmm(src), op_xmm(src2), {}} }, 2497) }
+inst_vpavgb_xmm_xmm_m128            :: #force_inline proc "contextless" (dst: XMM, src: XMM, src2: Mem128) -> Instruction { return with_hint(Instruction{ mnemonic = .VPAVGB, operand_count = 3, ops = {op_xmm(dst), op_xmm(src), op_mem(src2.mem, 16), {}} }, 2497) }
+inst_vpavgb_ymm_ymm_ymm             :: #force_inline proc "contextless" (dst: YMM, src: YMM, src2: YMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPAVGB, operand_count = 3, ops = {op_ymm(dst), op_ymm(src), op_ymm(src2), {}} }, 2498) }
+inst_vpavgb_ymm_ymm_m256            :: #force_inline proc "contextless" (dst: YMM, src: YMM, src2: Mem256) -> Instruction { return with_hint(Instruction{ mnemonic = .VPAVGB, operand_count = 3, ops = {op_ymm(dst), op_ymm(src), op_mem(src2.mem, 32), {}} }, 2498) }
+emit_vpavgb_xmm_xmm_xmm             :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: XMM, src2: XMM) { append_elem(instructions, inst_vpavgb_xmm_xmm_xmm(dst, src, src2)) }
+emit_vpavgb_xmm_xmm_m128            :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: XMM, src2: Mem128) { append_elem(instructions, inst_vpavgb_xmm_xmm_m128(dst, src, src2)) }
+emit_vpavgb_ymm_ymm_ymm             :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: YMM, src2: YMM) { append_elem(instructions, inst_vpavgb_ymm_ymm_ymm(dst, src, src2)) }
+emit_vpavgb_ymm_ymm_m256            :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: YMM, src2: Mem256) { append_elem(instructions, inst_vpavgb_ymm_ymm_m256(dst, src, src2)) }
+inst_vpavgw_xmm_xmm_xmm             :: #force_inline proc "contextless" (dst: XMM, src: XMM, src2: XMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPAVGW, operand_count = 3, ops = {op_xmm(dst), op_xmm(src), op_xmm(src2), {}} }, 2499) }
+inst_vpavgw_xmm_xmm_m128            :: #force_inline proc "contextless" (dst: XMM, src: XMM, src2: Mem128) -> Instruction { return with_hint(Instruction{ mnemonic = .VPAVGW, operand_count = 3, ops = {op_xmm(dst), op_xmm(src), op_mem(src2.mem, 16), {}} }, 2499) }
+inst_vpavgw_ymm_ymm_ymm             :: #force_inline proc "contextless" (dst: YMM, src: YMM, src2: YMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPAVGW, operand_count = 3, ops = {op_ymm(dst), op_ymm(src), op_ymm(src2), {}} }, 2500) }
+inst_vpavgw_ymm_ymm_m256            :: #force_inline proc "contextless" (dst: YMM, src: YMM, src2: Mem256) -> Instruction { return with_hint(Instruction{ mnemonic = .VPAVGW, operand_count = 3, ops = {op_ymm(dst), op_ymm(src), op_mem(src2.mem, 32), {}} }, 2500) }
+emit_vpavgw_xmm_xmm_xmm             :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: XMM, src2: XMM) { append_elem(instructions, inst_vpavgw_xmm_xmm_xmm(dst, src, src2)) }
+emit_vpavgw_xmm_xmm_m128            :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: XMM, src2: Mem128) { append_elem(instructions, inst_vpavgw_xmm_xmm_m128(dst, src, src2)) }
+emit_vpavgw_ymm_ymm_ymm             :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: YMM, src2: YMM) { append_elem(instructions, inst_vpavgw_ymm_ymm_ymm(dst, src, src2)) }
+emit_vpavgw_ymm_ymm_m256            :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: YMM, src2: Mem256) { append_elem(instructions, inst_vpavgw_ymm_ymm_m256(dst, src, src2)) }
+inst_vpminsw_xmm_xmm_xmm            :: #force_inline proc "contextless" (dst: XMM, src: XMM, src2: XMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPMINSW, operand_count = 3, ops = {op_xmm(dst), op_xmm(src), op_xmm(src2), {}} }, 2501) }
+inst_vpminsw_xmm_xmm_m128           :: #force_inline proc "contextless" (dst: XMM, src: XMM, src2: Mem128) -> Instruction { return with_hint(Instruction{ mnemonic = .VPMINSW, operand_count = 3, ops = {op_xmm(dst), op_xmm(src), op_mem(src2.mem, 16), {}} }, 2501) }
+inst_vpminsw_ymm_ymm_ymm            :: #force_inline proc "contextless" (dst: YMM, src: YMM, src2: YMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPMINSW, operand_count = 3, ops = {op_ymm(dst), op_ymm(src), op_ymm(src2), {}} }, 2502) }
+inst_vpminsw_ymm_ymm_m256           :: #force_inline proc "contextless" (dst: YMM, src: YMM, src2: Mem256) -> Instruction { return with_hint(Instruction{ mnemonic = .VPMINSW, operand_count = 3, ops = {op_ymm(dst), op_ymm(src), op_mem(src2.mem, 32), {}} }, 2502) }
+emit_vpminsw_xmm_xmm_xmm            :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: XMM, src2: XMM) { append_elem(instructions, inst_vpminsw_xmm_xmm_xmm(dst, src, src2)) }
+emit_vpminsw_xmm_xmm_m128           :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: XMM, src2: Mem128) { append_elem(instructions, inst_vpminsw_xmm_xmm_m128(dst, src, src2)) }
+emit_vpminsw_ymm_ymm_ymm            :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: YMM, src2: YMM) { append_elem(instructions, inst_vpminsw_ymm_ymm_ymm(dst, src, src2)) }
+emit_vpminsw_ymm_ymm_m256           :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: YMM, src2: Mem256) { append_elem(instructions, inst_vpminsw_ymm_ymm_m256(dst, src, src2)) }
+inst_vpminub_xmm_xmm_xmm            :: #force_inline proc "contextless" (dst: XMM, src: XMM, src2: XMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPMINUB, operand_count = 3, ops = {op_xmm(dst), op_xmm(src), op_xmm(src2), {}} }, 2503) }
+inst_vpminub_xmm_xmm_m128           :: #force_inline proc "contextless" (dst: XMM, src: XMM, src2: Mem128) -> Instruction { return with_hint(Instruction{ mnemonic = .VPMINUB, operand_count = 3, ops = {op_xmm(dst), op_xmm(src), op_mem(src2.mem, 16), {}} }, 2503) }
+inst_vpminub_ymm_ymm_ymm            :: #force_inline proc "contextless" (dst: YMM, src: YMM, src2: YMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPMINUB, operand_count = 3, ops = {op_ymm(dst), op_ymm(src), op_ymm(src2), {}} }, 2504) }
+inst_vpminub_ymm_ymm_m256           :: #force_inline proc "contextless" (dst: YMM, src: YMM, src2: Mem256) -> Instruction { return with_hint(Instruction{ mnemonic = .VPMINUB, operand_count = 3, ops = {op_ymm(dst), op_ymm(src), op_mem(src2.mem, 32), {}} }, 2504) }
+emit_vpminub_xmm_xmm_xmm            :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: XMM, src2: XMM) { append_elem(instructions, inst_vpminub_xmm_xmm_xmm(dst, src, src2)) }
+emit_vpminub_xmm_xmm_m128           :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: XMM, src2: Mem128) { append_elem(instructions, inst_vpminub_xmm_xmm_m128(dst, src, src2)) }
+emit_vpminub_ymm_ymm_ymm            :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: YMM, src2: YMM) { append_elem(instructions, inst_vpminub_ymm_ymm_ymm(dst, src, src2)) }
+emit_vpminub_ymm_ymm_m256           :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: YMM, src2: Mem256) { append_elem(instructions, inst_vpminub_ymm_ymm_m256(dst, src, src2)) }
+inst_vpmaxsw_xmm_xmm_xmm            :: #force_inline proc "contextless" (dst: XMM, src: XMM, src2: XMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPMAXSW, operand_count = 3, ops = {op_xmm(dst), op_xmm(src), op_xmm(src2), {}} }, 2505) }
+inst_vpmaxsw_xmm_xmm_m128           :: #force_inline proc "contextless" (dst: XMM, src: XMM, src2: Mem128) -> Instruction { return with_hint(Instruction{ mnemonic = .VPMAXSW, operand_count = 3, ops = {op_xmm(dst), op_xmm(src), op_mem(src2.mem, 16), {}} }, 2505) }
+inst_vpmaxsw_ymm_ymm_ymm            :: #force_inline proc "contextless" (dst: YMM, src: YMM, src2: YMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPMAXSW, operand_count = 3, ops = {op_ymm(dst), op_ymm(src), op_ymm(src2), {}} }, 2506) }
+inst_vpmaxsw_ymm_ymm_m256           :: #force_inline proc "contextless" (dst: YMM, src: YMM, src2: Mem256) -> Instruction { return with_hint(Instruction{ mnemonic = .VPMAXSW, operand_count = 3, ops = {op_ymm(dst), op_ymm(src), op_mem(src2.mem, 32), {}} }, 2506) }
+emit_vpmaxsw_xmm_xmm_xmm            :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: XMM, src2: XMM) { append_elem(instructions, inst_vpmaxsw_xmm_xmm_xmm(dst, src, src2)) }
+emit_vpmaxsw_xmm_xmm_m128           :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: XMM, src2: Mem128) { append_elem(instructions, inst_vpmaxsw_xmm_xmm_m128(dst, src, src2)) }
+emit_vpmaxsw_ymm_ymm_ymm            :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: YMM, src2: YMM) { append_elem(instructions, inst_vpmaxsw_ymm_ymm_ymm(dst, src, src2)) }
+emit_vpmaxsw_ymm_ymm_m256           :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: YMM, src2: Mem256) { append_elem(instructions, inst_vpmaxsw_ymm_ymm_m256(dst, src, src2)) }
+inst_vpmaxub_xmm_xmm_xmm            :: #force_inline proc "contextless" (dst: XMM, src: XMM, src2: XMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPMAXUB, operand_count = 3, ops = {op_xmm(dst), op_xmm(src), op_xmm(src2), {}} }, 2507) }
+inst_vpmaxub_xmm_xmm_m128           :: #force_inline proc "contextless" (dst: XMM, src: XMM, src2: Mem128) -> Instruction { return with_hint(Instruction{ mnemonic = .VPMAXUB, operand_count = 3, ops = {op_xmm(dst), op_xmm(src), op_mem(src2.mem, 16), {}} }, 2507) }
+inst_vpmaxub_ymm_ymm_ymm            :: #force_inline proc "contextless" (dst: YMM, src: YMM, src2: YMM) -> Instruction { return with_hint(Instruction{ mnemonic = .VPMAXUB, operand_count = 3, ops = {op_ymm(dst), op_ymm(src), op_ymm(src2), {}} }, 2508) }
+inst_vpmaxub_ymm_ymm_m256           :: #force_inline proc "contextless" (dst: YMM, src: YMM, src2: Mem256) -> Instruction { return with_hint(Instruction{ mnemonic = .VPMAXUB, operand_count = 3, ops = {op_ymm(dst), op_ymm(src), op_mem(src2.mem, 32), {}} }, 2508) }
+emit_vpmaxub_xmm_xmm_xmm            :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: XMM, src2: XMM) { append_elem(instructions, inst_vpmaxub_xmm_xmm_xmm(dst, src, src2)) }
+emit_vpmaxub_xmm_xmm_m128           :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: XMM, src2: Mem128) { append_elem(instructions, inst_vpmaxub_xmm_xmm_m128(dst, src, src2)) }
+emit_vpmaxub_ymm_ymm_ymm            :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: YMM, src2: YMM) { append_elem(instructions, inst_vpmaxub_ymm_ymm_ymm(dst, src, src2)) }
+emit_vpmaxub_ymm_ymm_m256           :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: YMM, src2: Mem256) { append_elem(instructions, inst_vpmaxub_ymm_ymm_m256(dst, src, src2)) }
+inst_vpsrldq_xmm_xmm_imm8           :: #force_inline proc "contextless" (dst: XMM, src: XMM, imm: i8) -> Instruction { return with_hint(Instruction{ mnemonic = .VPSRLDQ, operand_count = 3, ops = {op_xmm(dst), op_xmm(src), op_imm8(imm), {}} }, 2509) }
+inst_vpsrldq_ymm_ymm_imm8           :: #force_inline proc "contextless" (dst: YMM, src: YMM, imm: i8) -> Instruction { return with_hint(Instruction{ mnemonic = .VPSRLDQ, operand_count = 3, ops = {op_ymm(dst), op_ymm(src), op_imm8(imm), {}} }, 2510) }
+emit_vpsrldq_xmm_xmm_imm8           :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: XMM, imm: i8) { append_elem(instructions, inst_vpsrldq_xmm_xmm_imm8(dst, src, imm)) }
+emit_vpsrldq_ymm_ymm_imm8           :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: YMM, imm: i8) { append_elem(instructions, inst_vpsrldq_ymm_ymm_imm8(dst, src, imm)) }
+inst_vpslldq_xmm_xmm_imm8           :: #force_inline proc "contextless" (dst: XMM, src: XMM, imm: i8) -> Instruction { return with_hint(Instruction{ mnemonic = .VPSLLDQ, operand_count = 3, ops = {op_xmm(dst), op_xmm(src), op_imm8(imm), {}} }, 2511) }
+inst_vpslldq_ymm_ymm_imm8           :: #force_inline proc "contextless" (dst: YMM, src: YMM, imm: i8) -> Instruction { return with_hint(Instruction{ mnemonic = .VPSLLDQ, operand_count = 3, ops = {op_ymm(dst), op_ymm(src), op_imm8(imm), {}} }, 2512) }
+emit_vpslldq_xmm_xmm_imm8           :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: XMM, src: XMM, imm: i8) { append_elem(instructions, inst_vpslldq_xmm_xmm_imm8(dst, src, imm)) }
+emit_vpslldq_ymm_ymm_imm8           :: #force_inline proc(instructions: ^[dynamic]Instruction, dst: YMM, src: YMM, imm: i8) { append_elem(instructions, inst_vpslldq_ymm_ymm_imm8(dst, src, imm)) }
 
 // =============================================================================
 // Overload Groups
@@ -9240,8 +9364,8 @@ inst_vpmovsxbw                           :: proc{ inst_vpmovsxbw_xmm_xmm, inst_v
 emit_vpmovsxbw                           :: proc{ emit_vpmovsxbw_xmm_xmm, emit_vpmovsxbw_xmm_m64, emit_vpmovsxbw_ymm_xmm, emit_vpmovsxbw_ymm_m128 }
 inst_vpmovsxbd                           :: proc{ inst_vpmovsxbd_xmm_xmm, inst_vpmovsxbd_xmm_m32, inst_vpmovsxbd_ymm_xmm, inst_vpmovsxbd_ymm_m64 }
 emit_vpmovsxbd                           :: proc{ emit_vpmovsxbd_xmm_xmm, emit_vpmovsxbd_xmm_m32, emit_vpmovsxbd_ymm_xmm, emit_vpmovsxbd_ymm_m64 }
-inst_vpmovsxbq                           :: proc{ inst_vpmovsxbq_xmm_xmm, inst_vpmovsxbq_ymm_xmm, inst_vpmovsxbq_ymm_m32 }
-emit_vpmovsxbq                           :: proc{ emit_vpmovsxbq_xmm_xmm, emit_vpmovsxbq_ymm_xmm, emit_vpmovsxbq_ymm_m32 }
+inst_vpmovsxbq                           :: proc{ inst_vpmovsxbq_xmm_xmm, inst_vpmovsxbq_xmm_m16, inst_vpmovsxbq_ymm_xmm, inst_vpmovsxbq_ymm_m32 }
+emit_vpmovsxbq                           :: proc{ emit_vpmovsxbq_xmm_xmm, emit_vpmovsxbq_xmm_m16, emit_vpmovsxbq_ymm_xmm, emit_vpmovsxbq_ymm_m32 }
 inst_vpmovsxwd                           :: proc{ inst_vpmovsxwd_xmm_xmm, inst_vpmovsxwd_xmm_m64, inst_vpmovsxwd_ymm_xmm, inst_vpmovsxwd_ymm_m128 }
 emit_vpmovsxwd                           :: proc{ emit_vpmovsxwd_xmm_xmm, emit_vpmovsxwd_xmm_m64, emit_vpmovsxwd_ymm_xmm, emit_vpmovsxwd_ymm_m128 }
 inst_vpmovsxwq                           :: proc{ inst_vpmovsxwq_xmm_xmm, inst_vpmovsxwq_xmm_m32, inst_vpmovsxwq_ymm_xmm, inst_vpmovsxwq_ymm_m64 }
@@ -9252,8 +9376,8 @@ inst_vpmovzxbw                           :: proc{ inst_vpmovzxbw_xmm_xmm, inst_v
 emit_vpmovzxbw                           :: proc{ emit_vpmovzxbw_xmm_xmm, emit_vpmovzxbw_xmm_m64, emit_vpmovzxbw_ymm_xmm, emit_vpmovzxbw_ymm_m128 }
 inst_vpmovzxbd                           :: proc{ inst_vpmovzxbd_xmm_xmm, inst_vpmovzxbd_xmm_m32, inst_vpmovzxbd_ymm_xmm, inst_vpmovzxbd_ymm_m64 }
 emit_vpmovzxbd                           :: proc{ emit_vpmovzxbd_xmm_xmm, emit_vpmovzxbd_xmm_m32, emit_vpmovzxbd_ymm_xmm, emit_vpmovzxbd_ymm_m64 }
-inst_vpmovzxbq                           :: proc{ inst_vpmovzxbq_xmm_xmm, inst_vpmovzxbq_ymm_xmm, inst_vpmovzxbq_ymm_m32 }
-emit_vpmovzxbq                           :: proc{ emit_vpmovzxbq_xmm_xmm, emit_vpmovzxbq_ymm_xmm, emit_vpmovzxbq_ymm_m32 }
+inst_vpmovzxbq                           :: proc{ inst_vpmovzxbq_xmm_xmm, inst_vpmovzxbq_xmm_m16, inst_vpmovzxbq_ymm_xmm, inst_vpmovzxbq_ymm_m32 }
+emit_vpmovzxbq                           :: proc{ emit_vpmovzxbq_xmm_xmm, emit_vpmovzxbq_xmm_m16, emit_vpmovzxbq_ymm_xmm, emit_vpmovzxbq_ymm_m32 }
 inst_vpmovzxwd                           :: proc{ inst_vpmovzxwd_xmm_xmm, inst_vpmovzxwd_xmm_m64, inst_vpmovzxwd_ymm_xmm, inst_vpmovzxwd_ymm_m128 }
 emit_vpmovzxwd                           :: proc{ emit_vpmovzxwd_xmm_xmm, emit_vpmovzxwd_xmm_m64, emit_vpmovzxwd_ymm_xmm, emit_vpmovzxwd_ymm_m128 }
 inst_vpmovzxwq                           :: proc{ inst_vpmovzxwq_xmm_xmm, inst_vpmovzxwq_xmm_m32, inst_vpmovzxwq_ymm_xmm, inst_vpmovzxwq_ymm_m64 }
@@ -10340,6 +10464,38 @@ inst_rdpru                               :: inst_rdpru_none
 emit_rdpru                               :: emit_rdpru_none
 inst_mcommit                             :: inst_mcommit_none
 emit_mcommit                             :: emit_mcommit_none
+inst_vpaddsb                             :: proc{ inst_vpaddsb_xmm_xmm_xmm, inst_vpaddsb_xmm_xmm_m128, inst_vpaddsb_ymm_ymm_ymm, inst_vpaddsb_ymm_ymm_m256 }
+emit_vpaddsb                             :: proc{ emit_vpaddsb_xmm_xmm_xmm, emit_vpaddsb_xmm_xmm_m128, emit_vpaddsb_ymm_ymm_ymm, emit_vpaddsb_ymm_ymm_m256 }
+inst_vpaddsw                             :: proc{ inst_vpaddsw_xmm_xmm_xmm, inst_vpaddsw_xmm_xmm_m128, inst_vpaddsw_ymm_ymm_ymm, inst_vpaddsw_ymm_ymm_m256 }
+emit_vpaddsw                             :: proc{ emit_vpaddsw_xmm_xmm_xmm, emit_vpaddsw_xmm_xmm_m128, emit_vpaddsw_ymm_ymm_ymm, emit_vpaddsw_ymm_ymm_m256 }
+inst_vpaddusb                            :: proc{ inst_vpaddusb_xmm_xmm_xmm, inst_vpaddusb_xmm_xmm_m128, inst_vpaddusb_ymm_ymm_ymm, inst_vpaddusb_ymm_ymm_m256 }
+emit_vpaddusb                            :: proc{ emit_vpaddusb_xmm_xmm_xmm, emit_vpaddusb_xmm_xmm_m128, emit_vpaddusb_ymm_ymm_ymm, emit_vpaddusb_ymm_ymm_m256 }
+inst_vpaddusw                            :: proc{ inst_vpaddusw_xmm_xmm_xmm, inst_vpaddusw_xmm_xmm_m128, inst_vpaddusw_ymm_ymm_ymm, inst_vpaddusw_ymm_ymm_m256 }
+emit_vpaddusw                            :: proc{ emit_vpaddusw_xmm_xmm_xmm, emit_vpaddusw_xmm_xmm_m128, emit_vpaddusw_ymm_ymm_ymm, emit_vpaddusw_ymm_ymm_m256 }
+inst_vpsubsb                             :: proc{ inst_vpsubsb_xmm_xmm_xmm, inst_vpsubsb_xmm_xmm_m128, inst_vpsubsb_ymm_ymm_ymm, inst_vpsubsb_ymm_ymm_m256 }
+emit_vpsubsb                             :: proc{ emit_vpsubsb_xmm_xmm_xmm, emit_vpsubsb_xmm_xmm_m128, emit_vpsubsb_ymm_ymm_ymm, emit_vpsubsb_ymm_ymm_m256 }
+inst_vpsubsw                             :: proc{ inst_vpsubsw_xmm_xmm_xmm, inst_vpsubsw_xmm_xmm_m128, inst_vpsubsw_ymm_ymm_ymm, inst_vpsubsw_ymm_ymm_m256 }
+emit_vpsubsw                             :: proc{ emit_vpsubsw_xmm_xmm_xmm, emit_vpsubsw_xmm_xmm_m128, emit_vpsubsw_ymm_ymm_ymm, emit_vpsubsw_ymm_ymm_m256 }
+inst_vpsubusb                            :: proc{ inst_vpsubusb_xmm_xmm_xmm, inst_vpsubusb_xmm_xmm_m128, inst_vpsubusb_ymm_ymm_ymm, inst_vpsubusb_ymm_ymm_m256 }
+emit_vpsubusb                            :: proc{ emit_vpsubusb_xmm_xmm_xmm, emit_vpsubusb_xmm_xmm_m128, emit_vpsubusb_ymm_ymm_ymm, emit_vpsubusb_ymm_ymm_m256 }
+inst_vpsubusw                            :: proc{ inst_vpsubusw_xmm_xmm_xmm, inst_vpsubusw_xmm_xmm_m128, inst_vpsubusw_ymm_ymm_ymm, inst_vpsubusw_ymm_ymm_m256 }
+emit_vpsubusw                            :: proc{ emit_vpsubusw_xmm_xmm_xmm, emit_vpsubusw_xmm_xmm_m128, emit_vpsubusw_ymm_ymm_ymm, emit_vpsubusw_ymm_ymm_m256 }
+inst_vpavgb                              :: proc{ inst_vpavgb_xmm_xmm_xmm, inst_vpavgb_xmm_xmm_m128, inst_vpavgb_ymm_ymm_ymm, inst_vpavgb_ymm_ymm_m256 }
+emit_vpavgb                              :: proc{ emit_vpavgb_xmm_xmm_xmm, emit_vpavgb_xmm_xmm_m128, emit_vpavgb_ymm_ymm_ymm, emit_vpavgb_ymm_ymm_m256 }
+inst_vpavgw                              :: proc{ inst_vpavgw_xmm_xmm_xmm, inst_vpavgw_xmm_xmm_m128, inst_vpavgw_ymm_ymm_ymm, inst_vpavgw_ymm_ymm_m256 }
+emit_vpavgw                              :: proc{ emit_vpavgw_xmm_xmm_xmm, emit_vpavgw_xmm_xmm_m128, emit_vpavgw_ymm_ymm_ymm, emit_vpavgw_ymm_ymm_m256 }
+inst_vpminsw                             :: proc{ inst_vpminsw_xmm_xmm_xmm, inst_vpminsw_xmm_xmm_m128, inst_vpminsw_ymm_ymm_ymm, inst_vpminsw_ymm_ymm_m256 }
+emit_vpminsw                             :: proc{ emit_vpminsw_xmm_xmm_xmm, emit_vpminsw_xmm_xmm_m128, emit_vpminsw_ymm_ymm_ymm, emit_vpminsw_ymm_ymm_m256 }
+inst_vpminub                             :: proc{ inst_vpminub_xmm_xmm_xmm, inst_vpminub_xmm_xmm_m128, inst_vpminub_ymm_ymm_ymm, inst_vpminub_ymm_ymm_m256 }
+emit_vpminub                             :: proc{ emit_vpminub_xmm_xmm_xmm, emit_vpminub_xmm_xmm_m128, emit_vpminub_ymm_ymm_ymm, emit_vpminub_ymm_ymm_m256 }
+inst_vpmaxsw                             :: proc{ inst_vpmaxsw_xmm_xmm_xmm, inst_vpmaxsw_xmm_xmm_m128, inst_vpmaxsw_ymm_ymm_ymm, inst_vpmaxsw_ymm_ymm_m256 }
+emit_vpmaxsw                             :: proc{ emit_vpmaxsw_xmm_xmm_xmm, emit_vpmaxsw_xmm_xmm_m128, emit_vpmaxsw_ymm_ymm_ymm, emit_vpmaxsw_ymm_ymm_m256 }
+inst_vpmaxub                             :: proc{ inst_vpmaxub_xmm_xmm_xmm, inst_vpmaxub_xmm_xmm_m128, inst_vpmaxub_ymm_ymm_ymm, inst_vpmaxub_ymm_ymm_m256 }
+emit_vpmaxub                             :: proc{ emit_vpmaxub_xmm_xmm_xmm, emit_vpmaxub_xmm_xmm_m128, emit_vpmaxub_ymm_ymm_ymm, emit_vpmaxub_ymm_ymm_m256 }
+inst_vpsrldq                             :: proc{ inst_vpsrldq_xmm_xmm_imm8, inst_vpsrldq_ymm_ymm_imm8 }
+emit_vpsrldq                             :: proc{ emit_vpsrldq_xmm_xmm_imm8, emit_vpsrldq_ymm_ymm_imm8 }
+inst_vpslldq                             :: proc{ inst_vpslldq_xmm_xmm_imm8, inst_vpslldq_ymm_ymm_imm8 }
+emit_vpslldq                             :: proc{ emit_vpslldq_xmm_xmm_imm8, emit_vpslldq_ymm_ymm_imm8 }
 
 // The ENCODE_RUNS layout these hints were generated against — see the note in the generator.
-BUILDER_TABLE_FINGERPRINT :: u64(0x0d50f58e8a92e578)
+BUILDER_TABLE_FINGERPRINT :: u64(0x70c7e421498df2b8)
