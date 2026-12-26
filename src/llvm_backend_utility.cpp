@@ -146,6 +146,28 @@ gb_internal void lb_emit_loop_back_edge(lbProcedure *p, lbBlock *header, lbLoopH
 	LLVMSetMetadata(br, lb_metadata_kind(p->module, str_lit("llvm.loop")), LLVMMetadataAsValue(ctx, id));
 }
 
+gb_internal void lb_emit_unaligned_zero_store(lbProcedure *p, LLVMValueRef dst, LLVMValueRef offset, LLVMTypeRef store_type, unsigned align) {
+	LLVMTypeRef i8_type = LLVMInt8TypeInContext(p->module->ctx);
+	LLVMValueRef store_ptr = dst;
+	if (offset != nullptr) {
+		store_ptr = LLVMBuildGEP2(p->builder, i8_type, dst, &offset, 1, "");
+	}
+	LLVMValueRef store = LLVMBuildStore(p->builder, LLVMConstNull(store_type), store_ptr);
+	LLVMSetAlignment(store, align);
+}
+
+gb_internal void lb_emit_zero_head_tail(lbProcedure *p, LLVMValueRef dst, LLVMValueRef byte_len, LLVMTypeRef int_type, LLVMTypeRef chunk_type, i64 chunk_bytes, unsigned align, i64 count=1) {
+	LLVMValueRef tail_base = LLVMBuildSub(p->builder, byte_len, LLVMConstInt(int_type, cast(unsigned long long)(chunk_bytes * count), false), "");
+	for (i64 i = 0; i < count; i++) {
+		LLVMValueRef head_off = (i == 0) ? nullptr : LLVMConstInt(int_type, cast(unsigned long long)(chunk_bytes * i), false);
+		lb_emit_unaligned_zero_store(p, dst, head_off, chunk_type, (i == 0) ? align : 1);
+	}
+	for (i64 i = 0; i < count; i++) {
+		LLVMValueRef tail_off = (i == 0) ? tail_base : LLVMBuildAdd(p->builder, tail_base, LLVMConstInt(int_type, cast(unsigned long long)(chunk_bytes * i), false), "");
+		lb_emit_unaligned_zero_store(p, dst, tail_off, chunk_type, 1);
+	}
+}
+
 gb_internal LLVMValueRef lb_mem_zero_ptr_internal(lbProcedure *p, LLVMValueRef ptr, usize len, unsigned alignment, bool is_volatile) {
 	return lb_mem_zero_ptr_internal(p, ptr, LLVMConstInt(lb_type(p->module, t_uint), len, false), alignment, is_volatile);
 }
@@ -182,6 +204,127 @@ gb_internal LLVMValueRef lb_mem_zero_ptr_internal(lbProcedure *p, LLVMValueRef p
 			offset += chunk;
 		}
 		return last;
+	}
+
+	if (!is_volatile && !LLVMIsConstant(len) && build_context.optimization_level >= OptimizationLevel_Speed && !p->is_startup && !is_arch_wasm() && lb_can_emit_at_curr_block(p)) {
+		LLVMContextRef ctx = p->module->ctx;
+		LLVMTypeRef ptr_type = lb_type(p->module, t_rawptr);
+		LLVMTypeRef int_type = lb_type(p->module, t_int);
+		LLVMTypeRef i8_type  = LLVMInt8TypeInContext(ctx);
+		LLVMTypeRef i16_type = LLVMInt16TypeInContext(ctx);
+		LLVMTypeRef i32_type = LLVMInt32TypeInContext(ctx);
+		LLVMTypeRef i64_type = LLVMInt64TypeInContext(ctx);
+		LLVMTypeRef v16_type = LLVMVectorType(i8_type, 16);
+
+		unsigned store_align = alignment > 0 ? alignment : 1;
+
+		LLVMValueRef dst = LLVMBuildPointerCast(p->builder, ptr, ptr_type, "");
+		LLVMValueRef byte_len = LLVMBuildIntCast2(p->builder, len, int_type, /*signed*/false, "");
+
+		lbBlock *b_small = lb_create_block(p, "mem_zero.small");
+		lbBlock *b_large = lb_create_block(p, "mem_zero.large");
+		lbBlock *b_done  = lb_create_block(p, "mem_zero.done");
+
+		LLVMValueRef is_small = LLVMBuildICmp(p->builder, LLVMIntULE, byte_len, LLVMConstInt(int_type, 128, false), "");
+		lb_emit_if(p, {is_small, t_llvm_bool}, b_small, b_large);
+
+		// Large path: len > 128
+		lb_start_block(p, b_large);
+		LLVMTypeRef types[2] = {ptr_type, int_type};
+		LLVMValueRef args[4] = {
+			dst,
+			LLVMConstInt(i8_type, 0, false),
+			byte_len,
+			LLVMConstInt(LLVMInt1TypeInContext(ctx), 0, false),
+		};
+		lb_call_intrinsic(p, "llvm.memset", args, gb_count_of(args), types, gb_count_of(types));
+		lb_emit_jump(p, b_done);
+
+		// Small path: 0 <= len <= 128
+		lb_start_block(p, b_small);
+		lbBlock *b_ge16 = lb_create_block(p, "mem_zero.ge16");
+		lbBlock *b_lt16 = lb_create_block(p, "mem_zero.lt16");
+		LLVMValueRef is_ge16 = LLVMBuildICmp(p->builder, LLVMIntUGE, byte_len, LLVMConstInt(int_type, 16, false), "");
+		lb_emit_if(p, {is_ge16, t_llvm_bool}, b_ge16, b_lt16);
+
+		// 16 <= len <= 128
+		lb_start_block(p, b_ge16);
+		lbBlock *b_ge64 = lb_create_block(p, "mem_zero.ge64");
+		lbBlock *b_lt64 = lb_create_block(p, "mem_zero.lt64");
+		LLVMValueRef is_ge64 = LLVMBuildICmp(p->builder, LLVMIntUGE, byte_len, LLVMConstInt(int_type, 64, false), "");
+		lb_emit_if(p, {is_ge64, t_llvm_bool}, b_ge64, b_lt64);
+
+		// 64 <= len <= 128: 4x16B head + 4x16B tail
+		lb_start_block(p, b_ge64);
+		lb_emit_zero_head_tail(p, dst, byte_len, int_type, v16_type, 16, store_align, 4);
+		lb_emit_jump(p, b_done);
+
+		// 16 <= len < 64
+		lb_start_block(p, b_lt64);
+		lbBlock *b_ge32  = lb_create_block(p, "mem_zero.ge32");
+		lbBlock *b_16_31 = lb_create_block(p, "mem_zero.16_31");
+		LLVMValueRef is_ge32 = LLVMBuildICmp(p->builder, LLVMIntUGE, byte_len, LLVMConstInt(int_type, 32, false), "");
+		lb_emit_if(p, {is_ge32, t_llvm_bool}, b_ge32, b_16_31);
+
+		// 32 <= len < 64: 2x16B head + 2x16B tail
+		lb_start_block(p, b_ge32);
+		lb_emit_zero_head_tail(p, dst, byte_len, int_type, v16_type, 16, store_align, 2);
+		lb_emit_jump(p, b_done);
+
+		// 16 <= len < 32: 1x16B head + 1x16B tail
+		lb_start_block(p, b_16_31);
+		lb_emit_zero_head_tail(p, dst, byte_len, int_type, v16_type, 16, store_align, 1);
+		lb_emit_jump(p, b_done);
+
+		// 0 <= len < 16
+		lb_start_block(p, b_lt16);
+		lbBlock *b_ge8 = lb_create_block(p, "mem_zero.ge8");
+		lbBlock *b_lt8 = lb_create_block(p, "mem_zero.lt8");
+		LLVMValueRef is_ge8 = LLVMBuildICmp(p->builder, LLVMIntUGE, byte_len, LLVMConstInt(int_type, 8, false), "");
+		lb_emit_if(p, {is_ge8, t_llvm_bool}, b_ge8, b_lt8);
+
+		// 8 <= len < 16
+		lb_start_block(p, b_ge8);
+		lb_emit_zero_head_tail(p, dst, byte_len, int_type, i64_type, 8, store_align, 1);
+		lb_emit_jump(p, b_done);
+
+		// 0 <= len < 8
+		lb_start_block(p, b_lt8);
+		lbBlock *b_ge4 = lb_create_block(p, "mem_zero.ge4");
+		lbBlock *b_lt4 = lb_create_block(p, "mem_zero.lt4");
+		LLVMValueRef is_ge4 = LLVMBuildICmp(p->builder, LLVMIntUGE, byte_len, LLVMConstInt(int_type, 4, false), "");
+		lb_emit_if(p, {is_ge4, t_llvm_bool}, b_ge4, b_lt4);
+
+		// 4 <= len < 8
+		lb_start_block(p, b_ge4);
+		lb_emit_zero_head_tail(p, dst, byte_len, int_type, i32_type, 4, store_align, 1);
+		lb_emit_jump(p, b_done);
+
+		// 0 <= len < 4
+		lb_start_block(p, b_lt4);
+		lbBlock *b_ge2 = lb_create_block(p, "mem_zero.ge2");
+		lbBlock *b_lt2 = lb_create_block(p, "mem_zero.lt2");
+		LLVMValueRef is_ge2 = LLVMBuildICmp(p->builder, LLVMIntUGE, byte_len, LLVMConstInt(int_type, 2, false), "");
+		lb_emit_if(p, {is_ge2, t_llvm_bool}, b_ge2, b_lt2);
+
+		// 2 <= len < 4
+		lb_start_block(p, b_ge2);
+		lb_emit_zero_head_tail(p, dst, byte_len, int_type, i16_type, 2, store_align, 1);
+		lb_emit_jump(p, b_done);
+
+		// 0 <= len < 2
+		lb_start_block(p, b_lt2);
+		lbBlock *b_one = lb_create_block(p, "mem_zero.one");
+		LLVMValueRef is_one = LLVMBuildICmp(p->builder, LLVMIntNE, byte_len, LLVMConstInt(int_type, 0, false), "");
+		lb_emit_if(p, {is_one, t_llvm_bool}, b_one, b_done);
+
+		// len == 1
+		lb_start_block(p, b_one);
+		lb_emit_unaligned_zero_store(p, dst, nullptr, i8_type, store_align);
+		lb_emit_jump(p, b_done);
+
+		lb_start_block(p, b_done);
+		return nullptr;
 	}
 
 	char const *name = "llvm.memset";

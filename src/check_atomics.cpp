@@ -728,51 +728,6 @@ gb_internal bool check_atomic_fence_called(PtrMap<DeclInfo *, AtomicProcedure> *
 	return false;
 }
 
-gb_internal bool check_atomic_has_seq_cst_fence(AtomicProcedure const &p) {
-	for (Ast *fence : p.acquires) {
-		if (check_atomic_order_of(fence->CallExpr.args[0]) == OdinAtomicMemoryOrder_seq_cst) {
-			return true;
-		}
-	}
-	return false;
-}
-
-gb_internal bool check_atomic_seq_cst_ordered(PtrMap<DeclInfo *, AtomicProcedure> *procedures, AtomicStoreLoad const &sl) {
-	if (sl.store->seq_cst && sl.load->seq_cst) {
-		return true;
-	}
-	TokenPos from = ast_token(sl.store->call).pos;
-	TokenPos to   = ast_token(sl.load->call).pos;
-	AtomicProcedure *p = check_atomic_procedure(procedures, sl.store->decl);
-	for (auto const &place : p->places) {
-		Ast *call = place.key;
-		TokenPos pos = ast_token(call).pos;
-		if (token_pos_cmp(from, pos) >= 0 || token_pos_cmp(pos, to) >= 0) {
-			continue;
-		}
-		for (Ast *fence : p->acquires) {
-			if (fence == call && check_atomic_order_of(fence->CallExpr.args[0]) == OdinAtomicMemoryOrder_seq_cst) {
-				return true;
-			}
-		}
-		Entity *e = entity_of_node(call->CallExpr.proc);
-		if (e == nullptr || e->kind != Entity_Procedure || e->decl_info == nullptr) {
-			continue;
-		}
-		PtrSet<DeclInfo *> reached = {};
-		check_atomic_cover(&reached, e->decl_info);
-		bool fenced = false;
-		for (auto const &entry : *procedures) {
-			fenced |= check_atomic_has_seq_cst_fence(entry.value) && ptr_set_exists(&reached, entry.key);
-		}
-		ptr_set_destroy(&reached);
-		if (fenced) {
-			return true;
-		}
-	}
-	return false;
-}
-
 gb_internal Entity *check_atomic_barrier_location(PtrMap<Ast *, Entity *> *rmw_barriers, Ast *call) {
 	if (Entity **rmw = map_get(rmw_barriers, call)) {
 		return *rmw;
@@ -1302,7 +1257,47 @@ gb_internal AtomicCFG *check_atomic_cfg(AtomicProcedure *p) {
 	return &p->cfg;
 }
 
-gb_internal bool check_atomic_cfg_reaches(AtomicCFG *cfg, PtrMap<Ast *, Entity *> *rmw_barriers, i32 from, i32 to, Entity *blocked_barrier, Array<i32> *out_path=nullptr) {
+gb_internal bool check_atomic_has_seq_cst_fence(AtomicProcedure const &p) {
+	for (Ast *fence : p.acquires) {
+		if (check_atomic_order_of(fence->CallExpr.args[0]) == OdinAtomicMemoryOrder_seq_cst) {
+			return true;
+		}
+	}
+	return false;
+}
+
+gb_internal bool check_atomic_call_is_seq_cst_fence(PtrMap<DeclInfo *, AtomicProcedure> *procedures, AtomicProcedure *p, Ast *call) {
+	if (call == nullptr) {
+		return false;
+	}
+	for (Ast *fence : p->acquires) {
+		if (fence == call && check_atomic_order_of(fence->CallExpr.args[0]) == OdinAtomicMemoryOrder_seq_cst) {
+			return true;
+		}
+	}
+	Entity *e = entity_of_node(call->CallExpr.proc);
+	if (e == nullptr || e->kind != Entity_Procedure || e->decl_info == nullptr) {
+		return false;
+	}
+	PtrSet<DeclInfo *> reached = {};
+	check_atomic_cover(&reached, e->decl_info);
+	bool fenced = false;
+	for (auto const &entry : *procedures) {
+		fenced |= check_atomic_has_seq_cst_fence(entry.value) && ptr_set_exists(&reached, entry.key);
+	}
+	ptr_set_destroy(&reached);
+	return fenced;
+}
+
+gb_internal bool check_atomic_cfg_reaches(
+    AtomicCFG *cfg,
+    PtrMap<Ast *, Entity *> *rmw_barriers,
+    i32 from,
+    i32 to,
+    Entity *blocked_barrier,
+    Array<i32> *out_path=nullptr,
+    PtrMap<DeclInfo *, AtomicProcedure> *seq_cst_procedures=nullptr,
+    AtomicProcedure *seq_cst_proc=nullptr) {
 	isize n = cfg->nodes.count;
 	if (from < 0 || to < 0 || from >= n || to >= n) {
 		return false;
@@ -1324,8 +1319,11 @@ gb_internal bool check_atomic_cfg_reaches(AtomicCFG *cfg, PtrMap<Ast *, Entity *
 
 	for (isize qh = 0; qh < queue.count; qh++) {
 		i32 u = queue[qh];
-		if (u != from && u != to && blocked_barrier != nullptr && cfg->nodes[u].call != nullptr) {
-			if (check_atomic_barrier_location(rmw_barriers, cfg->nodes[u].call) == blocked_barrier) {
+		if (u != from && u != to && cfg->nodes[u].call != nullptr) {
+			if (blocked_barrier != nullptr && check_atomic_barrier_location(rmw_barriers, cfg->nodes[u].call) == blocked_barrier) {
+				continue;
+			}
+			if (seq_cst_procedures != nullptr && seq_cst_proc != nullptr && check_atomic_call_is_seq_cst_fence(seq_cst_procedures, seq_cst_proc, cfg->nodes[u].call)) {
 				continue;
 			}
 		}
@@ -1370,6 +1368,20 @@ gb_internal bool check_atomic_has_dominating_barrier(AtomicProcedure *p, PtrMap<
 		return false;
 	}
 	return !check_atomic_cfg_reaches(cfg, rmw_barriers, *from, *to, barrier_loc, nullptr);
+}
+
+gb_internal bool check_atomic_seq_cst_ordered(PtrMap<DeclInfo *, AtomicProcedure> *procedures, AtomicStoreLoad const &sl) {
+	if (sl.store->seq_cst && sl.load->seq_cst) {
+		return true;
+	}
+	AtomicProcedure *p = check_atomic_procedure(procedures, sl.store->decl);
+	AtomicCFG *cfg = check_atomic_cfg(p);
+	i32 *from = map_get(&cfg->call_node, sl.store->call);
+	i32 *to   = map_get(&cfg->call_node, sl.load->call);
+	if (from == nullptr || to == nullptr) {
+		return false;
+	}
+	return !check_atomic_cfg_reaches(cfg, nullptr, *from, *to, nullptr, nullptr, procedures, p);
 }
 
 gb_internal bool check_atomic_pair_mutually_ordered(PtrMap<DeclInfo *, AtomicProcedure> *procedures, PtrMap<Ast *, Entity *> *rmw_barriers, AtomicStoreLoad const &x, AtomicStoreLoad const &y) {

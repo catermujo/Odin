@@ -410,3 +410,35 @@ unreach_2 :: proc() -> u32 {
 	intrinsics.atomic_store_explicit(&unreach_b, 1, .Release)
 	return intrinsics.atomic_load_explicit(&unreach_a, .Acquire)
 }
+
+// Conditional .Seq_Cst fence does not cut all CFG paths from store to load
+seq_cond_a, seq_cond_b: u32
+seq_cond_1 :: proc(c: bool) -> u32 {
+	intrinsics.atomic_store_explicit(&seq_cond_a, 1, .Release) // warning
+	if c {
+		intrinsics.atomic_thread_fence(.Seq_Cst)
+	}
+	return intrinsics.atomic_load_explicit(&seq_cond_b, .Acquire)
+}
+seq_cond_2 :: proc() -> u32 {
+	intrinsics.atomic_store_explicit(&seq_cond_b, 1, .Release)
+	intrinsics.atomic_thread_fence(.Seq_Cst)
+	return intrinsics.atomic_load_explicit(&seq_cond_a, .Acquire)
+}
+
+// Both arms of a branch execute a .Seq_Cst fence between store and load
+seq_dia_a, seq_dia_b: u32
+seq_dia_1 :: proc(c: bool) -> u32 {
+	intrinsics.atomic_store_explicit(&seq_dia_a, 1, .Release)
+	if c {
+		intrinsics.atomic_thread_fence(.Seq_Cst)
+	} else {
+		intrinsics.atomic_thread_fence(.Seq_Cst)
+	}
+	return intrinsics.atomic_load_explicit(&seq_dia_b, .Acquire)
+}
+seq_dia_2 :: proc() -> u32 {
+	intrinsics.atomic_store_explicit(&seq_dia_b, 1, .Release)
+	intrinsics.atomic_thread_fence(.Seq_Cst)
+	return intrinsics.atomic_load_explicit(&seq_dia_a, .Acquire)
+}
