@@ -1612,7 +1612,9 @@ gb_internal cbValue cb_emit_convert(cbProcedure *p, cbValue val, Type *dst_type)
 			return val;
 		}
 		ClValue data_ptr = 0;
-		if (p->in_global_init) {
+		if (val.has_src_ptr) {
+			data_ptr = val.src_ptr;
+		} else if (p->in_global_init) {
 			i64 sz = gb_max(1, type_size_of(val.type));
 			i64 al = gb_max(1, type_align_of(val.type));
 			gbString name = gb_string_make(temporary_allocator(), "__$any_init_");
@@ -1629,6 +1631,11 @@ gb_internal cbValue cb_emit_convert(cbProcedure *p, cbValue val, Type *dst_type)
 			ClGlobalValue gv = cl_import_data(p->gen->mod, p->func, did);
 			data_ptr = cl_symbol_value(p->b, CL_I64, gv);
 			cb_store_to_ptr(p, data_ptr, val, val.type);
+		} else if (val.kind == cbVal_Addr && val.is_unaligned) {
+			i64 sz = gb_max(1, type_size_of(val.type));
+			i64 al = gb_max(1, type_align_of(val.type));
+			data_ptr = cb_alloc_temp_ptr(p, sz, al);
+			cb_emit_memcpy(p, data_ptr, val.addr, sz, al, 1);
 		} else {
 			data_ptr = cb_value_to_ptr(p, val);
 		}
@@ -2019,6 +2026,7 @@ gb_internal cbValue cb_emit_convert(cbProcedure *p, cbValue val, Type *dst_type)
 	    dst_t->kind == Type_Proc && dst_t->Proc.is_closure) {
 		cbValue out = val;
 		out.type = dst_type;
+		out.has_src_ptr = false;
 		return out;
 	}
 
@@ -2805,6 +2813,7 @@ gb_internal cbAddr cb_emit_addr_inner(cbProcedure *p, Ast *expr) {
 			a.kind = cbAddr_Mem;
 			a.type = expr->tav.type;
 			a.ptr = cb_value_to_ptr(p, cv);
+			a.is_temp = true;
 			return a;
 		}
 		return bad;
@@ -2862,6 +2871,7 @@ gb_internal cbAddr cb_emit_addr_inner(cbProcedure *p, Ast *expr) {
 					a.kind = cbAddr_Mem;
 					a.type = expr->tav.type;
 					a.ptr = cb_value_to_ptr(p, cv);
+					a.is_temp = true;
 					return a;
 				}
 			}
@@ -2974,6 +2984,8 @@ gb_internal cbAddr cb_emit_addr_inner(cbProcedure *p, Ast *expr) {
 				a.kind = cbAddr_Mem;
 				a.type = bt->Array.elem;
 				a.ptr = cl_iadd(p->b, base_addr.ptr, cl_iconst(p->b, CL_I64, idx * elem_sz));
+				a.unaligned = base_addr.unaligned && (type_align_of(bt->Array.elem) > 1);
+				a.is_temp = base_addr.is_temp;
 				return a;
 			}
 		}
@@ -3000,8 +3012,10 @@ gb_internal cbAddr cb_emit_addr_inner(cbProcedure *p, Ast *expr) {
 						sub.index.count = count;
 						i64 off = count > 0 ? type_offset_of_from_selection(bt, sub) : 0;
 						Type *ft_cur = bt;
+						bool packed = base_addr.unaligned;
 						for (isize k = 0; k < count; k++) {
 							ft_cur = base_type(ft_cur);
+							if (ft_cur->kind == Type_Struct && ft_cur->Struct.is_packed) packed = true;
 							if (ft_cur->kind == Type_Struct) ft_cur = ft_cur->Struct.fields[sel.index[k]]->type;
 							else if (ft_cur->kind == Type_Array) ft_cur = ft_cur->Array.elem;
 						}
@@ -3026,10 +3040,14 @@ gb_internal cbAddr cb_emit_addr_inner(cbProcedure *p, Ast *expr) {
 						a.type = ft_cur;
 						ClValue bptr = base_addr.kind == cbAddr_LocalVars ? cb_addr_to_ptr(p, base_addr) : base_addr.ptr;
 						a.ptr = off == 0 ? bptr : cl_iadd(p->b, bptr, cl_iconst(p->b, CL_I64, off));
+						a.unaligned = packed && (type_align_of(ft_cur) > 1);
+						a.is_temp = base_addr.is_temp;
 						return a;
 					}
 					Type *ft_cur = bt;
 					bool in_local = (base_addr.kind == cbAddr_LocalVars);
+					bool packed = base_addr.unaligned;
+					bool is_temp = base_addr.is_temp;
 					i64 local_off = 0;
 					ClValue cur_ptr = in_local ? 0 : base_addr.ptr;
 					for (isize k = 0; k < count; k++) {
@@ -3053,8 +3071,11 @@ gb_internal cbAddr cb_emit_addr_inner(cbProcedure *p, Ast *expr) {
 							} else {
 								cur_ptr = cl_load(p->b, CL_I64, cur_ptr, 0, CL_MEM_NORMAL);
 							}
+							packed = false;
+							is_temp = false;
 							ft_cur = base_type(ft_cur->Pointer.elem);
 						}
+						if (ft_cur->kind == Type_Struct && ft_cur->Struct.is_packed) packed = true;
 						i64 step_off = type_offset_of(ft_cur, sel.index[k]);
 						if (in_local) {
 							local_off += step_off;
@@ -3086,6 +3107,8 @@ gb_internal cbAddr cb_emit_addr_inner(cbProcedure *p, Ast *expr) {
 					a.kind = cbAddr_Mem;
 					a.type = ft_cur;
 					a.ptr = cur_ptr;
+					a.unaligned = packed && (type_align_of(ft_cur) > 1);
+					a.is_temp = is_temp;
 					return a;
 				};
 				if (sel.is_bit_field) {
@@ -3240,6 +3263,8 @@ gb_internal cbAddr cb_emit_addr_inner(cbProcedure *p, Ast *expr) {
 			a.kind = cbAddr_Mem;
 			a.type = bt->Array.elem;
 			a.ptr = cl_iadd(p->b, base_addr.ptr, off);
+			a.unaligned = base_addr.unaligned && (type_align_of(bt->Array.elem) > 1);
+			a.is_temp = base_addr.is_temp;
 			return a;
 		}
 		if (bt->kind == Type_Slice) {
@@ -3571,6 +3596,7 @@ gb_internal cbAddr cb_emit_addr_inner(cbProcedure *p, Ast *expr) {
 	a.kind = cbAddr_Mem;
 	a.type = rv.type;
 	a.ptr = cb_value_to_ptr(p, rv);
+	a.is_temp = true;
 	return a;
 }
 
@@ -4301,6 +4327,7 @@ gb_internal cbValue cb_emit_builtin_call(cbProcedure *p, Ast *call_node, Builtin
 			cbValue av = cb_emit_expr(p, args[0]);
 			Type *bt = base_type(av.type);
 			cbValue out = av;
+			out.has_src_ptr = false;
 			if (is_type_quaternion(bt)) {
 				out.scalars.vals[0] = cl_fneg(p->b, out.scalars.vals[0]);
 				out.scalars.vals[1] = cl_fneg(p->b, out.scalars.vals[1]);
@@ -7211,7 +7238,7 @@ gb_internal bool cb_try_inline_call(cbProcedure *p, Ast *call_node, Entity *call
 	bool prev_mut_ctx = p->mutates_context;
 	bool prev_has_dyn_alloca = p->has_dyn_alloca;
 	p->mutates_context = false;
-	cb_collect_addr_taken(p, pl->ProcLit.body);
+	cb_collect_addr_taken(p, pl->ProcLit.body, callee->type);
 	bool callee_mut_ctx = p->mutates_context;
 	p->mutates_context = prev_mut_ctx;
 	p->has_dyn_alloca = prev_has_dyn_alloca;
@@ -8177,7 +8204,7 @@ gb_internal cbValue cb_emit_expr_inner(cbProcedure *p, Ast *expr, Type *type_hin
 	case Ast_Implicit:
 		if (expr->Implicit.kind == Token_context) {
 			ClValue ptr = p->has_context ? p->context_ptr : cl_iconst(p->b, CL_I64, 0);
-			return cb_load_from_ptr(p, ptr, t != nullptr ? t : t_context);
+			return cb_load_lvalue_from_ptr(p, ptr, t != nullptr ? t : t_context);
 		}
 		return cb_empty_value(t);
 
@@ -8262,7 +8289,7 @@ gb_internal cbValue cb_emit_expr_inner(cbProcedure *p, Ast *expr, Type *type_hin
 			ClValue ptr = entity_variable_cold(e)->thread_local_model.len != 0
 				? cl_tls_value(p->b, CL_I64, gv)
 				: cl_symbol_value(p->b, CL_I64, gv);
-			return cb_load_from_ptr(p, ptr, e->type);
+			return cb_load_lvalue_from_ptr(p, ptr, e->type);
 		}
 		break;
 	}
@@ -8372,6 +8399,7 @@ gb_internal cbValue cb_emit_expr_inner(cbProcedure *p, Ast *expr, Type *type_hin
 				Type *et = at->Array.elem;
 				if (operand.kind == cbVal_Scalars && cb_scalar_cl_type(et) != CL_VOID) {
 					cbValue out = operand;
+					out.has_src_ptr = false;
 					for (isize i = 0; i < out.scalars.count; i++) {
 						out.scalars.vals[i] = cb_is_float_type(et) ? cl_fneg(p->b, out.scalars.vals[i]) : cl_ineg(p->b, out.scalars.vals[i]);
 					}
@@ -8428,6 +8456,7 @@ gb_internal cbValue cb_emit_expr_inner(cbProcedure *p, Ast *expr, Type *type_hin
 				Type *et = at->Array.elem;
 				if (operand.kind == cbVal_Scalars && cb_scalar_cl_type(et) != CL_VOID) {
 					cbValue out = operand;
+					out.has_src_ptr = false;
 					for (isize i = 0; i < out.scalars.count; i++) {
 						out.scalars.vals[i] = cl_bnot(p->b, out.scalars.vals[i]);
 					}
@@ -8557,7 +8586,7 @@ gb_internal cbValue cb_emit_expr_inner(cbProcedure *p, Ast *expr, Type *type_hin
 			a.soa_struct_type = soa_t;
 			return cb_load_addr(p, a);
 		}
-		return cb_load_from_ptr(p, cb_as_scalar(p, pv), t);
+		return cb_load_lvalue_from_ptr(p, cb_as_scalar(p, pv), t);
 	}
 
 	case Ast_SelectorExpr: {
@@ -8584,7 +8613,7 @@ gb_internal cbValue cb_emit_expr_inner(cbProcedure *p, Ast *expr, Type *type_hin
 				ClValue ptr = entity_variable_cold(qe)->thread_local_model.len != 0
 					? cl_tls_value(p->b, CL_I64, gv)
 					: cl_symbol_value(p->b, CL_I64, gv);
-				return cb_load_from_ptr(p, ptr, qe->type);
+				return cb_load_lvalue_from_ptr(p, ptr, qe->type);
 			}
 		}
 		// Handle swizzle on rvalue too (e.g. (a + b).xy or ptr.xz)
@@ -8706,7 +8735,7 @@ gb_internal cbValue cb_emit_expr_inner(cbProcedure *p, Ast *expr, Type *type_hin
 		// Single field on rvalue scalar aggregate (e.g. get_vec().x)
 		Ast *base_expr = expr->SelectorExpr.expr;
 		Type *bt = base_expr->tav.type != nullptr ? base_type(base_expr->tav.type) : nullptr;
-		if (bt && bt->kind != Type_Pointer && base_expr->kind != Ast_Ident) {
+		if (bt && bt->kind != Type_Pointer && base_expr->kind != Ast_Ident && expr->tav.mode != Addressing_Variable) {
 			cbValue bv = cb_emit_expr(p, base_expr);
 			if (bt->kind == Type_Array && bv.kind == cbVal_Scalars) {
 				String fname = expr->SelectorExpr.selector->Ident.token.string;
@@ -8811,7 +8840,7 @@ gb_internal cbValue cb_emit_expr_inner(cbProcedure *p, Ast *expr, Type *type_hin
 			}
 			return loaded;
 		}
-		if (bt && bt->kind == Type_Array && expr->IndexExpr.index->tav.mode == Addressing_Constant && base_expr->kind != Ast_Ident) {
+		if (bt && bt->kind == Type_Array && expr->IndexExpr.index->tav.mode == Addressing_Constant && base_expr->kind != Ast_Ident && expr->tav.mode != Addressing_Variable) {
 			cbValue bv = cb_emit_expr(p, base_expr);
 			if (bv.kind == cbVal_Scalars) {
 				i64 ci = exact_value_to_i64(expr->IndexExpr.index->tav.value());

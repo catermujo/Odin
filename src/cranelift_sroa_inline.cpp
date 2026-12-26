@@ -2,6 +2,22 @@ gb_internal Entity *cb_unwrap_addr_entity(Ast *expr) {
 	while (expr != nullptr) {
 		if (expr->kind == Ast_ParenExpr) {
 			expr = expr->ParenExpr.expr;
+		} else if (expr->kind == Ast_UnaryExpr && expr->UnaryExpr.op.kind == Token_Add) {
+			expr = expr->UnaryExpr.expr;
+		} else if (expr->kind == Ast_TypeCast && expr->TypeCast.token.kind == Token_cast &&
+		           expr->tav.type != nullptr && expr->TypeCast.expr != nullptr && expr->TypeCast.expr->tav.type != nullptr &&
+		           are_types_identical(base_type(expr->tav.type), base_type(expr->TypeCast.expr->tav.type))) {
+			expr = expr->TypeCast.expr;
+		} else if (expr->kind == Ast_CallExpr && expr->CallExpr.args.count == 1) {
+			Ast *pe = unparen_expr(expr->CallExpr.proc);
+			Entity *ce = pe != nullptr ? entity_of_node(pe) : nullptr;
+			if (pe != nullptr && (pe->tav.mode == Addressing_Type || (ce != nullptr && ce->kind == Entity_TypeName)) &&
+			    expr->tav.type != nullptr && expr->CallExpr.args[0] != nullptr && expr->CallExpr.args[0]->tav.type != nullptr &&
+			    are_types_identical(base_type(expr->tav.type), base_type(expr->CallExpr.args[0]->tav.type))) {
+				expr = expr->CallExpr.args[0];
+			} else {
+				break;
+			}
 		} else if (expr->kind == Ast_Ident) {
 			return entity_of_node(expr);
 		} else if (expr->kind == Ast_SelectorExpr) {
@@ -202,14 +218,28 @@ gb_internal bool cb_ast_has_dyn_alloca(Ast *node) {
 	}
 }
 
-gb_internal void cb_collect_addr_taken(cbProcedure *p, Ast *node) {
+gb_internal bool cb_type_is_any(Type *t) {
+	if (t == nullptr) return false;
+	Type *bt = base_type(t);
+	return bt != nullptr && bt->kind == Type_Basic && bt->Basic.kind == Basic_any;
+}
+
+gb_internal void cb_mark_addr_taken_if_any(cbProcedure *p, Type *dst_t, Ast *expr) {
+	if (expr == nullptr || !cb_type_is_any(dst_t)) return;
+	Type *et = expr->tav.type;
+	if (et != nullptr && cb_type_is_any(et)) return;
+	cb_mark_addr_taken(p, expr);
+}
+
+gb_internal void cb_collect_addr_taken(cbProcedure *p, Ast *node, Type *curr_proc_type) {
 	if (node == nullptr) return;
+	if (curr_proc_type == nullptr) curr_proc_type = p->type;
 	switch (node->kind) {
 	case Ast_UnaryExpr:
 		if (node->UnaryExpr.op.kind == Token_And) {
 			cb_mark_addr_taken(p, node->UnaryExpr.expr);
 		}
-		cb_collect_addr_taken(p, node->UnaryExpr.expr);
+		cb_collect_addr_taken(p, node->UnaryExpr.expr, curr_proc_type);
 		break;
 	case Ast_SliceExpr: {
 		Ast *base = unparen_expr(node->SliceExpr.expr);
@@ -220,9 +250,9 @@ gb_internal void cb_collect_addr_taken(cbProcedure *p, Ast *node) {
 				cb_mark_addr_taken(p, base);
 			}
 		}
-		cb_collect_addr_taken(p, node->SliceExpr.expr);
-		cb_collect_addr_taken(p, node->SliceExpr.low);
-		cb_collect_addr_taken(p, node->SliceExpr.high);
+		cb_collect_addr_taken(p, node->SliceExpr.expr, curr_proc_type);
+		cb_collect_addr_taken(p, node->SliceExpr.low, curr_proc_type);
+		cb_collect_addr_taken(p, node->SliceExpr.high, curr_proc_type);
 		break;
 	}
 	case Ast_IndexExpr: {
@@ -238,22 +268,22 @@ gb_internal void cb_collect_addr_taken(cbProcedure *p, Ast *node) {
 				cb_mark_addr_taken(p, base);
 			}
 		}
-		cb_collect_addr_taken(p, node->IndexExpr.expr);
-		cb_collect_addr_taken(p, idx);
+		cb_collect_addr_taken(p, node->IndexExpr.expr, curr_proc_type);
+		cb_collect_addr_taken(p, idx, curr_proc_type);
 		break;
 	}
 	case Ast_MatrixIndexExpr:
 		cb_mark_addr_taken(p, node->MatrixIndexExpr.expr);
-		cb_collect_addr_taken(p, node->MatrixIndexExpr.expr);
-		cb_collect_addr_taken(p, node->MatrixIndexExpr.row_index);
-		cb_collect_addr_taken(p, node->MatrixIndexExpr.column_index);
+		cb_collect_addr_taken(p, node->MatrixIndexExpr.expr, curr_proc_type);
+		cb_collect_addr_taken(p, node->MatrixIndexExpr.row_index, curr_proc_type);
+		cb_collect_addr_taken(p, node->MatrixIndexExpr.column_index, curr_proc_type);
 		break;
 	case Ast_TypeSwitchStmt:
 		if (node->TypeSwitchStmt.tag != nullptr && node->TypeSwitchStmt.tag->kind == Ast_AssignStmt) {
 			for (Ast *r : node->TypeSwitchStmt.tag->AssignStmt.rhs) cb_mark_addr_taken(p, r);
 		}
-		cb_collect_addr_taken(p, node->TypeSwitchStmt.tag);
-		cb_collect_addr_taken(p, node->TypeSwitchStmt.body);
+		cb_collect_addr_taken(p, node->TypeSwitchStmt.tag, curr_proc_type);
+		cb_collect_addr_taken(p, node->TypeSwitchStmt.body, curr_proc_type);
 		break;
 	case Ast_RangeStmt: {
 		Ast *rexpr = unparen_expr(node->RangeStmt.expr);
@@ -269,63 +299,88 @@ gb_internal void cb_collect_addr_taken(cbProcedure *p, Ast *node) {
 				cb_mark_addr_taken(p, node->RangeStmt.expr);
 			}
 		}
-		cb_collect_addr_taken(p, node->RangeStmt.init);
-		cb_collect_addr_taken(p, node->RangeStmt.expr);
-		cb_collect_addr_taken(p, node->RangeStmt.body);
+		cb_collect_addr_taken(p, node->RangeStmt.init, curr_proc_type);
+		cb_collect_addr_taken(p, node->RangeStmt.expr, curr_proc_type);
+		cb_collect_addr_taken(p, node->RangeStmt.body, curr_proc_type);
 		break;
 	}
 	case Ast_BlockStmt:
-		for (Ast *s : node->BlockStmt.stmts) cb_collect_addr_taken(p, s);
+		for (Ast *s : node->BlockStmt.stmts) cb_collect_addr_taken(p, s, curr_proc_type);
 		break;
 	case Ast_IfStmt:
-		cb_collect_addr_taken(p, node->IfStmt.init);
-		cb_collect_addr_taken(p, node->IfStmt.cond);
-		cb_collect_addr_taken(p, node->IfStmt.body);
-		cb_collect_addr_taken(p, node->IfStmt.else_stmt);
+		cb_collect_addr_taken(p, node->IfStmt.init, curr_proc_type);
+		cb_collect_addr_taken(p, node->IfStmt.cond, curr_proc_type);
+		cb_collect_addr_taken(p, node->IfStmt.body, curr_proc_type);
+		cb_collect_addr_taken(p, node->IfStmt.else_stmt, curr_proc_type);
 		break;
 	case Ast_ForStmt:
-		cb_collect_addr_taken(p, node->ForStmt.init);
-		cb_collect_addr_taken(p, node->ForStmt.cond);
-		cb_collect_addr_taken(p, node->ForStmt.post);
-		cb_collect_addr_taken(p, node->ForStmt.body);
+		cb_collect_addr_taken(p, node->ForStmt.init, curr_proc_type);
+		cb_collect_addr_taken(p, node->ForStmt.cond, curr_proc_type);
+		cb_collect_addr_taken(p, node->ForStmt.post, curr_proc_type);
+		cb_collect_addr_taken(p, node->ForStmt.body, curr_proc_type);
 		break;
 	case Ast_SwitchStmt:
-		cb_collect_addr_taken(p, node->SwitchStmt.init);
-		cb_collect_addr_taken(p, node->SwitchStmt.tag);
-		cb_collect_addr_taken(p, node->SwitchStmt.body);
+		cb_collect_addr_taken(p, node->SwitchStmt.init, curr_proc_type);
+		cb_collect_addr_taken(p, node->SwitchStmt.tag, curr_proc_type);
+		cb_collect_addr_taken(p, node->SwitchStmt.body, curr_proc_type);
 		break;
 	case Ast_CaseClause:
-		for (Ast *e : node->CaseClause.list) cb_collect_addr_taken(p, e);
-		for (Ast *s : node->CaseClause.stmts) cb_collect_addr_taken(p, s);
+		for (Ast *e : node->CaseClause.list) cb_collect_addr_taken(p, e, curr_proc_type);
+		for (Ast *s : node->CaseClause.stmts) cb_collect_addr_taken(p, s, curr_proc_type);
 		break;
-	case Ast_ValueDecl:
-		for (Ast *v : node->ValueDecl.values) cb_collect_addr_taken(p, v);
+	case Ast_ValueDecl: {
+		for (isize i = 0; i < node->ValueDecl.names.count && i < node->ValueDecl.values.count; i++) {
+			Entity *ne = entity_of_node(node->ValueDecl.names[i]);
+			Type *dst_t = (ne != nullptr && ne->type != nullptr)
+				? ne->type
+				: (node->ValueDecl.type != nullptr ? node->ValueDecl.type->tav.type : nullptr);
+			cb_mark_addr_taken_if_any(p, dst_t, node->ValueDecl.values[i]);
+		}
+		for (Ast *v : node->ValueDecl.values) cb_collect_addr_taken(p, v, curr_proc_type);
 		break;
+	}
 	case Ast_AssignStmt:
 		for (Ast *l : node->AssignStmt.lhs) {
 			if (cb_is_context_root(l)) p->mutates_context = true;
-			cb_collect_addr_taken(p, l);
+			cb_collect_addr_taken(p, l, curr_proc_type);
 		}
-		for (Ast *r : node->AssignStmt.rhs) cb_collect_addr_taken(p, r);
+		if (node->AssignStmt.op.kind == Token_Eq && node->AssignStmt.lhs.count == node->AssignStmt.rhs.count) {
+			for (isize i = 0; i < node->AssignStmt.lhs.count; i++) {
+				cb_mark_addr_taken_if_any(p, node->AssignStmt.lhs[i]->tav.type, node->AssignStmt.rhs[i]);
+			}
+		}
+		for (Ast *r : node->AssignStmt.rhs) cb_collect_addr_taken(p, r, curr_proc_type);
 		break;
-	case Ast_ReturnStmt:
-		for (Ast *r : node->ReturnStmt.results) cb_collect_addr_taken(p, r);
+	case Ast_ReturnStmt: {
+		if (curr_proc_type != nullptr) {
+			Type *pbt = base_type(curr_proc_type);
+			if (pbt != nullptr && pbt->kind == Type_Proc && pbt->Proc.results != nullptr) {
+				TypeTuple *rtup = &pbt->Proc.results->Tuple;
+				if (node->ReturnStmt.results.count == rtup->variables.count) {
+					for (isize i = 0; i < node->ReturnStmt.results.count; i++) {
+						cb_mark_addr_taken_if_any(p, rtup->variables[i]->type, node->ReturnStmt.results[i]);
+					}
+				}
+			}
+		}
+		for (Ast *r : node->ReturnStmt.results) cb_collect_addr_taken(p, r, curr_proc_type);
 		break;
+	}
 	case Ast_ExprStmt:
-		cb_collect_addr_taken(p, node->ExprStmt.expr);
+		cb_collect_addr_taken(p, node->ExprStmt.expr, curr_proc_type);
 		break;
 	case Ast_DeferStmt:
-		cb_collect_addr_taken(p, node->DeferStmt.stmt);
+		cb_collect_addr_taken(p, node->DeferStmt.stmt, curr_proc_type);
 		break;
 	case Ast_BinaryExpr:
 		if (node->BinaryExpr.op.kind == Token_in || node->BinaryExpr.op.kind == Token_not_in) {
 			cb_mark_addr_taken(p, node->BinaryExpr.right);
 		}
-		cb_collect_addr_taken(p, node->BinaryExpr.left);
-		cb_collect_addr_taken(p, node->BinaryExpr.right);
+		cb_collect_addr_taken(p, node->BinaryExpr.left, curr_proc_type);
+		cb_collect_addr_taken(p, node->BinaryExpr.right, curr_proc_type);
 		break;
 	case Ast_ParenExpr:
-		cb_collect_addr_taken(p, node->ParenExpr.expr);
+		cb_collect_addr_taken(p, node->ParenExpr.expr, curr_proc_type);
 		break;
 	case Ast_SelectorExpr: {
 		Ast *base = unparen_expr(node->SelectorExpr.expr);
@@ -335,85 +390,192 @@ gb_internal void cb_collect_addr_taken(cbProcedure *p, Ast *node) {
 				cb_mark_addr_taken(p, base);
 			}
 		}
-		cb_collect_addr_taken(p, node->SelectorExpr.expr);
+		cb_collect_addr_taken(p, node->SelectorExpr.expr, curr_proc_type);
 		break;
 	}
 	case Ast_SelectorCallExpr:
-		cb_collect_addr_taken(p, node->SelectorCallExpr.expr);
-		cb_collect_addr_taken(p, node->SelectorCallExpr.call);
+		cb_collect_addr_taken(p, node->SelectorCallExpr.expr, curr_proc_type);
+		cb_collect_addr_taken(p, node->SelectorCallExpr.call, curr_proc_type);
 		break;
 	case Ast_DerefExpr:
-		cb_collect_addr_taken(p, node->DerefExpr.expr);
+		cb_collect_addr_taken(p, node->DerefExpr.expr, curr_proc_type);
 		break;
 	case Ast_CallExpr: {
 		Ast *pe = unparen_expr(node->CallExpr.proc);
-		Entity *ce = entity_of_node(pe);
+		Entity *ce = pe != nullptr ? entity_of_node(pe) : nullptr;
 		if (ce != nullptr && ce->kind == Entity_Builtin && ce->Builtin.id == BuiltinProc_raw_data && node->CallExpr.args.count == 1) {
 			cb_mark_addr_taken(p, node->CallExpr.args[0]);
 		}
 		if (cb_is_dyn_alloca_call(node)) {
 			p->has_dyn_alloca = true;
 		}
-		cb_collect_addr_taken(p, node->CallExpr.proc);
+		if (node->CallExpr.args.count == 1 && pe != nullptr &&
+		    (pe->tav.mode == Addressing_Type || (ce != nullptr && ce->kind == Entity_TypeName))) {
+			Type *dst_t = node->tav.type != nullptr ? node->tav.type : (pe->tav.type != nullptr ? pe->tav.type : ce->type);
+			cb_mark_addr_taken_if_any(p, dst_t, node->CallExpr.args[0]);
+		} else if (ce == nullptr || ce->kind != Entity_Builtin) {
+			Type *full_proc_type = (ce != nullptr && ce->kind == Entity_Procedure) ? proc_entity_full_type(ce) : (pe != nullptr ? pe->tav.type : nullptr);
+			Type *full_bt = full_proc_type != nullptr ? base_type(full_proc_type) : nullptr;
+			if (full_bt != nullptr && full_bt->kind == Type_Proc && full_bt->Proc.params != nullptr) {
+				TypeTuple *full_tup = &full_bt->Proc.params->Tuple;
+				isize full_count = full_tup->variables.count;
+				isize var_start = full_bt->Proc.variadic ? cast(isize)full_bt->Proc.variadic_index : full_count;
+				Type *var_elem_t = nullptr;
+				if (full_bt->Proc.variadic && var_start >= 0 && var_start < full_count) {
+					Type *slice_bt = full_tup->variables[var_start]->type != nullptr ? base_type(full_tup->variables[var_start]->type) : nullptr;
+					if (slice_bt != nullptr && slice_bt->kind == Type_Slice) {
+						var_elem_t = slice_bt->Slice.elem;
+					}
+				}
+				isize pos_i = 0;
+				for (Ast *a : node->CallExpr.args) {
+					if (a == nullptr) continue;
+					if (a->kind == Ast_FieldValue) {
+						if (a->FieldValue.field != nullptr && a->FieldValue.field->kind == Ast_Ident) {
+							String name = a->FieldValue.field->Ident.token.string;
+							for (isize fi = 0; fi < full_count; fi++) {
+								Entity *fe = full_tup->variables[fi];
+								if (fe != nullptr && fe->token.string == name) {
+									cb_mark_addr_taken_if_any(p, fe->type, a->FieldValue.value);
+									break;
+								}
+							}
+						}
+					} else if (pos_i < var_start) {
+						Type *arg_bt = a->tav.type != nullptr ? base_type(a->tav.type) : nullptr;
+						if (arg_bt != nullptr && arg_bt->kind == Type_Tuple && arg_bt->Tuple.variables.count > 1) {
+							pos_i += arg_bt->Tuple.variables.count;
+						} else {
+							cb_mark_addr_taken_if_any(p, full_tup->variables[pos_i]->type, a);
+							pos_i++;
+						}
+					} else if (full_bt->Proc.variadic && node->CallExpr.ellipsis.kind == Token_Invalid && var_elem_t != nullptr) {
+						cb_mark_addr_taken_if_any(p, var_elem_t, a);
+					}
+				}
+			}
+		}
+		cb_collect_addr_taken(p, node->CallExpr.proc, curr_proc_type);
 		for (Ast *a : node->CallExpr.args) {
 			if (a != nullptr && a->kind == Ast_FieldValue) {
-				cb_collect_addr_taken(p, a->FieldValue.value);
+				cb_collect_addr_taken(p, a->FieldValue.value, curr_proc_type);
 			} else {
-				cb_collect_addr_taken(p, a);
+				cb_collect_addr_taken(p, a, curr_proc_type);
 			}
 		}
 		break;
 	}
-	case Ast_CompoundLit:
+	case Ast_CompoundLit: {
+		Type *ct = node->tav.type != nullptr ? base_type(node->tav.type) : nullptr;
+		if (ct != nullptr) {
+			switch (ct->kind) {
+			case Type_Slice:
+			case Type_Array:
+			case Type_DynamicArray:
+			case Type_FixedCapacityDynamicArray:
+			case Type_EnumeratedArray: {
+				Type *elem_t = nullptr;
+				if (ct->kind == Type_Slice) elem_t = ct->Slice.elem;
+				else if (ct->kind == Type_Array) elem_t = ct->Array.elem;
+				else if (ct->kind == Type_DynamicArray) elem_t = ct->DynamicArray.elem;
+				else if (ct->kind == Type_FixedCapacityDynamicArray) elem_t = ct->FixedCapacityDynamicArray.elem;
+				else elem_t = ct->EnumeratedArray.elem;
+				if (cb_type_is_any(elem_t)) {
+					for (Ast *e : node->CompoundLit.elems) {
+						Ast *ve = (e != nullptr && e->kind == Ast_FieldValue) ? e->FieldValue.value : e;
+						cb_mark_addr_taken_if_any(p, elem_t, ve);
+					}
+				}
+				break;
+			}
+			case Type_Struct: {
+				isize fi = 0;
+				for (Ast *e : node->CompoundLit.elems) {
+					if (e == nullptr) continue;
+					if (e->kind == Ast_FieldValue && e->FieldValue.field != nullptr && e->FieldValue.field->kind == Ast_Ident) {
+						String fname = e->FieldValue.field->Ident.token.string;
+						Selection sel = lookup_field(ct, string_interner_insert(fname), false, true);
+						if (sel.entity != nullptr) {
+							cb_mark_addr_taken_if_any(p, sel.entity->type, e->FieldValue.value);
+						}
+					} else if (fi < ct->Struct.fields.count) {
+						cb_mark_addr_taken_if_any(p, ct->Struct.fields[fi]->type, e);
+						fi++;
+					}
+				}
+				break;
+			}
+			case Type_Map:
+				for (Ast *e : node->CompoundLit.elems) {
+					if (e != nullptr && e->kind == Ast_FieldValue) {
+						cb_mark_addr_taken_if_any(p, ct->Map.key, e->FieldValue.field);
+						cb_mark_addr_taken_if_any(p, ct->Map.value, e->FieldValue.value);
+					}
+				}
+				break;
+			}
+		}
 		for (Ast *e : node->CompoundLit.elems) {
 			if (e != nullptr && e->kind == Ast_FieldValue) {
-				cb_collect_addr_taken(p, e->FieldValue.value);
+				cb_collect_addr_taken(p, e->FieldValue.field, curr_proc_type);
+				cb_collect_addr_taken(p, e->FieldValue.value, curr_proc_type);
 			} else {
-				cb_collect_addr_taken(p, e);
+				cb_collect_addr_taken(p, e, curr_proc_type);
 			}
 		}
 		break;
+	}
 	case Ast_TernaryIfExpr:
-		cb_collect_addr_taken(p, node->TernaryIfExpr.cond);
-		cb_collect_addr_taken(p, node->TernaryIfExpr.x);
-		cb_collect_addr_taken(p, node->TernaryIfExpr.y);
+		cb_mark_addr_taken_if_any(p, node->tav.type, node->TernaryIfExpr.x);
+		cb_mark_addr_taken_if_any(p, node->tav.type, node->TernaryIfExpr.y);
+		cb_collect_addr_taken(p, node->TernaryIfExpr.cond, curr_proc_type);
+		cb_collect_addr_taken(p, node->TernaryIfExpr.x, curr_proc_type);
+		cb_collect_addr_taken(p, node->TernaryIfExpr.y, curr_proc_type);
 		break;
 	case Ast_TernaryWhenExpr:
-		cb_collect_addr_taken(p, node->TernaryWhenExpr.cond);
-		cb_collect_addr_taken(p, node->TernaryWhenExpr.x);
-		cb_collect_addr_taken(p, node->TernaryWhenExpr.y);
+		cb_mark_addr_taken_if_any(p, node->tav.type, node->TernaryWhenExpr.x);
+		cb_mark_addr_taken_if_any(p, node->tav.type, node->TernaryWhenExpr.y);
+		cb_collect_addr_taken(p, node->TernaryWhenExpr.cond, curr_proc_type);
+		cb_collect_addr_taken(p, node->TernaryWhenExpr.x, curr_proc_type);
+		cb_collect_addr_taken(p, node->TernaryWhenExpr.y, curr_proc_type);
 		break;
 	case Ast_OrElseExpr:
-		cb_collect_addr_taken(p, node->OrElseExpr.x);
-		cb_collect_addr_taken(p, node->OrElseExpr.y);
+		cb_mark_addr_taken_if_any(p, node->tav.type, node->OrElseExpr.x);
+		cb_mark_addr_taken_if_any(p, node->tav.type, node->OrElseExpr.y);
+		cb_collect_addr_taken(p, node->OrElseExpr.x, curr_proc_type);
+		cb_collect_addr_taken(p, node->OrElseExpr.y, curr_proc_type);
 		break;
 	case Ast_OrReturnExpr:
-		cb_collect_addr_taken(p, node->OrReturnExpr.expr);
+		cb_collect_addr_taken(p, node->OrReturnExpr.expr, curr_proc_type);
 		break;
 	case Ast_OrBranchExpr:
-		cb_collect_addr_taken(p, node->OrBranchExpr.expr);
+		cb_collect_addr_taken(p, node->OrBranchExpr.expr, curr_proc_type);
 		break;
 	case Ast_TypeCast:
-		cb_collect_addr_taken(p, node->TypeCast.expr);
+		if (node->TypeCast.token.kind == Token_cast) {
+			cb_mark_addr_taken_if_any(p, node->tav.type, node->TypeCast.expr);
+		}
+		cb_collect_addr_taken(p, node->TypeCast.expr, curr_proc_type);
 		break;
 	case Ast_TypeAssertion:
 		cb_mark_addr_taken(p, node->TypeAssertion.expr);
-		cb_collect_addr_taken(p, node->TypeAssertion.expr);
+		cb_collect_addr_taken(p, node->TypeAssertion.expr, curr_proc_type);
 		break;
 	case Ast_AutoCast:
-		cb_collect_addr_taken(p, node->AutoCast.expr);
+		cb_mark_addr_taken_if_any(p, node->tav.type, node->AutoCast.expr);
+		cb_collect_addr_taken(p, node->AutoCast.expr, curr_proc_type);
 		break;
 	case Ast_WhenStmt:
 		if (node->WhenStmt.is_cond_determined) {
-			cb_collect_addr_taken(p, node->WhenStmt.determined_cond ? node->WhenStmt.body : node->WhenStmt.else_stmt);
+			cb_collect_addr_taken(p, node->WhenStmt.determined_cond ? node->WhenStmt.body : node->WhenStmt.else_stmt, curr_proc_type);
 		}
 		break;
 	case Ast_WithStmt:
-		cb_collect_addr_taken(p, node->WithStmt.opener);
-		cb_collect_addr_taken(p, node->WithStmt.body);
+		cb_collect_addr_taken(p, node->WithStmt.opener, curr_proc_type);
+		cb_collect_addr_taken(p, node->WithStmt.body, curr_proc_type);
 		break;
 	case Ast_UsingStmt:
-		for (Ast *u : node->UsingStmt.list) cb_collect_addr_taken(p, u);
+		for (Ast *u : node->UsingStmt.list) cb_collect_addr_taken(p, u, curr_proc_type);
 		break;
 	case Ast_ProcLit: {
 		// Nested proc literals have their own SROA frame, but by-ref captures take the outer variable's address.

@@ -585,6 +585,17 @@ gb_internal cbValue cb_load_from_ptr(cbProcedure *p, ClValue ptr, Type *t) {
 	return v;
 }
 
+gb_internal cbValue cb_load_lvalue_from_ptr(cbProcedure *p, ClValue ptr, Type *t, bool unaligned, bool is_temp) {
+	cbValue v = cb_load_from_ptr(p, ptr, t);
+	if (unaligned) {
+		v.is_unaligned = true;
+	} else if (!is_temp) {
+		v.has_src_ptr = true;
+		v.src_ptr = ptr;
+	}
+	return v;
+}
+
 gb_internal ClValue cb_soa_col_elem_ptr(cbProcedure *p, Type *soa_t, ClValue soa_ptr, i32 col, ClValue soa_idx, Type *col_elem_t) {
 	i64 soff = type_offset_of(soa_t, col);
 	ClValue fbase = cb_soa_has_inline_columns(soa_t)
@@ -664,7 +675,7 @@ gb_internal cbValue cb_load_addr(cbProcedure *p, cbAddr addr) {
 		return v;
 	}
 	case cbAddr_Mem:
-		return cb_load_from_ptr(p, addr.ptr, addr.type);
+		return cb_load_lvalue_from_ptr(p, addr.ptr, addr.type, addr.unaligned, addr.is_temp);
 	case cbAddr_SoaElem: {
 		Type *soa_t = base_type(addr.soa_struct_type);
 		Type *elem_t = base_type(addr.type);

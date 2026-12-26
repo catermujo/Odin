@@ -44,6 +44,9 @@ struct cbValue {
 			isize    count;
 		} tuple;
 	};
+	bool    has_src_ptr;
+	bool    is_unaligned;
+	ClValue src_ptr;
 };
 
 enum cbLocalKind : u8 {
@@ -91,6 +94,8 @@ struct cbAddr {
 	ClValue    soa_idx;
 	Type      *soa_struct_type;
 	i32        soa_col_offset;
+	bool       unaligned;
+	bool       is_temp;
 };
 
 enum cbAbiArgKind : u8 {
@@ -325,6 +330,7 @@ gb_internal ClValue cb_as_scalar(cbProcedure *p, cbValue v);
 gb_internal ClValue cb_value_to_ptr(cbProcedure *p, cbValue v);
 gb_internal ClValue cb_alloc_temp_ptr(cbProcedure *p, i64 sz, i64 al);
 gb_internal cbValue cb_load_from_ptr(cbProcedure *p, ClValue ptr, Type *t);
+gb_internal cbValue cb_load_lvalue_from_ptr(cbProcedure *p, ClValue ptr, Type *t, bool unaligned = false, bool is_temp = false);
 gb_internal void    cb_store_to_ptr(cbProcedure *p, ClValue ptr, cbValue v, Type *dst_type);
 gb_internal ClValue cb_soa_col_elem_ptr(cbProcedure *p, Type *soa_t, ClValue soa_ptr, i32 col, ClValue soa_idx, Type *col_elem_t);
 gb_internal void    cb_soa_load_elem_rec(cbProcedure *p, Type *soa_t, ClValue soa_ptr, ClValue soa_idx, i32 *col, ClValue dst_ptr, Type *elem_t);
@@ -374,7 +380,7 @@ gb_internal ClDataId cb_get_map_info_data(cbGenerator *gen, Type *map_type);
 gb_internal void     cb_emit_type_info_data(cbGenerator *gen);
 
 // SROA & Inliner (cranelift_sroa_inline.cpp)
-gb_internal void     cb_collect_addr_taken(cbProcedure *p, Ast *node);
+gb_internal void     cb_collect_addr_taken(cbProcedure *p, Ast *node, Type *curr_proc_type = nullptr);
 gb_internal ClValue  cb_emit_union_tag_load(cbProcedure *p, cbValue uval, Type *ut);
 gb_internal cbLocal *cb_create_local(cbProcedure *p, Entity *e, Type *t, bool force_slot = false, bool zero_init = true);
 gb_internal cbValue  cb_pack_named_results(cbProcedure *p, Type *ret_type, Array<cbLocal *> const *nres);
