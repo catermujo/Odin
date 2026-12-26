@@ -1814,6 +1814,54 @@ gb_internal i32 asm_slot_list_count(Asm_arm64 *asm_ctx, Asm_arm64::Encoding cons
 }
 
 template <typename AsmCtx>
+gb_internal bool asm_slot_is_base_only(AsmCtx *asm_ctx, typename AsmCtx::Encoding const &form, int raw_slot) {
+	gb_unused(asm_ctx); gb_unused(form); gb_unused(raw_slot);
+	return false;
+}
+gb_internal bool asm_slot_is_base_only(Asm_arm64 *asm_ctx, Asm_arm64::Encoding const &form, int raw_slot) {
+	gb_unused(asm_ctx);
+	if (raw_slot < 0 || raw_slot >= gb_count_of(form.enc)) {
+		return false;
+	}
+	return form.enc[raw_slot] == Asm_arm64::ENC_OFFSET_BASE_A;
+}
+
+template <typename AsmCtx>
+gb_internal i64 asm_simd_post_expected_bytes(AsmCtx *asm_ctx, typename AsmCtx::Encoding const &form) {
+	gb_unused(asm_ctx); gb_unused(form);
+	return 0;
+}
+gb_internal i64 asm_simd_post_expected_bytes(Asm_arm64 *asm_ctx, Asm_arm64::Encoding const &form) {
+	i64 cnt = asm_slot_list_count(asm_ctx, form, 0);
+	if (cnt == 0) {
+		cnt = 1;
+	}
+	auto op0 = form.ops[0];
+	i64 elem_bytes = 0;
+	switch (op0) {
+	case Asm_arm64::OP_V_ELEM_B: elem_bytes = 1; break;
+	case Asm_arm64::OP_V_ELEM_H: elem_bytes = 2; break;
+	case Asm_arm64::OP_V_ELEM_S: elem_bytes = 4; break;
+	case Asm_arm64::OP_V_ELEM_D: elem_bytes = 8; break;
+	}
+	if (elem_bytes > 0) {
+		return cnt * elem_bytes;
+	}
+	if (form.mnemonic == Asm_arm64::M_LD1R || form.mnemonic == Asm_arm64::M_LD2R ||
+	    form.mnemonic == Asm_arm64::M_LD3R || form.mnemonic == Asm_arm64::M_LD4R) {
+		i32 eb = asm_slot_elem_bits(asm_ctx, op0);
+		return eb > 0 ? cnt * (eb / 8) : 0;
+	}
+	switch (op0) {
+	case Asm_arm64::OP_V_8B:  case Asm_arm64::OP_V_4H:  case Asm_arm64::OP_V_2S:  case Asm_arm64::OP_V_1D:
+		return cnt * 8;
+	case Asm_arm64::OP_V_16B: case Asm_arm64::OP_V_8H:  case Asm_arm64::OP_V_4S:  case Asm_arm64::OP_V_2D:
+		return cnt * 16;
+	}
+	return 0;
+}
+
+template <typename AsmCtx>
 gb_internal bool asm_slot_is_simd_post(AsmCtx *asm_ctx, typename AsmCtx::Encoding const &form, int raw_slot) {
 	gb_unused(asm_ctx); gb_unused(form); gb_unused(raw_slot);
 	return false;
@@ -2597,17 +2645,36 @@ gb_internal bool check_mnemonic(AsmCtx *asm_ctx, CheckerContext *ctx, Entity *tm
 		// Handle clobbering from mnemonic
 		auto clobber = clobber_forms[valid_form_index];
 
-		// Validate register post-increment (`#post [base + stride]`) is only used on forms that encode it.
+		// Validate AArch64 base-only (`[base]`) and SIMD post-index (`#post [base + imm|reg]`) forms.
 		if (build_context.metrics.arch == TargetArch_arm64) {
 			auto const &vf = forms[valid_form_index];
 			for_array(oi, operands) {
 				Ast *oe = operands[oi].expr;
-				if (oe->kind == Ast_AsmMemoryOperand &&
-				    oe->AsmMemoryOperand.kind == AsmMemoryOperand_Post &&
+				if (oe->kind != Ast_AsmMemoryOperand) {
+					continue;
+				}
+				int raw_slot = is_pseudo ? user_operand_target_index(cast(int)oi) : asm_form_operand_slot(asm_ctx, vf, cast(int)oi);
+				if (oe->AsmMemoryOperand.kind == AsmMemoryOperand_Post &&
 				    oe->AsmMemoryOperand.classify.index != nullptr) {
-					int raw_slot = is_pseudo ? user_operand_target_index(cast(int)oi) : asm_form_operand_slot(asm_ctx, vf, cast(int)oi);
 					if (!asm_slot_is_simd_post(asm_ctx, vf, raw_slot)) {
 						error(oe, "'%.*s' does not support register post-increment; use a constant offset", LIT(name));
+					}
+				} else if (asm_slot_is_base_only(asm_ctx, vf, raw_slot)) {
+					auto const &cls = oe->AsmMemoryOperand.classify;
+					if (oe->AsmMemoryOperand.kind != AsmMemoryOperand_Default ||
+					    cls.index != nullptr ||
+					    (cls.has_disp_const && cls.disp_total != 0) ||
+					    cls.label != nullptr) {
+						error(oe, "'%.*s' only supports a bare '[base]' memory operand without an offset or index", LIT(name));
+					}
+				} else if (asm_slot_is_simd_post(asm_ctx, vf, raw_slot)) {
+					auto const &cls = oe->AsmMemoryOperand.classify;
+					if (oe->AsmMemoryOperand.kind == AsmMemoryOperand_Post && cls.index == nullptr) {
+						i64 expected = asm_simd_post_expected_bytes(asm_ctx, vf);
+						if (expected > 0 && (!cls.has_disp_const || cls.disp_total != expected)) {
+							error(oe, "'%.*s' #post immediate offset must equal the transfer size (%lld bytes), got %lld",
+							      LIT(name), cast(long long)expected, cast(long long)cls.disp_total);
+						}
 					}
 				}
 			}
