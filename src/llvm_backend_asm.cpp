@@ -201,12 +201,14 @@ struct lbAsmGenerate {
 
 		// Per-operand bookkeeping, indexed the same as `ops` (via total_index).
 		auto op_number = slice_make<i32>(temporary_allocator(), ops->count);
-		auto ret_slot  = slice_make<i32>(temporary_allocator(), ops->count);
-		auto tie_op    = slice_make<i32>(temporary_allocator(), ops->count);
+		auto ret_slot    = slice_make<i32> (temporary_allocator(), ops->count);
+		auto tie_op      = slice_make<i32> (temporary_allocator(), ops->count);
+		auto widened_ret = slice_make<bool>(temporary_allocator(), ops->count);
 		for_array(i, *ops) {
-			op_number[i] = -1;
-			ret_slot [i] = -1;
-			tie_op   [i] = -1;
+			op_number[i]   = -1;
+			ret_slot [i]   = -1;
+			tie_op   [i]   = -1;
+			widened_ret[i] = false;
 		}
 
 		i32 next_op = 0; // running $N counter (outputs first, then inputs)
@@ -260,13 +262,20 @@ struct lbAsmGenerate {
 			if (is_alloc_scratch || tmpl_node->instructions.count > 1) {
 				raw("&");
 			}
+			bool widen_x = false;
 			if (e.pin.len != 0) {
 				clobber("{", e.pin, "}");
 			} else {
-				raw(this->class_letter(e.reg_class));
+				char const *cls = this->decl_class_letter(tmpl_node, i, e);
+				raw(cls);
+				widen_x = this->needs_v128_for_constraint(cls);
 			}
 
 			LLVMTypeRef ty = (is_alloc_scratch || is_overwritten) ? lb_type(m, e.entity->type) : this->output_llvm_type(m, e);
+			if (widen_x && type_size_of(e.entity->type) == 8) {
+				ty = LLVMVectorType(LLVMInt64TypeInContext(ctx), 2);
+				widened_ret[i] = true;
+			}
 
 			ret_slot[i] = cast(i32)ret_types.count;
 			array_add(&ret_types, ty);
@@ -291,28 +300,47 @@ struct lbAsmGenerate {
 			sep();
 			lbValue v = args[e.param_index];
 
+			auto widen_if_64 = [&](LLVMValueRef val, bool do_widen) -> LLVMValueRef {
+				if (!do_widen) {
+					return val;
+				}
+				LLVMTypeRef i64_ty = LLVMInt64TypeInContext(ctx);
+				LLVMTypeRef v2i64  = LLVMVectorType(i64_ty, 2);
+				LLVMTypeRef vt     = LLVMTypeOf(val);
+				if (vt == v2i64) {
+					return val;
+				}
+				LLVMValueRef as_i64 = (vt == i64_ty) ? val : LLVMBuildBitCast(p->builder, val, i64_ty, "");
+				LLVMValueRef zero   = LLVMConstInt(LLVMInt32TypeInContext(ctx), 0, false);
+				return LLVMBuildInsertElement(p->builder, LLVMGetUndef(v2i64), as_i64, zero, "");
+			};
+
 			if (e.tie >= 0) {
 				// Tied read-write input: a matching constraint referencing the tied
 				// output's operand number (e.g. "0").
 				i32 n = op_number[e.tie];
 				GB_ASSERT(n >= 0);
 				constraints = gb_string_append_fmt(constraints, "%d", n);
-				add_input_value(&param_types, &call_args, v.value);
+				add_input_value(&param_types, &call_args, widen_if_64(v.value, widened_ret[e.tie] && type_size_of(v.type) == 8));
 			} else if (e.overwritten) {
 				GB_ASSERT(tie_op[i] >= 0);
 				constraints = gb_string_append_fmt(constraints, "%d", tie_op[i]);
-				add_input_value(&param_types, &call_args, v.value);
+				add_input_value(&param_types, &call_args, widen_if_64(v.value, widened_ret[i] && type_size_of(v.type) == 8));
 			} else {
 				switch (e.kind) {
 				case AsmTemplateEntityDecl_Register:
-				case AsmTemplateEntityDecl_Memory:
+				case AsmTemplateEntityDecl_Memory: {
+					bool widen_x = false;
 					if (e.pin.len != 0) {
 						clobber("{", e.pin, "}");
 					} else {
-						raw(this->class_letter(e.reg_class));
+						char const *cls = this->decl_class_letter(tmpl_node, i, e);
+						raw(cls);
+						widen_x = this->needs_v128_for_constraint(cls);
 					}
-					add_input_value(&param_types, &call_args, v.value);
+					add_input_value(&param_types, &call_args, widen_if_64(v.value, widen_x && type_size_of(v.type) == 8));
 					break;
+				}
 				case AsmTemplateEntityDecl_Immediate: {
 					Type *ct = core_type(v.type);
 					LLVMValueRef imm = v.value;
@@ -570,6 +598,12 @@ struct lbAsmGenerate {
 			if (ret_types.count != 1) {
 				v = LLVMBuildExtractValue(p->builder, call, cast(unsigned)ret_slot[i], "");
 			}
+			if (widened_ret[i]) {
+				LLVMTypeRef want = lb_type(m, this->result_type_of(e));
+				LLVMValueRef zero = LLVMConstInt(LLVMInt32TypeInContext(ctx), 0, false);
+				LLVMValueRef lo = LLVMBuildExtractElement(p->builder, v, zero, "");
+				v = (LLVMTypeOf(lo) == want) ? lo : LLVMBuildBitCast(p->builder, lo, want, "");
+			}
 
 			// A flag output is delivered as i8; coerce it to the declared result type.
 			// zext (not sext) is correct: a flag output is 0 or 1.
@@ -623,6 +657,12 @@ struct lbAsmGenerate {
 
 	virtual bool        is_indirect_control_transfer(AstAsmInstruction *instr)                                            = 0;
 	virtual char const *class_letter                (AsmRegClass rc)                                                      = 0;
+	virtual char const *decl_class_letter           (AstAsmTemplate *tmpl_node, isize decl_index, AsmTemplateEntityDecl const &e) {
+		return this->class_letter(e.reg_class);
+	}
+	virtual bool        needs_v128_for_constraint   (char const *cls) {
+		return false;
+	}
 	virtual void        write_constant_operand      (Ast *op, u32 flags)                                                  = 0;
 	virtual void        write_operand               (Slice<i32> const &op_number, Ast *op, u32 flags)                     = 0;
 	virtual bool        reverse_operand_order       ()                                                                    = 0; // Intel dst-first -> AT&T src-first?
@@ -1501,6 +1541,23 @@ struct lbAsmGenerate_arm64 : lbAsmGenerate {
 		return form.enc[i] == Asm_arm64::ENC_VD_LIST1 || form.enc[i] == Asm_arm64::ENC_VN_LIST1;
 	}
 
+	// AArch64 NEON by-element halfword multiply/widening ops encode Vm in 4 bits
+	// (v0..v15 only); LLVM's AArch64 "x" inline-asm constraint restricts to v0..v15.
+	bool arm64_is_v0_v15_slot(AstAsmInstruction *instr, isize i) {
+		if (instr == nullptr || instr->mnemonic == 0 || instr->valid_form_index < 0) {
+			return false;
+		}
+		auto forms = g_asm_arm64.encoding_forms(instr->mnemonic);
+		if (instr->valid_form_index >= forms.count) {
+			return false;
+		}
+		auto const &form = forms[instr->valid_form_index];
+		if (i < 0 || i >= cast(isize)gb_count_of(form.ops)) {
+			return false;
+		}
+		return form.ops[i] == Asm_arm64::OP_V_ELEM_H && form.enc[i] == Asm_arm64::ENC_VM;
+	}
+
 	String arm64_arrangement_suffix(AstAsmInstruction *instr, isize i, Type *operand_type) {
 		if (instr->mnemonic == 0 || instr->valid_form_index < 0) {
 			return {};
@@ -1563,6 +1620,48 @@ struct lbAsmGenerate_arm64 : lbAsmGenerate {
 			GB_PANIC("asm: unknown reg class");
 			return "r";
 		}
+	}
+
+	char const *decl_class_letter(AstAsmTemplate *tmpl_node, isize decl_index, AsmTemplateEntityDecl const &e) override {
+		if (e.reg_class == AsmRegClass_Vector || e.reg_class == AsmRegClass_Float) {
+			for (Ast *node : tmpl_node->instructions) {
+				if (node->kind != Ast_AsmInstruction) {
+					continue;
+				}
+				AstAsmInstruction *instr = &node->AsmInstruction;
+				for_array(opi, instr->operands) {
+					if (!this->arm64_is_v0_v15_slot(instr, opi)) {
+						continue;
+					}
+					Ast *op = unparen_expr(instr->operands[opi]);
+					if (op == nullptr || op->kind != Ast_IndexExpr) {
+						continue;
+					}
+					Ast *base = unparen_expr(op->IndexExpr.expr);
+					if (base == nullptr || base->kind != Ast_Ident) {
+						continue;
+					}
+					Entity *be = entity_of_node(base);
+					if (be == nullptr) {
+						continue;
+					}
+					auto *ed = entity_op(be);
+					if (ed == nullptr) {
+						continue;
+					}
+					isize root = (ed->view_of >= 0) ? ed->view_of : ed->total_index;
+					if (root == decl_index || (root >= 0 && root < this->ops->count && (*this->ops)[root].tie == decl_index)) {
+						return "x";
+					}
+				}
+			}
+		}
+		return this->class_letter(e.reg_class);
+	}
+
+	bool needs_v128_for_constraint(char const *cls) override {
+		// LLVM's AArch64 "x" (v0..v15) constraint rejects 64-bit types such as <4 x i16>.
+		return cls != nullptr && cls[0] == 'x' && cls[1] == 0;
 	}
 
 	// BR/BLR/RET take a bare register operand; there is no AT&T '*' indirection to
