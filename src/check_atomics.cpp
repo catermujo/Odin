@@ -127,6 +127,7 @@ struct AtomicReport {
 
 struct AtomicAccess {
 	Entity *  location;
+	i64       index;
 	Ast *     call;
 	DeclInfo *decl;
 	bool      store;
@@ -206,6 +207,7 @@ gb_internal void check_atomic_scan        (AtomicScan *s, Ast *node, bool addr);
 gb_internal void check_atomic_scan_arm    (AtomicScan *s, Ast *branch, i32 arm, Ast *node);
 gb_internal void check_atomic_scan_clauses(AtomicScan *s, Ast *node, Ast *body);
 gb_internal void check_atomic_infer       (PtrSet<DeclInfo *> *inferring, DeclInfo *decl);
+gb_internal bool check_atomic_encloses    (Slice<AtomicArm> const &outer, Slice<AtomicArm> const &inner);
 
 gb_internal Entity *check_atomic_field(Type *t, String const &name, UsingPath const *path=nullptr) {
 	t = base_type(type_deref(t));
@@ -277,6 +279,26 @@ gb_internal Entity *check_atomic_location(Ast *expr) {
 			return nullptr;
 		}
 	}
+}
+
+gb_internal i64 check_atomic_index(Ast *expr) {
+	expr = unparen_expr(expr);
+	if (expr->kind != Ast_IndexExpr) {
+		return -1;
+	}
+	ast_node(ie, IndexExpr, expr);
+	Type *t = base_type(ie->expr->tav.type);
+	if (t == nullptr || (t->kind != Type_Array && t->kind != Type_EnumeratedArray && t->kind != Type_FixedCapacityDynamicArray)) {
+		return -1;
+	}
+	if (unparen_expr(ie->expr)->kind == Ast_IndexExpr) {
+		return -1;
+	}
+	if (ie->index->tav.mode == Addressing_Constant && ie->index->tav.value().kind == ExactValue_Integer) {
+		i64 idx = exact_value_to_i64(ie->index->tav.value());
+		return idx >= 0 ? idx : -1;
+	}
+	return -1;
 }
 
 gb_internal Entity *check_atomic_local(Ast *expr) {
@@ -722,6 +744,98 @@ gb_internal bool check_atomic_seq_cst_ordered(PtrMap<DeclInfo *, AtomicProcedure
 	return false;
 }
 
+gb_internal Entity *check_atomic_barrier_location(PtrMap<Ast *, Entity *> *rmw_barriers, Ast *call) {
+	if (Entity **rmw = map_get(rmw_barriers, call)) {
+		return *rmw;
+	}
+	Ast *proc_expr = unparen_expr(call->CallExpr.proc);
+	Entity *e = entity_of_node(proc_expr);
+	if (e == nullptr || e->kind != Entity_Procedure) {
+		return nullptr;
+	}
+	OdinAtomicMemoryOrder sync_order = cast(OdinAtomicMemoryOrder)entity_procedure_cold(e)->synchronizes;
+	if (!check_atomic_order_acquires(sync_order) || entity_procedure_cold(e)->synchronizes_shared) {
+		return nullptr;
+	}
+	Ast *arg = check_atomic_call_argument(call, e, 0);
+	if (arg == nullptr) {
+		return nullptr;
+	}
+	arg = unparen_expr(arg);
+	if (arg->kind == Ast_UnaryExpr && arg->UnaryExpr.op.kind == Token_And) {
+		return check_atomic_location(arg->UnaryExpr.expr);
+	}
+	return check_atomic_location(arg);
+}
+
+gb_internal bool check_atomic_has_dominating_barrier(AtomicProcedure *p, PtrMap<Ast *, Entity *> *rmw_barriers, AtomicStoreLoad const &sl, Entity *barrier_loc) {
+	AtomicPlace *store_place = map_get(&p->places, sl.store->call);
+	AtomicPlace *load_place  = map_get(&p->places, sl.load->call);
+	TokenPos from = ast_token(sl.store->call).pos;
+	TokenPos to   = ast_token(sl.load->call).pos;
+	for (auto const &place : p->places) {
+		if (place.value.deferred) {
+			continue;
+		}
+		TokenPos pos = ast_token(place.key).pos;
+		if (token_pos_cmp(from, pos) >= 0 || token_pos_cmp(pos, to) >= 0) {
+			continue;
+		}
+		bool covers = (load_place == nullptr && store_place == nullptr) ||
+		              (load_place != nullptr && check_atomic_encloses(place.value.arms, load_place->arms)) ||
+		              (store_place != nullptr && check_atomic_encloses(place.value.arms, store_place->arms));
+		if (!covers) {
+			continue;
+		}
+		if (check_atomic_barrier_location(rmw_barriers, place.key) == barrier_loc) {
+			return true;
+		}
+	}
+	return false;
+}
+
+gb_internal bool check_atomic_pair_mutually_ordered(PtrMap<DeclInfo *, AtomicProcedure> *procedures, PtrMap<Ast *, Entity *> *rmw_barriers, AtomicStoreLoad const &x, AtomicStoreLoad const &y) {
+	AtomicProcedure *px = check_atomic_procedure(procedures, x.store->decl);
+	AtomicProcedure *py = check_atomic_procedure(procedures, y.store->decl);
+	AtomicPlace *x_store_place = map_get(&px->places, x.store->call);
+	AtomicPlace *x_load_place  = map_get(&px->places, x.load->call);
+	TokenPos x_from = ast_token(x.store->call).pos;
+	TokenPos x_to   = ast_token(x.load->call).pos;
+	for (auto const &place : px->places) {
+		if (place.value.deferred) {
+			continue;
+		}
+		TokenPos pos = ast_token(place.key).pos;
+		if (token_pos_cmp(x_from, pos) >= 0 || token_pos_cmp(pos, x_to) >= 0) {
+			continue;
+		}
+		bool covers = (x_load_place == nullptr && x_store_place == nullptr) ||
+		              (x_load_place != nullptr && check_atomic_encloses(place.value.arms, x_load_place->arms)) ||
+		              (x_store_place != nullptr && check_atomic_encloses(place.value.arms, x_store_place->arms));
+		if (!covers) {
+			continue;
+		}
+		if (Entity *bloc = check_atomic_barrier_location(rmw_barriers, place.key)) {
+			if (check_atomic_has_dominating_barrier(py, rmw_barriers, y, bloc)) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+gb_internal int check_atomic_access_key_cmp(AtomicAccess const *a, AtomicAccess const *b) {
+	uintptr xa = cast(uintptr)a->location;
+	uintptr xb = cast(uintptr)b->location;
+	if (xa != xb) {
+		return xa < xb ? -1 : +1;
+	}
+	if (a->index != b->index) {
+		return a->index < b->index ? -1 : +1;
+	}
+	return 0;
+}
+
 gb_internal int check_atomic_access_cmp(void const *a, void const *b) {
 	AtomicAccess const *x = cast(AtomicAccess const *)a;
 	AtomicAccess const *y = cast(AtomicAccess const *)b;
@@ -737,23 +851,11 @@ gb_internal int check_atomic_access_cmp(void const *a, void const *b) {
 gb_internal int check_atomic_store_load_cmp(void const *a, void const *b) {
 	AtomicStoreLoad const *x = cast(AtomicStoreLoad const *)a;
 	AtomicStoreLoad const *y = cast(AtomicStoreLoad const *)b;
-	uintptr xs = cast(uintptr)x->store->location;
-	uintptr ys = cast(uintptr)y->store->location;
-	if (xs != ys) {
-		if (xs < ys) {
-			return -1;
-		}
-		return +1;
+	int sc = check_atomic_access_key_cmp(x->store, y->store);
+	if (sc != 0) {
+		return sc;
 	}
-	uintptr xl = cast(uintptr)x->load->location;
-	uintptr yl = cast(uintptr)y->load->location;
-	if (xl != yl) {
-		if (xl < yl) {
-			return -1;
-		}
-		return +1;
-	}
-	return 0;
+	return check_atomic_access_key_cmp(x->load, y->load);
 }
 
 gb_internal int check_atomic_report_cmp(void const *a, void const *b) {
@@ -1571,6 +1673,10 @@ gb_internal void check_atomics(Checker *c) {
 	map_init(&volatiles, 0);
 	defer (map_destroy(&volatiles));
 
+	PtrMap<Ast *, Entity *> rmw_barriers = {};
+	map_init(&rmw_barriers, 0);
+	defer (map_destroy(&rmw_barriers));
+
 	for (CheckedAtomic const &a : atomics) {
 		if (a.id == BuiltinProc_atomic_thread_fence || a.id == BuiltinProc_atomic_signal_fence) {
 			continue;
@@ -1692,7 +1798,10 @@ gb_internal void check_atomics(Checker *c) {
 		// seq_cst, by default or not, is not asked for as acquire or release ordering is, so it is never reported
 		bool reported = explicit_order && order != OdinAtomicMemoryOrder_seq_cst && ast_file_analysis(call->file(), AnalysisFlag_Atomic);
 		if (a.futex == ProcedureFutex_None && a.decl != nullptr && reads != writes) {
-			array_add(&accesses, AtomicAccess{e, call, a.decl, writes, order == OdinAtomicMemoryOrder_seq_cst});
+			array_add(&accesses, AtomicAccess{e, check_atomic_index(ptr->UnaryExpr.expr), call, a.decl, writes, order == OdinAtomicMemoryOrder_seq_cst});
+		}
+		if (a.futex == ProcedureFutex_None && reads && writes && check_atomic_order_acquires(order) && check_atomic_order_releases(order)) {
+			map_set(&rmw_barriers, call, e);
 		}
 
 		check_atomic_first(&uses.first, call);
@@ -1876,7 +1985,8 @@ gb_internal void check_atomics(Checker *c) {
 			}
 			for (isize j = i+1; j < accesses.count && accesses[j].decl == store.decl; j++) {
 				AtomicAccess const &load = accesses[j];
-				if (!load.store && load.location != store.location) {
+				bool distinct = load.location != store.location || (load.index >= 0 && store.index >= 0 && load.index != store.index);
+				if (!load.store && distinct) {
 					array_add(&store_loads, AtomicStoreLoad{&store, &load});
 				}
 			}
@@ -1889,14 +1999,16 @@ gb_internal void check_atomics(Checker *c) {
 			}
 			AtomicStoreLoad const &x = store_loads[start];
 
-			if (cast(uintptr)x.store->location > cast(uintptr)x.load->location) {
+			if (check_atomic_access_key_cmp(x.store, x.load) > 0) {
 				continue;
 			}
 
 			AtomicAccess reverse_store = {};
 			AtomicAccess reverse_load  = {};
 			reverse_store.location = x.load->location;
+			reverse_store.index    = x.load->index;
 			reverse_load.location  = x.store->location;
+			reverse_load.index     = x.store->index;
 
 			AtomicStoreLoad reverse = {&reverse_store, &reverse_load};
 
@@ -1924,24 +2036,34 @@ gb_internal void check_atomics(Checker *c) {
 			Ast *y_unordered = nullptr;
 			Ast *x_first = nullptr;
 			Ast *y_first = nullptr;
-			for (isize k = start; k < i; k++) {
-				AtomicStoreLoad const &sl = store_loads[k];
-				if (!check_atomic_may_precede(check_atomic_procedure(&procedures, sl.store->decl), sl.store->call, sl.load->call)) {
+			for (isize kx = start; kx < i; kx++) {
+				AtomicStoreLoad const &sl_x = store_loads[kx];
+				AtomicProcedure *px = check_atomic_procedure(&procedures, sl_x.store->decl);
+				if (!check_atomic_may_precede(px, sl_x.store->call, sl_x.load->call)) {
 					continue;
 				}
-				check_atomic_first(&x_first, sl.store->call);
-				if (!check_atomic_seq_cst_ordered(&procedures, sl)) {
-					check_atomic_first(&x_unordered, sl.store->call);
-				}
-			}
-			for (isize k = lo; k < end; k++) {
-				AtomicStoreLoad const &sl = store_loads[k];
-				if (!check_atomic_may_precede(check_atomic_procedure(&procedures, sl.store->decl), sl.store->call, sl.load->call)) {
-					continue;
-				}
-				check_atomic_first(&y_first, sl.store->call);
-				if (!check_atomic_seq_cst_ordered(&procedures, sl)) {
-					check_atomic_first(&y_unordered, sl.store->call);
+				check_atomic_first(&x_first, sl_x.store->call);
+				bool x_seq = check_atomic_seq_cst_ordered(&procedures, sl_x);
+				for (isize ky = lo; ky < end; ky++) {
+					AtomicStoreLoad const &sl_y = store_loads[ky];
+					AtomicProcedure *py = check_atomic_procedure(&procedures, sl_y.store->decl);
+					if (!check_atomic_may_precede(py, sl_y.store->call, sl_y.load->call)) {
+						continue;
+					}
+					check_atomic_first(&y_first, sl_y.store->call);
+					bool y_seq = check_atomic_seq_cst_ordered(&procedures, sl_y);
+					if (x_seq && y_seq) {
+						continue;
+					}
+					if (check_atomic_pair_mutually_ordered(&procedures, &rmw_barriers, sl_x, sl_y)) {
+						continue;
+					}
+					if (!x_seq) {
+						check_atomic_first(&x_unordered, sl_x.store->call);
+					}
+					if (!y_seq) {
+						check_atomic_first(&y_unordered, sl_y.store->call);
+					}
 				}
 			}
 			if (x_first == nullptr || y_first == nullptr) {

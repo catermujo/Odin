@@ -172,3 +172,106 @@ Pair :: struct #align(8) {
 pair: Pair
 pair_narrow :: proc() -> u32 { return intrinsics.atomic_load(&pair.a) }
 pair_wide :: proc() -> u64 { return intrinsics.atomic_load((^u64)(&pair.a)) } // warning
+
+// Distinct constant array indices do not form a Dekker pair
+arr_a: [2]u32
+arr_b: u32
+arr_distinct_1 :: proc() -> u32 {
+	intrinsics.atomic_store_explicit(&arr_a[0], 1, .Release)
+	return intrinsics.atomic_load_explicit(&arr_b, .Acquire)
+}
+arr_distinct_2 :: proc() -> u32 {
+	intrinsics.atomic_store_explicit(&arr_b, 1, .Release)
+	return intrinsics.atomic_load_explicit(&arr_a[1], .Acquire)
+}
+
+// Real Dekker on distinct constant array elements
+arr_dekker: [2]u32
+arr_dekker_1 :: proc() -> u32 {
+	intrinsics.atomic_store_explicit(&arr_dekker[0], 1, .Release) // warning
+	return intrinsics.atomic_load_explicit(&arr_dekker[1], .Acquire)
+}
+arr_dekker_2 :: proc() -> u32 {
+	intrinsics.atomic_store_explicit(&arr_dekker[1], 1, .Release)
+	return intrinsics.atomic_load_explicit(&arr_dekker[0], .Acquire)
+}
+
+// Store-load separated on both sides by the same exclusive mutex
+mu_shared: sync.Mutex
+mu_a, mu_b: u32
+mu_ordered_1 :: proc() -> u32 {
+	intrinsics.atomic_store_explicit(&mu_a, 1, .Release)
+	sync.mutex_lock(&mu_shared)
+	defer sync.mutex_unlock(&mu_shared)
+	return intrinsics.atomic_load_explicit(&mu_b, .Acquire)
+}
+mu_ordered_2 :: proc() -> u32 {
+	intrinsics.atomic_store_explicit(&mu_b, 1, .Release)
+	sync.mutex_lock(&mu_shared)
+	defer sync.mutex_unlock(&mu_shared)
+	return intrinsics.atomic_load_explicit(&mu_a, .Acquire)
+}
+
+// Store-load separated on both sides by the same .Acq_Rel RMW barrier
+rmw_barrier: i32
+rmw_a, rmw_b: u32
+rmw_ordered_1 :: proc() -> u32 {
+	intrinsics.atomic_store_explicit(&rmw_a, 1, .Release)
+	intrinsics.atomic_sub_explicit(&rmw_barrier, 1, .Acq_Rel)
+	return intrinsics.atomic_load_explicit(&rmw_b, .Acquire)
+}
+rmw_ordered_2 :: proc() -> u32 {
+	intrinsics.atomic_store_explicit(&rmw_b, 1, .Release)
+	intrinsics.atomic_sub_explicit(&rmw_barrier, 1, .Acq_Rel)
+	return intrinsics.atomic_load_explicit(&rmw_a, .Acquire)
+}
+
+// Store-load with lock on only one side still warns
+mu_one: sync.Mutex
+mu_one_a, mu_one_b: u32
+mu_one_1 :: proc() -> u32 {
+	intrinsics.atomic_store_explicit(&mu_one_a, 1, .Release)
+	sync.mutex_lock(&mu_one)
+	defer sync.mutex_unlock(&mu_one)
+	return intrinsics.atomic_load_explicit(&mu_one_b, .Acquire)
+}
+mu_one_2 :: proc() -> u32 {
+	intrinsics.atomic_store_explicit(&mu_one_b, 1, .Release) // warning
+	return intrinsics.atomic_load_explicit(&mu_one_a, .Acquire)
+}
+
+// Store-load separated by the same mutex inside the store's branch arm
+mu_arm: sync.Mutex
+mu_arm_a, mu_arm_b: u32
+mu_arm_1 :: proc(cond: bool) -> u32 {
+	if cond {
+		intrinsics.atomic_store_explicit(&mu_arm_a, 1, .Release)
+		sync.mutex_lock(&mu_arm)
+		sync.mutex_unlock(&mu_arm)
+	}
+	return intrinsics.atomic_load_explicit(&mu_arm_b, .Acquire)
+}
+mu_arm_2 :: proc() -> u32 {
+	intrinsics.atomic_store_explicit(&mu_arm_b, 1, .Release)
+	sync.mutex_lock(&mu_arm)
+	defer sync.mutex_unlock(&mu_arm)
+	return intrinsics.atomic_load_explicit(&mu_arm_a, .Acquire)
+}
+
+// Conditional mutex in a separate arm enclosing neither store nor load still warns
+mu_cond: sync.Mutex
+mu_cond_a, mu_cond_b: u32
+mu_cond_1 :: proc(cond: bool) -> u32 {
+	intrinsics.atomic_store_explicit(&mu_cond_a, 1, .Release) // warning
+	if cond {
+		sync.mutex_lock(&mu_cond)
+		sync.mutex_unlock(&mu_cond)
+	}
+	return intrinsics.atomic_load_explicit(&mu_cond_b, .Acquire)
+}
+mu_cond_2 :: proc() -> u32 {
+	intrinsics.atomic_store_explicit(&mu_cond_b, 1, .Release)
+	sync.mutex_lock(&mu_cond)
+	defer sync.mutex_unlock(&mu_cond)
+	return intrinsics.atomic_load_explicit(&mu_cond_a, .Acquire)
+}
