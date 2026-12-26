@@ -58,6 +58,7 @@ Feature :: enum u8 {
 	FP16,         // half-precision FP arithmetic
 	BF16,         // BFloat16
 	DOT,          // SDOT/UDOT integer dot product
+	I8MM,         // USDOT/SMMLA/UMMLA/USMMLA int8 matrix multiply
 	PAC,          // Pointer Authentication
 	BTI,          // Branch Target Indicator
 	MTE,          // Memory Tagging
