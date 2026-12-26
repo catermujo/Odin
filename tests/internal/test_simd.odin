@@ -159,6 +159,44 @@ simd_select_const_ops :: proc(t: ^testing.T) {
 	testing.expect_value(t, simd.to_array(intrinsics.simd_select(bmask, fx, fy)), [4]f32{-1, 2.5, 3.5, -4})
 }
 
+// simd_select and simd_shl/shr permit condition / shift vectors whose element width differs
+// from the value vector (e.g. #simd[4]bool or #simd[4]u8 with #simd[4]f32 / #simd[4]u32).
+@(test)
+simd_select_and_shift_mismatched_lane_widths :: proc(t: ^testing.T) {
+	Holder :: struct {
+		val:  #simd[4]f32,
+		mask: #simd[4]bool,
+	}
+
+	h := Holder{
+		val  = {10, 20, 30, 40},
+		mask = {true, false, true, false},
+	}
+	alt: #simd[4]f32 = {1, 2, 3, 4}
+	testing.expect_value(t, simd.to_array(intrinsics.simd_select(h.mask, alt, h.val)), [4]f32{1, 20, 3, 40})
+
+	m_u8: #simd[4]u8 = {0, 1, 255, 0}
+	testing.expect_value(t, simd.to_array(intrinsics.simd_select(m_u8, alt, h.val)), [4]f32{10, 2, 3, 40})
+
+	m_u16: #simd[4]u16 = {1, 0, 0, 2}
+	testing.expect_value(t, simd.to_array(intrinsics.simd_select(m_u16, alt, h.val)), [4]f32{1, 20, 30, 4})
+
+	m_u64: #simd[4]u64 = {0, 1, 0, 1}
+	testing.expect_value(t, simd.to_array(intrinsics.simd_select(m_u64, alt, h.val)), [4]f32{10, 2, 30, 4})
+
+	m2: #simd[2]bool = {false, true}
+	d1: #simd[2]f64  = {1.25, 2.5}
+	d2: #simd[2]f64  = {-1.25, -2.5}
+	testing.expect_value(t, simd.to_array(intrinsics.simd_select(m2, d1, d2)), [2]f64{-1.25, 2.5})
+
+	sv:  #simd[4]u32 = {1, 2, 4, 8}
+	sh8: #simd[4]u8  = {1, 2, 3, 4}
+	testing.expect_value(t, simd.to_array(intrinsics.simd_shl(sv, sh8)), [4]u32{2, 8, 32, 128})
+	testing.expect_value(t, simd.to_array(intrinsics.simd_shr(intrinsics.simd_shl(sv, sh8), sh8)), [4]u32{1, 2, 4, 8})
+	testing.expect_value(t, simd.to_array(intrinsics.simd_shl_masked(sv, sh8)), [4]u32{2, 8, 32, 128})
+	testing.expect_value(t, simd.to_array(intrinsics.simd_shr_masked(intrinsics.simd_shl_masked(sv, sh8), sh8)), [4]u32{1, 2, 4, 8})
+}
+
 // simd_runtime_swizzle reads src[indices[i]] into lane i
 @(test)
 simd_runtime_swizzle_const_ops :: proc(t: ^testing.T) {

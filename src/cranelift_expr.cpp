@@ -5014,7 +5014,7 @@ gb_internal cbValue cb_emit_builtin_call(cbProcedure *p, Ast *call_node, Builtin
 			i64 lane_bits = type_size_of(et) * 8;
 			u32 vcl = cb_scalar_cl_type(vt);
 			u32 ecl = cb_scalar_cl_type(et);
-			ClValue a = cb_as_scalar(p, cb_emit_convert(p, cb_emit_expr(p, args[0], vt), vt));
+			cbValue av_v = cb_emit_convert(p, cb_emit_expr(p, args[0], vt), vt);
 
 			// Fast path: uniform constant splat shift amount (Cranelift vector shift takes scalar i32).
 			bool has_splat = false;
@@ -5051,6 +5051,7 @@ gb_internal cbValue cb_emit_builtin_call(cbProcedure *p, Ast *call_node, Builtin
 			}
 
 			if (has_splat && vcl != CL_VOID) {
+				ClValue a = cb_as_scalar(p, av_v);
 				if (is_masked) {
 					i64 sh = splat_val & (lane_bits - 1);
 					ClValue sc = cl_iconst(p->b, CL_I32, sh);
@@ -5069,8 +5070,12 @@ gb_internal cbValue cb_emit_builtin_call(cbProcedure *p, Ast *call_node, Builtin
 			}
 
 			// General fallback: per-lane shift.
-			if (vcl != CL_VOID) {
-				ClValue b = cb_as_scalar(p, cb_emit_expr(p, args[1]));
+			cbValue bv_m = cb_emit_expr(p, args[1]);
+			Type *b_t = bv_m.type != nullptr ? bv_m.type : args[1]->tav.type;
+			u32 bvcl = cb_scalar_cl_type(b_t);
+			if (vcl != CL_VOID && bvcl != CL_VOID) {
+				ClValue a = cb_as_scalar(p, av_v);
+				ClValue b = cb_as_scalar(p, bv_m);
 				ClValue out = cb_zero_cl_value(p, vcl);
 				for (i64 i = 0; i < lanes; i++) {
 					ClValue la = cl_extractlane(p->b, a, cast(u8)i);
@@ -5092,13 +5097,11 @@ gb_internal cbValue cb_emit_builtin_call(cbProcedure *p, Ast *call_node, Builtin
 				}
 				return cb_scalar_value(out, vt);
 			}
-			cbValue av_m = cb_emit_convert(p, cb_emit_expr(p, args[0], vt), vt);
-			cbValue bv_m = cb_emit_expr(p, args[1]);
-			Type *b_et = (bv_m.type && base_type(bv_m.type)->kind == Type_SimdVector) ? base_type(bv_m.type)->SimdVector.elem : et;
+			Type *b_et = (b_t && base_type(b_t)->kind == Type_SimdVector) ? base_type(b_t)->SimdVector.elem : et;
 			i64 b_esz = gb_max(1, type_size_of(b_et));
 			u32 b_ecl = cb_scalar_cl_type(b_et);
 			i64 esz = gb_max(1, type_size_of(et));
-			ClValue aptr = cb_value_to_ptr(p, av_m);
+			ClValue aptr = cb_value_to_ptr(p, av_v);
 			ClValue bptr = cb_value_to_ptr(p, bv_m);
 			ClValue rptr = cb_alloc_temp_ptr(p, gb_max(1, type_size_of(vt)), gb_max(1, type_align_of(vt)));
 			for (i64 i = 0; i < lanes; i++) {
@@ -5277,25 +5280,32 @@ gb_internal cbValue cb_emit_builtin_call(cbProcedure *p, Ast *call_node, Builtin
 			cbValue cv = cb_emit_expr(p, args[0]);
 			cbValue tv = cb_emit_convert(p, cb_emit_expr(p, args[1], vt), vt);
 			cbValue fv = cb_emit_convert(p, cb_emit_expr(p, args[2], vt), vt);
-			if (vcl != CL_VOID) {
-				ClValue cond = cb_as_scalar(p, cv);
-				ClValue tval = cb_as_scalar(p, tv);
-				ClValue fval = cb_as_scalar(p, fv);
-				u32 t_cl = cl_value_type(p->b, tval);
-				u32 c_cl = cl_value_type(p->b, cond);
+			Type *ct = cv.type != nullptr ? cv.type : args[0]->tav.type;
+			u32 cvcl = cb_scalar_cl_type(ct);
+			if (vcl != CL_VOID && cvcl != CL_VOID) {
 				u32 int_vcl = cb_scalar_cl_type(alloc_type_simd_vector(base_type(vt)->SimdVector.count,
 					type_size_of(base_type(vt)->SimdVector.elem) == 1 ? t_u8 :
 					type_size_of(base_type(vt)->SimdVector.elem) == 2 ? t_u16 :
 					type_size_of(base_type(vt)->SimdVector.elem) == 4 ? t_u32 : t_u64));
-				if (c_cl != int_vcl) cond = cl_raw_bitcast(p->b, int_vcl, cond);
-				ClValue mask = cl_icmp(p->b, CL_ICC_NE, cond, cb_zero_cl_value(p, int_vcl));
-				if (cl_value_type(p->b, mask) != t_cl) mask = cl_raw_bitcast(p->b, t_cl, mask);
-				return cb_scalar_value(cl_bitselect(p->b, mask, tval, fval), res_t);
+				// Only use the 128-bit vector bitselect path when the condition vector has matching
+				// lane width (and therefore 128-bit Cranelift vector type); narrower/wider masks like
+				// #simd[4]bool or #simd[4]u8 fall through to the lane-wise path below.
+				if (cvcl == int_vcl) {
+					ClValue cond = cb_as_scalar(p, cv);
+					ClValue tval = cb_as_scalar(p, tv);
+					ClValue fval = cb_as_scalar(p, fv);
+					u32 t_cl = cl_value_type(p->b, tval);
+					u32 c_cl = cl_value_type(p->b, cond);
+					if (c_cl != int_vcl) cond = cl_raw_bitcast(p->b, int_vcl, cond);
+					ClValue mask = cl_icmp(p->b, CL_ICC_NE, cond, cb_zero_cl_value(p, int_vcl));
+					if (cl_value_type(p->b, mask) != t_cl) mask = cl_raw_bitcast(p->b, t_cl, mask);
+					return cb_scalar_value(cl_bitselect(p->b, mask, tval, fval), res_t);
+				}
 			}
 			Type *bt = base_type(vt);
 			i64 lanes = bt->kind == Type_SimdVector ? bt->SimdVector.count : 1;
 			Type *et = bt->kind == Type_SimdVector ? bt->SimdVector.elem : vt;
-			Type *cet = (cv.type && base_type(cv.type)->kind == Type_SimdVector) ? base_type(cv.type)->SimdVector.elem : et;
+			Type *cet = (ct && base_type(ct)->kind == Type_SimdVector) ? base_type(ct)->SimdVector.elem : et;
 			i64 esz = gb_max(1, type_size_of(et));
 			i64 cesz = gb_max(1, type_size_of(cet));
 			u32 ecl = cb_scalar_cl_type(et);
@@ -5308,7 +5318,7 @@ gb_internal cbValue cb_emit_builtin_call(cbProcedure *p, Ast *call_node, Builtin
 				ClValue lc = cl_load(p->b, cecl, cptr, cast(i32)(i * cesz), CL_MEM_NORMAL);
 				ClValue lt = cl_load(p->b, ecl, tptr, cast(i32)(i * esz), CL_MEM_NORMAL);
 				ClValue lf = cl_load(p->b, ecl, fptr, cast(i32)(i * esz), CL_MEM_NORMAL);
-				ClValue nz = cl_icmp(p->b, CL_ICC_NE, lc, cl_iconst(p->b, cecl, 0));
+				ClValue nz = cl_icmp(p->b, CL_ICC_NE, lc, cb_zero_cl_value(p, cecl));
 				cl_store(p->b, cl_select(p->b, nz, lt, lf), rptr, cast(i32)(i * esz), CL_MEM_NORMAL);
 			}
 			return cb_load_from_ptr(p, rptr, res_t);
