@@ -773,6 +773,16 @@ gb_internal bool cb_should_inline(cbProcedure *p, Ast *call_node, Entity *callee
 	}
 
 	if (build_context.optimization_level >= OptimizationLevel_Minimal && depth < CB_MAX_INLINE_DEPTH_AUTO) {
+		if (bt->Proc.results != nullptr && type_size_of(bt->Proc.results) > 4096) {
+			return false;
+		}
+		if (bt->Proc.params != nullptr) {
+			for (Entity *param : bt->Proc.params->Tuple.variables) {
+				if (param != nullptr && param->kind == Entity_Variable && param->type != nullptr && type_size_of(param->type) > 4096) {
+					return false;
+				}
+			}
+		}
 		isize sc = cb_count_stmts(decl->proc_lit->ProcLit.body, CB_MAX_AUTO_INLINE_STMTS);
 		if (sc <= CB_MAX_AUTO_INLINE_STMTS && p->inlined_stmts + sc <= 120) {
 			p->inlined_stmts += sc;

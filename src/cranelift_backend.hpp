@@ -337,8 +337,10 @@ gb_internal void    cb_soa_load_elem_rec(cbProcedure *p, Type *soa_t, ClValue so
 gb_internal void    cb_soa_store_elem_rec(cbProcedure *p, Type *soa_t, ClValue soa_ptr, ClValue soa_idx, i32 *col, ClValue src_ptr, Type *elem_t);
 gb_internal cbValue cb_load_addr(cbProcedure *p, cbAddr addr);
 gb_internal void    cb_store_addr(cbProcedure *p, cbAddr addr, cbValue v);
+gb_internal void    cb_zero_addr(cbProcedure *p, cbAddr addr);
 gb_internal ClValue cb_addr_to_ptr(cbProcedure *p, cbAddr addr);
 gb_internal ClValue cb_coerce_int(cbProcedure *p, ClValue v, u32 src_cl, u32 dst_cl, bool is_signed);
+gb_internal ClValue cb_value_to_i64(cbProcedure *p, cbValue v);
 gb_internal ClValue cb_ensure_i1_bool(cbProcedure *p, ClValue v, Type *t);
 gb_internal ClValue cb_bool_to_type(cbProcedure *p, ClValue bval, Type *dst_type);
 gb_internal void    cb_emit_memcpy(cbProcedure *p, ClValue dst, ClValue src, i64 size, i64 dst_align, i64 src_align);
@@ -357,6 +359,7 @@ gb_internal void cb_queue_proc(cbGenerator *gen, Entity *e);
 
 // Constants & Globals (cranelift_const.cpp)
 gb_internal ClDataId cb_intern_string_literal(cbGenerator *gen, String s);
+gb_internal void     cb_exact_int_to_bytes(ExactValue const &ev, u8 *buf, i64 sz);
 gb_internal cbValue  cb_emit_const_value(cbProcedure *p, ExactValue const &ev, Type *type);
 static inline bool cb_soa_has_inline_columns(Type *soa_t) {
 	return soa_t != nullptr && soa_t->kind == Type_Struct &&
