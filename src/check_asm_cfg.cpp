@@ -63,10 +63,10 @@ struct AsmInstructionFacts {
 	AsmRegW gen_reg_w;
 
 	Array<Entity *> gen_params;
-	Array<u16>      gen_param_masks;
+	Array<u64>      gen_param_masks;
 	Array<bool>     gen_param_full;
 	Array<Entity *> read_params;
-	Array<u16>      read_param_masks;
+	Array<u64>      read_param_masks;
 
 	bool is_control;
 	bool is_terminal;
@@ -81,15 +81,15 @@ struct AsmInstructionFacts {
 	Entity *branch_target;
 };
 
-gb_internal u16 asm_type_byte_mask(Type *t) {
+gb_internal u64 asm_type_byte_mask(Type *t) {
 	i64 sz = (t != nullptr) ? type_size_of(t) : 0;
-	if (sz <= 0 || sz >= 16) {
-		return 0xFFFF;
+	if (sz <= 0 || sz >= 64) {
+		return ~0ull;
 	}
-	return cast(u16)((1u << sz) - 1u);
+	return (1ull << cast(u64)sz) - 1ull;
 }
 
-gb_internal void asm_facts_add_gen_param(AsmInstructionFacts *f, Entity *e, u16 mask, bool is_full) {
+gb_internal void asm_facts_add_gen_param(AsmInstructionFacts *f, Entity *e, u64 mask, bool is_full) {
 	if (e == nullptr) {
 		return;
 	}
@@ -98,7 +98,7 @@ gb_internal void asm_facts_add_gen_param(AsmInstructionFacts *f, Entity *e, u16 
 	array_add(&f->gen_param_full, is_full);
 }
 
-gb_internal void asm_facts_add_read_param(AsmInstructionFacts *f, Entity *e, u16 mask) {
+gb_internal void asm_facts_add_read_param(AsmInstructionFacts *f, Entity *e, u64 mask) {
 	if (e == nullptr) {
 		return;
 	}
@@ -429,7 +429,7 @@ gb_internal void check_asm_cfg_report_undef_reg(AsmCtx *asm_ctx, AsmCfg *cfg, En
 struct AsmDefs {
 	u16     regs;
 	u16     flags;
-	u16     param_bytes[64];
+	u64     param_bytes[64];
 	AsmRegW widths;
 };
 
@@ -504,7 +504,7 @@ gb_internal void check_asm_cfg_analyse(AsmCtx *asm_ctx, AsmCfg *cfg, Entity *ent
 	top.regs  = REG_TOP;
 	top.flags = cast(u16)~cast(u16)0;
 	for (i32 idx = 0; idx < 64; idx++) {
-		top.param_bytes[idx] = 0xFFFF;
+		top.param_bytes[idx] = ~0ull;
 	}
 	gb_memset(&top.widths, 0xff, gb_size_of(top.widths));
 
@@ -690,7 +690,7 @@ gb_internal void check_asm_cfg_analyse(AsmCtx *asm_ctx, AsmCfg *cfg, Entity *ent
 
 				for_array(k, f->read_params) {
 					Entity *pe   = f->read_params[k];
-					u16     need = f->read_param_masks[k];
+					u64     need = f->read_param_masks[k];
 					i32    *ix   = map_get(&cfg->entity_to_index, pe);
 					if (ix == nullptr || (run.param_bytes[*ix] & need) == need || ptr_set_exists(&reported_params, pe)) {
 						continue;
@@ -779,7 +779,7 @@ gb_internal void check_asm_cfg_analyse(AsmCtx *asm_ctx, AsmCfg *cfg, Entity *ent
 			written = (exit.regs & reg_bit) != 0;
 		} else {
 			i32 *ix  = map_get(&cfg->entity_to_index, ed.entity);
-			u16 want = asm_type_byte_mask(ed.entity->type);
+			u64 want = asm_type_byte_mask(ed.entity->type);
 			written = (ix != nullptr) && ((exit.param_bytes[*ix] & want) == want);
 		}
 		if (!written) {

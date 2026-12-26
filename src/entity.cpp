@@ -221,6 +221,8 @@ struct AsmTemplateEntityDecl {
 
 	bool no_init;
 	bool overwritten; // an input whose register the template writes, lowered as tied to a discarded output
+	bool mem_read;    // declared via `#reads <ptr>`
+	bool mem_write;   // declared via `#writes <ptr>`
 };
 
 struct EntityDiagInfo {
@@ -277,6 +279,13 @@ struct EntityAsmTemplate {
 	StringSet preserve_registers_set;
 	bool      clobber_flags;
 	bool      clobber_memory;
+	bool      explicit_clobber_memory;
+	bool      pure_annotated;        // `#pure` declared on this template header
+	bool      reads_memory;          // `#reads memory` (whole-memory read-only)
+	bool      scoped_memory;         // at least one `#reads <ptr>` or `#writes <ptr>`
+	bool      has_mem_read;          // inferred: body performs a real memory read
+	bool      has_mem_write;         // inferred: body performs a real memory write
+	bool      mem_clobber_fallback;  // barrier, implicit mem, untracked base, or external call
 };
 
 // An Entity is a named "thing" in the language

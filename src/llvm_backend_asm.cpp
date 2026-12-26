@@ -396,15 +396,17 @@ struct lbAsmGenerate {
 		auto ret_types   = array_make<LLVMTypeRef> (temporary_allocator(), 0, ops->count);
 
 		// Per-operand bookkeeping, indexed the same as `ops` (via total_index).
-		auto op_number = slice_make<i32>(temporary_allocator(), ops->count);
-		auto ret_slot    = slice_make<i32> (temporary_allocator(), ops->count);
-		auto tie_op      = slice_make<i32> (temporary_allocator(), ops->count);
-		auto widened_ret = slice_make<bool>(temporary_allocator(), ops->count);
+		auto op_number         = slice_make<i32>(temporary_allocator(), ops->count);
+		auto ret_slot          = slice_make<i32> (temporary_allocator(), ops->count);
+		auto tie_op            = slice_make<i32> (temporary_allocator(), ops->count);
+		auto arg_index_of_decl = slice_make<i32> (temporary_allocator(), ops->count);
+		auto widened_ret       = slice_make<bool>(temporary_allocator(), ops->count);
 		for_array(i, *ops) {
-			op_number[i]   = -1;
-			ret_slot [i]   = -1;
-			tie_op   [i]   = -1;
-			widened_ret[i] = false;
+			op_number[i]         = -1;
+			ret_slot [i]         = -1;
+			tie_op   [i]         = -1;
+			arg_index_of_decl[i] = -1;
+			widened_ret[i]       = false;
 		}
 
 		i32 next_op = 0; // running $N counter (outputs first, then inputs)
@@ -490,6 +492,42 @@ struct lbAsmGenerate {
 			}
 		}
 
+		// Indirect memory operands (`=*m` / `*m`) give LLVM SelectionDAG an explicit
+		// memory chain on the exact pointer parameter without emitting `~{memory}`.
+		// Without them, SelectionDAG ignores `memory(...)` attributes on bare `"r"`
+		// pointer operands and may reorder stores past reads or forward stale values
+		// past writes.
+		struct IndirectMemArg {
+			i32  arg_idx;
+			bool is_read;
+			bool is_write;
+		};
+		auto indirect_mem_args = array_make<IndirectMemArg>(temporary_allocator());
+		bool use_indirect_mem = !tmpl_entity->AsmTemplate->clobber_memory &&
+		                        (tmpl_entity->AsmTemplate->scoped_memory || tmpl_entity->AsmTemplate->reads_memory);
+
+		// End of Pass 1 (outputs): indirect `=*m` outputs must appear before any input constraint.
+		if (use_indirect_mem && tmpl_entity->AsmTemplate->scoped_memory) {
+			for_array(i, *ops) {
+				AsmTemplateEntityDecl const &e = (*ops)[i];
+				if (e.view_of >= 0 || e.param_group != AsmTemplateEntityDeclParamGroup_Input) {
+					continue;
+				}
+				if (!e.mem_write || e.param_index < 0) {
+					continue;
+				}
+				sep();
+				raw("=*m");
+				IndirectMemArg ima = {};
+				ima.arg_idx  = cast(i32)call_args.count;
+				ima.is_read  = e.mem_read;
+				ima.is_write = true;
+				array_add(&indirect_mem_args, ima);
+				add_input_value(&param_types, &call_args, args[e.param_index].value);
+				next_op++;
+			}
+		}
+
 		// Pass 2: inputs
 		for_array(i, *ops) {
 			AsmTemplateEntityDecl const &e = (*ops)[i];
@@ -535,10 +573,12 @@ struct lbAsmGenerate {
 					}
 				}
 				add_input_value(&param_types, &call_args, arg);
+				arg_index_of_decl[i] = cast(i32)call_args.count - 1;
 			} else if (e.overwritten) {
 				GB_ASSERT(tie_op[i] >= 0);
 				constraints = gb_string_append_fmt(constraints, "%d", tie_op[i]);
 				add_input_value(&param_types, &call_args, widen_if_64(v.value, widened_ret[i] && type_size_of(v.type) == 8));
+				arg_index_of_decl[i] = cast(i32)call_args.count - 1;
 			} else {
 				switch (e.kind) {
 				case AsmTemplateEntityDecl_Register:
@@ -552,6 +592,7 @@ struct lbAsmGenerate {
 						widen_x = this->needs_v128_for_constraint(cls);
 					}
 					add_input_value(&param_types, &call_args, widen_if_64(v.value, widen_x && type_size_of(v.type) == 8));
+					arg_index_of_decl[i] = cast(i32)call_args.count - 1;
 					break;
 				}
 				case AsmTemplateEntityDecl_Immediate: {
@@ -575,6 +616,7 @@ struct lbAsmGenerate {
 					}
 					raw("i");
 					add_input_value(&param_types, &call_args, imm);
+					arg_index_of_decl[i] = cast(i32)call_args.count - 1;
 					break;
 				}
 				default:
@@ -583,6 +625,35 @@ struct lbAsmGenerate {
 				}
 			}
 			op_number[i] = next_op++;
+		}
+
+		// End of Pass 2 (inputs): indirect `*m` inputs for read-only pointer parameters.
+		if (use_indirect_mem) {
+			bool is_scoped = tmpl_entity->AsmTemplate->scoped_memory;
+			for_array(i, *ops) {
+				AsmTemplateEntityDecl const &e = (*ops)[i];
+				if (e.view_of >= 0 || e.param_group != AsmTemplateEntityDeclParamGroup_Input || e.param_index < 0) {
+					continue;
+				}
+				bool emit_read = false;
+				if (is_scoped) {
+					emit_read = e.mem_read && !e.mem_write;
+				} else {
+					emit_read = (e.kind == AsmTemplateEntityDecl_Memory) && !is_type_proc(e.entity->type);
+				}
+				if (!emit_read) {
+					continue;
+				}
+				sep();
+				raw("*m");
+				IndirectMemArg ima = {};
+				ima.arg_idx  = cast(i32)call_args.count;
+				ima.is_read  = true;
+				ima.is_write = false;
+				array_add(&indirect_mem_args, ima);
+				add_input_value(&param_types, &call_args, args[e.param_index].value);
+				next_op++;
+			}
 		}
 
 		// Procedures named in the body
@@ -742,9 +813,12 @@ struct lbAsmGenerate {
 		if (tmpl_entity->AsmTemplate->clobber_flags) {
 			this->emit_flags_clobber();
 		}
-		if (tmpl_entity->AsmTemplate->clobber_memory && !memory_clobbered_already) {
+		bool reads_mem_without_indirect = tmpl_entity->AsmTemplate->reads_memory &&
+		                                  indirect_mem_args.count == 0;
+		if ((tmpl_entity->AsmTemplate->clobber_memory || reads_mem_without_indirect) && !memory_clobbered_already) {
 			sep();
 			raw("~{memory}");
+			memory_clobbered_already = true;
 		}
 
 		// Build the callee type
@@ -762,16 +836,108 @@ struct lbAsmGenerate {
 
 		LLVMTypeRef fn_ty = LLVMFunctionType(ret_ty, param_types.data, cast(unsigned)param_types.count, /*vararg*/false);
 
+		// Any template with a declared `#writes <ptr>` writes observable memory through
+		// an argument pointer. Keep `HasSideEffects` true so LLVM SelectionDAG does not
+		// drop calls whose only return values are discarded scratch outputs; `memory(...)`
+		// still restricts alias analysis and lets LLVM hoist/CSE unrelated loads.
+		bool has_scoped_read  = false;
+		bool has_scoped_write = false;
+		for_array(i, *ops) {
+			AsmTemplateEntityDecl const &e = (*ops)[i];
+			has_scoped_read  |= e.mem_read;
+			has_scoped_write |= e.mem_write;
+		}
+		bool has_side_effects = tmpl_entity->AsmTemplate->is_volatile || has_scoped_write;
+
 		LLVMValueRef ia = LLVMGetInlineAsm(
 			fn_ty,
 			asm_string,  cast(size_t)gb_string_length(asm_string),
 			constraints, cast(size_t)gb_string_length(constraints),
-			/*HasSideEffects*/ tmpl_entity->AsmTemplate->is_volatile,
+			/*HasSideEffects*/ has_side_effects,
 			/*IsAlignStack*/   tmpl_entity->AsmTemplate->is_align_stack,
 			LLVMInlineAsmDialectATT,
 			/*CanThrow*/       false);
 
 		LLVMValueRef call = LLVMBuildCall2(p->builder, fn_ty, ia, call_args.data, cast(unsigned)call_args.count, "");
+
+		// Attach `elementtype(i8)` (required by LLVM for indirect `m` constraints) and
+		// per-arg `readonly`/`writeonly` on indirect memory operands.
+		if (indirect_mem_args.count > 0) {
+			LLVMAttributeRef elem_attr = lb_create_enum_attribute_with_type(ctx, "elementtype", LLVMInt8TypeInContext(ctx));
+			static unsigned const ima_ro_kind = LLVMGetEnumAttributeKindForName("readonly", 8);
+			static unsigned const ima_wo_kind = LLVMGetEnumAttributeKindForName("writeonly", 9);
+			for_array(mi, indirect_mem_args) {
+				IndirectMemArg const &ima = indirect_mem_args[mi];
+				LLVMAttributeIndex attr_idx = LLVMAttributeIndex_FirstArgIndex + cast(LLVMAttributeIndex)ima.arg_idx;
+				LLVMAddCallSiteAttribute(call, attr_idx, elem_attr);
+				if (ima.is_read && !ima.is_write && ima_ro_kind != 0) {
+					LLVMAddCallSiteAttribute(call, attr_idx, LLVMCreateEnumAttribute(ctx, ima_ro_kind, 0));
+				} else if (ima.is_write && !ima.is_read && ima_wo_kind != 0) {
+					LLVMAddCallSiteAttribute(call, attr_idx, LLVMCreateEnumAttribute(ctx, ima_wo_kind, 0));
+				}
+			}
+		}
+
+		// Attach fine-grained LLVM memory(...) call-site attributes when ~{memory} is absent.
+		// Emitting ~{memory} overrides memory(...) in LLVM and forces a full barrier.
+		if (!memory_clobbered_already) {
+			EntityAsmTemplate const *ate = tmpl_entity->AsmTemplate;
+			static unsigned const mem_attr_kind = LLVMGetEnumAttributeKindForName("memory", 6);
+			// LLVM MemoryEffects bit layout (2 bits per IRMemLocation: Ref=1, Mod=2, ModRef=3).
+			// ArgMem is location 0 in all LLVM versions >= 16.
+			u64 const MEM_NONE             = 0x0ull;
+			u64 const MEM_ARGMEM_READ      = 0x1ull;
+			u64 const MEM_ARGMEM_WRITE     = 0x2ull;
+			u64 const MEM_ARGMEM_READWRITE = 0x3ull;
+#if LLVM_VERSION_MAJOR >= 22
+			u64 const MEM_READ_ALL         = 0x555ull; // ArgMem, InaccessibleMem, ErrnoMem, Other, TargetMem0, TargetMem1
+#elif LLVM_VERSION_MAJOR == 21
+			u64 const MEM_READ_ALL         = 0x55ull;  // ArgMem, InaccessibleMem, ErrnoMem, Other
+#else
+			u64 const MEM_READ_ALL         = 0x15ull;  // ArgMem, InaccessibleMem, Other
+#endif
+			bool attached_mem_attr = false;
+			u64 mem_effects = 0;
+			if (ate->is_pure) {
+				mem_effects = MEM_NONE;
+				attached_mem_attr = true;
+			} else if (ate->reads_memory) {
+				mem_effects = MEM_READ_ALL;
+				attached_mem_attr = true;
+			} else if (ate->scoped_memory) {
+				if (has_scoped_read && has_scoped_write) {
+					mem_effects = MEM_ARGMEM_READWRITE;
+					attached_mem_attr = true;
+				} else if (has_scoped_read) {
+					mem_effects = MEM_ARGMEM_READ;
+					attached_mem_attr = true;
+				} else if (has_scoped_write) {
+					mem_effects = MEM_ARGMEM_WRITE;
+					attached_mem_attr = true;
+				}
+			}
+			if (attached_mem_attr && mem_attr_kind != 0) {
+				LLVMAttributeRef mem_attr = LLVMCreateEnumAttribute(ctx, mem_attr_kind, mem_effects);
+				LLVMAddCallSiteAttribute(call, LLVMAttributeIndex_FunctionIndex, mem_attr);
+			}
+			if (ate->scoped_memory) {
+				static unsigned const ro_attr_kind = LLVMGetEnumAttributeKindForName("readonly", 8);
+				static unsigned const wo_attr_kind = LLVMGetEnumAttributeKindForName("writeonly", 9);
+				for_array(i, *ops) {
+					AsmTemplateEntityDecl const &e = (*ops)[i];
+					i32 arg_idx = arg_index_of_decl[i];
+					if (arg_idx < 0) {
+						continue;
+					}
+					LLVMAttributeIndex attr_idx = LLVMAttributeIndex_FirstArgIndex + cast(LLVMAttributeIndex)arg_idx;
+					if (e.mem_read && !e.mem_write && ro_attr_kind != 0) {
+						LLVMAddCallSiteAttribute(call, attr_idx, LLVMCreateEnumAttribute(ctx, ro_attr_kind, 0));
+					} else if (e.mem_write && !e.mem_read && wo_attr_kind != 0) {
+						LLVMAddCallSiteAttribute(call, attr_idx, LLVMCreateEnumAttribute(ctx, wo_attr_kind, 0));
+					}
+				}
+			}
+		}
 
 		if (LLVM_ASM_DEBUG_PRINT) {
 			gb_printf_err("%s\n", asm_string);
@@ -1134,12 +1300,23 @@ struct lbAsmGenerate_amd64 : lbAsmGenerate {
 				i32 idx = op_number[ed->view_of];
 				GB_ASSERT(idx >= 0);
 				char mod = 0;
-				switch (ed->view_bits) {
-				case 8:  mod = 'b'; break;
-				case 16: mod = 'w'; break;
-				case 32: mod = 'k'; break;
-				case 64: mod = 'q'; break;
-				default: GB_PANIC("asm: invalid width-view size %d", ed->view_bits); break;
+				if (ed->reg_class == AsmRegClass_Vector || ed->reg_class == AsmRegClass_Float) {
+					switch (ed->view_bits) {
+					case 32:  mod = 'x'; break;
+					case 64:  mod = 'x'; break;
+					case 128: mod = 'x'; break;
+					case 256: mod = 't'; break;
+					case 512: mod = 'g'; break;
+					default: GB_PANIC("asm: invalid width-view size %d", ed->view_bits); break;
+					}
+				} else {
+					switch (ed->view_bits) {
+					case 8:  mod = 'b'; break;
+					case 16: mod = 'w'; break;
+					case 32: mod = 'k'; break;
+					case 64: mod = 'q'; break;
+					default: GB_PANIC("asm: invalid width-view size %d", ed->view_bits); break;
+					}
 				}
 				asm_string = gb_string_append_fmt(asm_string, "${%d:%c}", idx, mod);
 			} else {

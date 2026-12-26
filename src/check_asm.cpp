@@ -877,15 +877,47 @@ gb_internal void check_asm_call_facts(AsmCtx *asm_ctx, Entity *tmpl_entity, AsmI
 	}
 }
 
+gb_internal bool asm_clobber_has_mem_barrier(Asm_amd64::Clobber const &c) {
+	return (c.side_effects & (Asm_amd64::SideEffectFlag_FENCE |
+	                          Asm_amd64::SideEffectFlag_CACHE |
+	                          Asm_amd64::SideEffectFlag_SERIALIZING)) != 0;
+}
+gb_internal bool asm_clobber_has_mem_barrier(Asm_arm64::Clobber const &c) {
+	return (cast(u16)c.side_effects & (Asm_arm64::SideEffectFlag_FENCE |
+	                                   Asm_arm64::SideEffectFlag_ATOMIC |
+	                                   Asm_arm64::SideEffectFlag_CACHE)) != 0;
+}
+gb_internal bool asm_clobber_has_mem_barrier(Asm_riscv::Clobber const &c) {
+	return (c.side_effects & (Asm_riscv::SideEffectFlag_FENCE |
+	                          Asm_riscv::SideEffectFlag_ATOMIC)) != 0;
+}
+
+template <typename AsmCtx>
+gb_internal bool asm_form_is_vex_or_evex(AsmCtx const *asm_ctx, typename AsmCtx::Encoding const &form) {
+	gb_unused(asm_ctx);
+	gb_unused(form);
+	return false;
+}
+gb_internal bool asm_form_is_vex_or_evex(Asm_amd64 const *asm_ctx, Asm_amd64::Encoding const &form) {
+	gb_unused(asm_ctx);
+	// Encoding_Flags bits 4..5 encode VEX_Type (0=NONE, 1=VEX, 2=EVEX, 3=XOP).
+	return ((form.flags >> 4u) & 3u) != 0;
+}
+
 template <typename AsmCtx>
 gb_internal void asm_clobber_implicit_vector_registers(AsmCtx *asm_ctx, Entity *tmpl_entity, u32 implicit_wr) {
 	// only AMD64 has instructions which implicitly write every vector register
+	gb_unused(asm_ctx);
+	gb_unused(tmpl_entity);
+	gb_unused(implicit_wr);
 }
 gb_internal void asm_clobber_implicit_vector_registers(Asm_amd64 *asm_ctx, Entity *tmpl_entity, u32 implicit_wr) {
 	if ((implicit_wr & Asm_amd64::ClobberReg_VECTOR) == 0) {
 		return;
 	}
-	// NOTE(bill): e.g. vzeroall and vzeroupper write %ymm0 to %ymm15
+	// Clobber all xmm0..xmm15 for both vzeroall and vzeroupper: LLVM inline asm has
+	// no upper-lane-only clobber, so omitting xmm6..xmm15 would let LLVM keep live
+	// ymm6..ymm15/zmm6..zmm15 across vzeroupper and silently zero their upper lanes.
 	for (u16 num = 0; num < 16; num++) {
 		String name = asm_register_name_from_code(asm_ctx, Asm_amd64::REG_CLASS_XMM | num);
 		asm_clobber_written_register(asm_ctx, tmpl_entity, name);
@@ -1367,7 +1399,20 @@ gb_internal void check_asm_specs(AsmCtx *asm_ctx, CheckerContext *ctx, Scope *sc
 							if (!both_int && !both_vec_fp) {
 								error(spec->type, "Width-views are only supported between integer registers or between SIMD/float registers");
 							} else if (both_vec_fp) {
-								if (view_w <= 0 || view_w > src_w || view_w > 128) {
+								if (build_context.metrics.arch == TargetArch_amd64) {
+									switch (view_w) {
+									case 32: case 64: case 128: case 256: case 512:
+										if (view_w > src_w) {
+											error(spec->type, "A SIMD/float width-view (%d-bit) cannot be wider than its source '%.*s' (%d-bit)",
+											      cast(int)view_w, LIT(other_scratch->token.string), cast(int)src_w);
+										}
+										break;
+									default:
+										error(spec->type, "A SIMD/float width-view on x86-64 must be 32, 64, 128, 256, or 512 bits, got a %d-bit type",
+										      cast(int)view_w);
+										break;
+									}
+								} else if (view_w <= 0 || view_w > src_w || view_w > 128) {
 									error(spec->type, "A SIMD/float width-view (%d-bit) cannot be wider than its source '%.*s' (%d-bit)",
 									      cast(int)view_w, LIT(other_scratch->token.string), cast(int)src_w);
 								}
@@ -2763,9 +2808,63 @@ gb_internal bool check_mnemonic(AsmCtx *asm_ctx, CheckerContext *ctx, Entity *tm
 
 		bool effective_side_effects = clobber.implies_side_effects() && !internal_branch;
 
-		ate->clobber_flags  |= clobber.implies_clobber_flags();
-		ate->clobber_memory |= clobber.implies_clobber_memory() && mem_is_real;
-		ate->is_volatile    |= effective_side_effects;
+		bool has_mem_barrier   = asm_clobber_has_mem_barrier(clobber);
+		bool does_mem_read     = mem_is_real && clobber.reads_mem;
+		bool does_mem_write    = mem_is_real && clobber.writes_mem;
+		bool does_implicit_mem = mem_is_real && clobber.has_implicit_mem();
+
+		ate->clobber_flags |= clobber.implies_clobber_flags();
+		ate->has_mem_read  |= does_mem_read;
+		ate->has_mem_write |= does_mem_write;
+		if (has_mem_barrier || does_implicit_mem) {
+			ate->mem_clobber_fallback = true;
+		}
+		if (!ate->reads_memory && !ate->scoped_memory) {
+			ate->clobber_memory |= clobber.implies_clobber_memory() && mem_is_real;
+		} else if (does_mem_read || does_mem_write) {
+			if (!has_mem_operand) {
+				ate->mem_clobber_fallback = true;
+			} else {
+				for_array(oi, operands) {
+					if (determine_asm_operand_kind(&operands[oi]) != AsmOperand_Memory) {
+						continue;
+					}
+					Ast *oe = operands[oi].expr;
+					if (oe->kind != Ast_AsmMemoryOperand) {
+						ate->mem_clobber_fallback = true;
+						continue;
+					}
+					auto const &cls = oe->AsmMemoryOperand.classify;
+					// Internal label-only memory (e.g. `[.tbl]`) is immutable rodata.
+					if (cls.base == nullptr && cls.index == nullptr && cls.label != nullptr) {
+						if (does_mem_write) {
+							ate->mem_clobber_fallback = true;
+						}
+						continue;
+					}
+					Entity *base_e = (cls.base != nullptr) ? entity_of_node(cls.base) : nullptr;
+					AsmTemplateEntityDecl *base_ed = (base_e != nullptr) ? check_asm_find_decl(base_e, ate->decls) : nullptr;
+					bool ok = base_ed != nullptr &&
+					          base_ed->param_group == AsmTemplateEntityDeclParamGroup_Input &&
+					          base_ed->kind == AsmTemplateEntityDecl_Memory &&
+					          !is_type_proc(base_ed->entity->type);
+					if (ok && ate->scoped_memory) {
+						if (does_mem_write && !base_ed->mem_write) {
+							ok = false;
+						}
+						if (does_mem_read && !base_ed->mem_read) {
+							ok = false;
+						}
+					} else if (ok && does_mem_write) {
+						ok = false;
+					}
+					if (!ok) {
+						ate->mem_clobber_fallback = true;
+					}
+				}
+			}
+		}
+		ate->is_volatile |= effective_side_effects;
 
 		ate->has_observable_side_effect |= effective_side_effects;
 		ate->has_observable_side_effect |= clobber.writes_mem && mem_is_real;
@@ -2964,7 +3063,7 @@ gb_internal bool check_mnemonic(AsmCtx *asm_ctx, CheckerContext *ctx, Entity *tm
 				if (base != nullptr) {
 					Entity *be = entity_of_node(base);
 					if (be != nullptr && be->kind == Entity_Variable) {
-						u16 bmask = asm_type_byte_mask(be->type);
+						u64 bmask = asm_type_byte_mask(be->type);
 						asm_facts_add_read_param(facts, be, bmask);
 						if (m->kind != AsmMemoryOperand_Default) {
 							asm_facts_add_gen_param(facts, be, bmask, /*is_full*/true);
@@ -2997,7 +3096,7 @@ gb_internal bool check_mnemonic(AsmCtx *asm_ctx, CheckerContext *ctx, Entity *tm
 						if (ge == nullptr || ge->kind != Entity_Variable) {
 							continue;
 						}
-						u16 gmask = asm_type_byte_mask(ge->type);
+						u64 gmask = asm_type_byte_mask(ge->type);
 						if (reads) {
 							asm_facts_add_read_param(facts, ge, gmask);
 						}
@@ -3016,13 +3115,13 @@ gb_internal bool check_mnemonic(AsmCtx *asm_ctx, CheckerContext *ctx, Entity *tm
 					continue;
 				}
 				i64 elem_bytes = type_size_of(base_array_type(pe->type));
-				u16 lane_mask = 0;
+				u64 lane_mask = 0;
 				bool lane_known = false;
 				Ast *idx_expr = operands[i].expr->IndexExpr.index;
 				if (idx_expr->tav.mode == Addressing_Constant && idx_expr->tav.value().kind == ExactValue_Integer) {
 					i64 lane = exact_value_to_i64(exact_value_to_integer(idx_expr->tav.value()));
-					if (lane >= 0 && elem_bytes > 0 && (lane + 1) * elem_bytes <= 16) {
-						lane_mask = cast(u16)(((1u << elem_bytes) - 1u) << (lane * elem_bytes));
+					if (lane >= 0 && elem_bytes > 0 && elem_bytes < 64 && lane < 64 / elem_bytes) {
+						lane_mask = ((1ull << cast(u64)elem_bytes) - 1ull) << cast(u64)(lane * elem_bytes);
 						lane_known = true;
 					}
 				}
@@ -3045,21 +3144,27 @@ gb_internal bool check_mnemonic(AsmCtx *asm_ctx, CheckerContext *ctx, Entity *tm
 			}
 
 			bool narrow_hi2 = (slot == 0) && asm_is_narrow_hi2(asm_ctx, cast(u16)mnemonic);
-			u16 mask = asm_type_byte_mask(pe->type);
+			u64 mask = asm_type_byte_mask(pe->type);
 			AsmTemplateEntityDecl *view = check_asm_find_decl(pe, ate->decls);
 			if (view != nullptr && view->view_of >= 0) {
 				i32 root_idx = asm_decl_resolve_root(ate->decls, view->total_index);
 				Entity *src_e = ate->decls[root_idx].entity;
 				i32 parent_w = check_asm_operand_bit_width(src_e->type);
 				AsmRegClass src_rc = check_asm_reg_class_from_type(src_e->type);
+				bool is_x86 = (build_context.metrics.arch == TargetArch_amd64 || build_context.metrics.arch == TargetArch_i386);
+				bool is_vex_evex_vec = is_x86 &&
+				                       (src_rc == AsmRegClass_Vector || src_rc == AsmRegClass_Float) &&
+				                       asm_form_is_vex_or_evex(asm_ctx, valid_form) &&
+				                       (view->view_bits == 128 || view->view_bits == 256);
 				bool covers_parent = (view->view_bits == parent_w) ||
 				                     (view->view_bits == 32 && src_rc == AsmRegClass_Integer) ||
-				                     (build_context.metrics.arch == TargetArch_arm64 && (src_rc == AsmRegClass_Vector || src_rc == AsmRegClass_Float));
+				                     (build_context.metrics.arch == TargetArch_arm64 && (src_rc == AsmRegClass_Vector || src_rc == AsmRegClass_Float)) ||
+				                     is_vex_evex_vec;
 				if (reads) {
 					asm_facts_add_read_param(facts, pe, narrow_hi2 ? 0x00FF : mask);
 				}
 				if (writes) {
-					u16 wmask = narrow_hi2 ? 0xFF00 : (covers_parent ? asm_type_byte_mask(src_e->type) : mask);
+					u64 wmask = narrow_hi2 ? 0xFF00 : (covers_parent ? asm_type_byte_mask(src_e->type) : mask);
 					asm_facts_add_gen_param(facts, pe, wmask, !narrow_hi2 && covers_parent);
 				}
 			} else {
@@ -4181,8 +4286,9 @@ gb_internal void check_asm_template_call_clobbers(AsmCtx *asm_ctx, Entity *entit
 		}
 		asm_clobber_written_register(asm_ctx, entity, family);
 	}
-	ate->clobber_flags  = true;
-	ate->clobber_memory = true;
+	ate->clobber_flags        = true;
+	ate->clobber_memory       = true;
+	ate->mem_clobber_fallback = true;
 }
 
 // NOTE(bill): the signature is everything needed to call an asm template, the rest is checked by `check_asm_template_body`
@@ -5472,8 +5578,19 @@ gb_internal void asm_expand_macro_call(
 				if (cl->value->Ident.token.string == "flags") {
 					state->caller_ate->clobber_flags = true;
 				} else if (cl->value->Ident.token.string == "memory") {
+					state->caller_ate->explicit_clobber_memory = true;
 					state->caller_ate->clobber_memory = true;
 				}
+			}
+		} else if (cl->name.string == "reads" && cl->value->kind == Ast_Ident &&
+		           cl->value->Ident.token.string == "memory") {
+			if (state->caller_ate->pure_annotated) {
+				error(cl->token, "'asm' template marked #pure cannot expand macro with '#reads memory'");
+				state->caller_ate->clobber_memory = true;
+			} else if (state->caller_ate->explicit_clobber_memory || state->caller_ate->scoped_memory) {
+				state->caller_ate->mem_clobber_fallback = true;
+			} else {
+				state->caller_ate->reads_memory = true;
 			}
 		}
 	}
@@ -5845,7 +5962,321 @@ gb_internal void asm_check_instructions_recursive(
 	}
 }
 
-gb_internal void asm_enumerate_when_paths(Slice<Ast *> const &list, isize idx, Array<Ast *> *cur_path, Array<Slice<Ast *>> *out_paths, isize max_paths) {
+struct AsmWhenCondFact {
+	gbString key;
+	bool     val;
+};
+
+struct AsmWhenVarBound {
+	gbString var_key;
+	bool     has_lo;
+	bool     has_hi;
+	i64      lo;
+	i64      hi;
+	Array<i64> neqs;
+};
+
+struct AsmWhenPathState {
+	Array<AsmWhenCondFact> facts;
+	Array<AsmWhenVarBound> bounds;
+};
+
+gb_internal void asm_when_append_key(gbString *out, Ast *expr) {
+	expr = unparen_expr(expr);
+	if (expr == nullptr) {
+		*out = gb_string_appendc(*out, "N");
+		return;
+	}
+	switch (expr->kind) {
+	case Ast_Ident:
+		*out = gb_string_append_fmt(*out, "I:%.*s", LIT(expr->Ident.token.string));
+		return;
+	case Ast_BasicLit:
+		*out = gb_string_append_fmt(*out, "L:%.*s", LIT(expr->BasicLit.token.string));
+		return;
+	case Ast_UnaryExpr:
+		*out = gb_string_append_fmt(*out, "U:%d(", cast(int)expr->UnaryExpr.op.kind);
+		asm_when_append_key(out, expr->UnaryExpr.expr);
+		*out = gb_string_appendc(*out, ")");
+		return;
+	case Ast_BinaryExpr:
+		*out = gb_string_append_fmt(*out, "B:%d(", cast(int)expr->BinaryExpr.op.kind);
+		asm_when_append_key(out, expr->BinaryExpr.left);
+		*out = gb_string_appendc(*out, ",");
+		asm_when_append_key(out, expr->BinaryExpr.right);
+		*out = gb_string_appendc(*out, ")");
+		return;
+	default:
+		*out = gb_string_append_fmt(*out, "P:%p", cast(void *)expr);
+		return;
+	}
+}
+
+gb_internal gbString asm_when_make_key(Ast *expr) {
+	gbString s = gb_string_make_reserve(heap_allocator(), 32);
+	asm_when_append_key(&s, expr);
+	return s;
+}
+
+gb_internal bool asm_when_extract_i64(Ast *expr, i64 *out_val) {
+	expr = unparen_expr(expr);
+	if (expr == nullptr) {
+		return false;
+	}
+	bool neg = false;
+	if (expr->kind == Ast_UnaryExpr && expr->UnaryExpr.op.kind == Token_Sub) {
+		neg = true;
+		expr = unparen_expr(expr->UnaryExpr.expr);
+	} else if (expr->kind == Ast_UnaryExpr && expr->UnaryExpr.op.kind == Token_Add) {
+		expr = unparen_expr(expr->UnaryExpr.expr);
+	}
+	if (expr != nullptr && expr->tav.mode == Addressing_Constant && expr->tav.value().kind == ExactValue_Integer) {
+		i64 v = exact_value_to_i64(exact_value_to_integer(expr->tav.value()));
+		if (neg && v != INT64_MIN) {
+			v = -v;
+		} else if (neg) {
+			return false;
+		}
+		*out_val = v;
+		return true;
+	}
+	if (expr == nullptr || expr->kind != Ast_BasicLit || expr->BasicLit.token.kind != Token_Integer) {
+		return false;
+	}
+	String s = expr->BasicLit.token.string;
+	if (s.len == 0) {
+		return false;
+	}
+	u64 mag = 0;
+	u64 base = 10;
+	isize start = 0;
+	if (s.len >= 2 && s.text[0] == '0') {
+		if (s.text[1] == 'x' || s.text[1] == 'X') { base = 16; start = 2; }
+		else if (s.text[1] == 'b' || s.text[1] == 'B') { base = 2; start = 2; }
+		else if (s.text[1] == 'o' || s.text[1] == 'O') { base = 8; start = 2; }
+	}
+	bool any = false;
+	for (isize i = start; i < s.len; i++) {
+		char c = cast(char)s.text[i];
+		if (c == '_') { continue; }
+		u64 digit = 0;
+		if (c >= '0' && c <= '9') { digit = cast(u64)(c - '0'); }
+		else if (c >= 'a' && c <= 'f') { digit = cast(u64)(c - 'a' + 10); }
+		else if (c >= 'A' && c <= 'F') { digit = cast(u64)(c - 'A' + 10); }
+		else { return false; }
+		if (digit >= base) { return false; }
+		if (mag > (UINT64_MAX - digit) / base) { return false; }
+		mag = mag * base + digit;
+		any = true;
+	}
+	if (!any) {
+		return false;
+	}
+	if (neg) {
+		if (mag > cast(u64)INT64_MAX + 1ull) { return false; }
+		if (mag == cast(u64)INT64_MAX + 1ull) { *out_val = INT64_MIN; return true; }
+		*out_val = -cast(i64)mag;
+		return true;
+	}
+	if (mag > cast(u64)INT64_MAX) { return false; }
+	*out_val = cast(i64)mag;
+	return true;
+}
+
+gb_internal AsmWhenVarBound *asm_when_find_or_add_bound(AsmWhenPathState *state, gbString var_key) {
+	for_array(i, state->bounds) {
+		if (gb_strcmp(state->bounds[i].var_key, var_key) == 0) {
+			return &state->bounds[i];
+		}
+	}
+	AsmWhenVarBound b = {};
+	b.var_key = gb_string_duplicate(heap_allocator(), var_key);
+	b.neqs.allocator = heap_allocator();
+	array_add(&state->bounds, b);
+	return &state->bounds[state->bounds.count - 1];
+}
+
+gb_internal bool asm_when_bound_shrink_and_check(AsmWhenVarBound *b) {
+	if (b->has_lo && b->has_hi) {
+		if (b->lo > b->hi) {
+			return false;
+		}
+		bool changed = true;
+		while (changed) {
+			changed = false;
+			for_array(i, b->neqs) {
+				i64 neq = b->neqs[i];
+				if (b->lo == neq) {
+					if (b->lo == INT64_MAX) { return false; }
+					b->lo++;
+					changed = true;
+				}
+				if (b->hi == neq) {
+					if (b->hi == INT64_MIN) { return false; }
+					b->hi--;
+					changed = true;
+				}
+			}
+			if (b->lo > b->hi) {
+				return false;
+			}
+		}
+	}
+	return true;
+}
+
+gb_internal bool asm_when_assume_cmp(AsmWhenPathState *state, TokenKind op, Ast *lhs, Ast *rhs, bool want) {
+	i64 rhs_val = 0;
+	Ast *var_ast = nullptr;
+	TokenKind cmp_op = op;
+	if (asm_when_extract_i64(rhs, &rhs_val)) {
+		var_ast = unparen_expr(lhs);
+	} else if (asm_when_extract_i64(lhs, &rhs_val)) {
+		var_ast = unparen_expr(rhs);
+		switch (op) {
+		case Token_Lt:   cmp_op = Token_Gt;   break;
+		case Token_LtEq: cmp_op = Token_GtEq; break;
+		case Token_Gt:   cmp_op = Token_Lt;   break;
+		case Token_GtEq: cmp_op = Token_LtEq; break;
+		default: break;
+		}
+	} else {
+		return true;
+	}
+	if (!want) {
+		switch (cmp_op) {
+		case Token_CmpEq: cmp_op = Token_NotEq; break;
+		case Token_NotEq: cmp_op = Token_CmpEq; break;
+		case Token_Lt:    cmp_op = Token_GtEq;  break;
+		case Token_LtEq:  cmp_op = Token_Gt;    break;
+		case Token_Gt:    cmp_op = Token_LtEq;  break;
+		case Token_GtEq:  cmp_op = Token_Lt;    break;
+		default: return true;
+		}
+	}
+
+	gbString var_key = asm_when_make_key(var_ast);
+	defer (gb_string_free(var_key));
+	AsmWhenVarBound *b = asm_when_find_or_add_bound(state, var_key);
+
+	switch (cmp_op) {
+	case Token_CmpEq:
+		if (b->has_lo && rhs_val < b->lo) { return false; }
+		if (b->has_hi && rhs_val > b->hi) { return false; }
+		for_array(i, b->neqs) {
+			if (b->neqs[i] == rhs_val) { return false; }
+		}
+		b->has_lo = true; b->lo = rhs_val;
+		b->has_hi = true; b->hi = rhs_val;
+		break;
+	case Token_NotEq:
+		for_array(i, b->neqs) {
+			if (b->neqs[i] == rhs_val) { return true; }
+		}
+		array_add(&b->neqs, rhs_val);
+		break;
+	case Token_Lt:
+		if (rhs_val == INT64_MIN) { return false; }
+		rhs_val -= 1;
+		if (!b->has_hi || rhs_val < b->hi) { b->has_hi = true; b->hi = rhs_val; }
+		break;
+	case Token_LtEq:
+		if (!b->has_hi || rhs_val < b->hi) { b->has_hi = true; b->hi = rhs_val; }
+		break;
+	case Token_Gt:
+		if (rhs_val == INT64_MAX) { return false; }
+		rhs_val += 1;
+		if (!b->has_lo || rhs_val > b->lo) { b->has_lo = true; b->lo = rhs_val; }
+		break;
+	case Token_GtEq:
+		if (!b->has_lo || rhs_val > b->lo) { b->has_lo = true; b->lo = rhs_val; }
+		break;
+	default:
+		return true;
+	}
+	return asm_when_bound_shrink_and_check(b);
+}
+
+gb_internal bool asm_when_assume(AsmWhenPathState *state, Ast *cond, bool want) {
+	cond = unparen_expr(cond);
+	if (cond == nullptr) {
+		return true;
+	}
+	if (cond->kind == Ast_UnaryExpr && cond->UnaryExpr.op.kind == Token_Not) {
+		return asm_when_assume(state, cond->UnaryExpr.expr, !want);
+	}
+	if (cond->kind == Ast_BinaryExpr) {
+		TokenKind op = cond->BinaryExpr.op.kind;
+		if (want && op == Token_CmpAnd) {
+			return asm_when_assume(state, cond->BinaryExpr.left, true) &&
+			       asm_when_assume(state, cond->BinaryExpr.right, true);
+		}
+		if (!want && op == Token_CmpOr) {
+			return asm_when_assume(state, cond->BinaryExpr.left, false) &&
+			       asm_when_assume(state, cond->BinaryExpr.right, false);
+		}
+		if (op == Token_CmpEq || op == Token_NotEq ||
+		    op == Token_Lt || op == Token_LtEq ||
+		    op == Token_Gt || op == Token_GtEq) {
+			if (!asm_when_assume_cmp(state, op, cond->BinaryExpr.left, cond->BinaryExpr.right, want)) {
+				return false;
+			}
+		}
+	}
+	gbString key = asm_when_make_key(cond);
+	for_array(i, state->facts) {
+		if (gb_strcmp(state->facts[i].key, key) == 0) {
+			bool match = (state->facts[i].val == want);
+			gb_string_free(key);
+			return match;
+		}
+	}
+	AsmWhenCondFact fact = {};
+	fact.key = key;
+	fact.val = want;
+	array_add(&state->facts, fact);
+	return true;
+}
+
+gb_internal AsmWhenPathState asm_when_state_clone(AsmWhenPathState const *src) {
+	AsmWhenPathState dst = {};
+	dst.facts.allocator = heap_allocator();
+	dst.bounds.allocator = heap_allocator();
+	for_array(i, src->facts) {
+		AsmWhenCondFact f = {};
+		f.key = gb_string_duplicate(heap_allocator(), src->facts[i].key);
+		f.val = src->facts[i].val;
+		array_add(&dst.facts, f);
+	}
+	for_array(i, src->bounds) {
+		AsmWhenVarBound b = {};
+		b.var_key = gb_string_duplicate(heap_allocator(), src->bounds[i].var_key);
+		b.has_lo  = src->bounds[i].has_lo;
+		b.has_hi  = src->bounds[i].has_hi;
+		b.lo      = src->bounds[i].lo;
+		b.hi      = src->bounds[i].hi;
+		b.neqs.allocator = heap_allocator();
+		for_array(j, src->bounds[i].neqs) {
+			array_add(&b.neqs, src->bounds[i].neqs[j]);
+		}
+		array_add(&dst.bounds, b);
+	}
+	return dst;
+}
+
+gb_internal void asm_when_state_destroy(AsmWhenPathState *state) {
+	for_array(i, state->facts) {
+		gb_string_free(state->facts[i].key);
+	}
+	array_free(&state->facts);
+	for_array(i, state->bounds) {
+		gb_string_free(state->bounds[i].var_key);
+		array_free(&state->bounds[i].neqs);
+	}
+	array_free(&state->bounds);
+}
+
+gb_internal void asm_enumerate_when_paths_impl(Slice<Ast *> const &list, isize idx, Array<Ast *> *cur_path, Array<Slice<Ast *>> *out_paths, isize max_paths, AsmWhenPathState const *state) {
 	if (out_paths->count >= max_paths) {
 		return;
 	}
@@ -5858,28 +6289,36 @@ gb_internal void asm_enumerate_when_paths(Slice<Ast *> const &list, isize idx, A
 			isize saved_len = cur_path->count;
 			AstWhenStmt *ws = &node->WhenStmt;
 			// True branch
-			if (ws->body != nullptr && ws->body->kind == Ast_BlockStmt) {
+			AsmWhenPathState true_state = asm_when_state_clone(state);
+			bool true_ok = asm_when_assume(&true_state, ws->cond, true);
+			if (true_ok && ws->body != nullptr && ws->body->kind == Ast_BlockStmt) {
 				auto merged = array_make<Ast *>(heap_allocator());
 				for (Ast *s : ws->body->BlockStmt.stmts) array_add(&merged, s);
 				for (isize j = i + 1; j < list.count; j++) array_add(&merged, list[j]);
-				asm_enumerate_when_paths(slice_from_array(merged), 0, cur_path, out_paths, max_paths);
+				asm_enumerate_when_paths_impl(slice_from_array(merged), 0, cur_path, out_paths, max_paths, &true_state);
 				array_free(&merged);
 			}
+			asm_when_state_destroy(&true_state);
 			cur_path->count = saved_len;
 			// False branch
-			if (ws->else_stmt != nullptr) {
-				auto merged = array_make<Ast *>(heap_allocator());
-				if (ws->else_stmt->kind == Ast_BlockStmt) {
-					for (Ast *s : ws->else_stmt->BlockStmt.stmts) array_add(&merged, s);
-				} else if (ws->else_stmt->kind == Ast_WhenStmt) {
-					array_add(&merged, ws->else_stmt);
+			AsmWhenPathState false_state = asm_when_state_clone(state);
+			bool false_ok = asm_when_assume(&false_state, ws->cond, false);
+			if (false_ok) {
+				if (ws->else_stmt != nullptr) {
+					auto merged = array_make<Ast *>(heap_allocator());
+					if (ws->else_stmt->kind == Ast_BlockStmt) {
+						for (Ast *s : ws->else_stmt->BlockStmt.stmts) array_add(&merged, s);
+					} else if (ws->else_stmt->kind == Ast_WhenStmt) {
+						array_add(&merged, ws->else_stmt);
+					}
+					for (isize j = i + 1; j < list.count; j++) array_add(&merged, list[j]);
+					asm_enumerate_when_paths_impl(slice_from_array(merged), 0, cur_path, out_paths, max_paths, &false_state);
+					array_free(&merged);
+				} else {
+					asm_enumerate_when_paths_impl(list, i + 1, cur_path, out_paths, max_paths, &false_state);
 				}
-				for (isize j = i + 1; j < list.count; j++) array_add(&merged, list[j]);
-				asm_enumerate_when_paths(slice_from_array(merged), 0, cur_path, out_paths, max_paths);
-				array_free(&merged);
-			} else {
-				asm_enumerate_when_paths(list, i + 1, cur_path, out_paths, max_paths);
 			}
+			asm_when_state_destroy(&false_state);
 			cur_path->count = saved_len;
 			return;
 		}
@@ -5890,6 +6329,14 @@ gb_internal void asm_enumerate_when_paths(Slice<Ast *> const &list, isize idx, A
 		copy[k] = (*cur_path)[k];
 	}
 	array_add(out_paths, copy);
+}
+
+gb_internal void asm_enumerate_when_paths(Slice<Ast *> const &list, isize idx, Array<Ast *> *cur_path, Array<Slice<Ast *>> *out_paths, isize max_paths) {
+	AsmWhenPathState state = {};
+	state.facts.allocator = heap_allocator();
+	state.bounds.allocator = heap_allocator();
+	asm_enumerate_when_paths_impl(list, idx, cur_path, out_paths, max_paths, &state);
+	asm_when_state_destroy(&state);
 }
 
 // NOTE(bill): the specification block, the clobbers, and the instructions
@@ -5927,9 +6374,64 @@ gb_internal void check_asm_template_body(AsmCtx *asm_ctx, CheckerContext *ctx, E
 					set_once(&ate->is_align_stack, clobber->name);
 				} else if (clobber->name.string == "pure") {
 					set_once(&is_pure_annotated, clobber->name);
+					ate->pure_annotated = true;
 				} else {
 					error(clobber->name, "Unknown clobber directive '#%.*s'", LIT(clobber->name.string));
 				}
+				continue;
+			}
+
+			if (clobber->name.string == "reads" || clobber->name.string == "writes") {
+				bool is_reads = clobber->name.string == "reads";
+				if (clobber->value->kind != Ast_Ident) {
+					error(clobber->value, "Expected %s for a '#%.*s' specification",
+					      is_reads ? "a pointer parameter or 'memory'" : "a pointer parameter",
+					      LIT(clobber->name.string));
+					continue;
+				}
+				String target_name = clobber->value->Ident.token.string;
+				if (target_name == "memory") {
+					if (!is_reads) {
+						error(clobber->value, "'#writes memory' is not supported; use '#clobber memory' or '#writes <ptr>'");
+					} else if (ate->reads_memory) {
+						error(clobber->value, "#reads memory has already been defined");
+					} else {
+						ate->reads_memory = true;
+					}
+					continue;
+				}
+				AsmTemplateEntityDecl *ed = nullptr;
+				for_array(di, ate->decls) {
+					if (ate->decls[di].entity != nullptr && ate->decls[di].entity->token.string == target_name) {
+						ed = &ate->decls[di];
+						break;
+					}
+				}
+				if (ed == nullptr) {
+					error(clobber->value, "Undefined parameter '%.*s' for '#%.*s' specification",
+					      LIT(target_name), LIT(clobber->name.string));
+					continue;
+				}
+				Entity *param_entity = ed->entity;
+				if (ed->param_group != AsmTemplateEntityDeclParamGroup_Input ||
+				    ed->kind != AsmTemplateEntityDecl_Memory ||
+				    is_type_proc(param_entity->type)) {
+					error(clobber->value, "'#%.*s' requires a pointer input parameter, got '%.*s' of type %s",
+					      LIT(clobber->name.string), LIT(target_name), type_to_string(param_entity->type));
+					continue;
+				}
+				if (is_reads) {
+					if (ed->mem_read) {
+						error(clobber->value, "#reads %.*s has already been defined", LIT(target_name));
+					}
+					ed->mem_read = true;
+				} else {
+					if (ed->mem_write) {
+						error(clobber->value, "#writes %.*s has already been defined", LIT(target_name));
+					}
+					ed->mem_write = true;
+				}
+				ate->scoped_memory = true;
 				continue;
 			}
 
@@ -5984,9 +6486,10 @@ gb_internal void check_asm_template_body(AsmCtx *asm_ctx, CheckerContext *ctx, E
 					}
 					ate->clobber_flags = true;
 				} else if (str == "memory") {
-					if (ate->clobber_memory) {
+					if (ate->explicit_clobber_memory) {
 						error(clobber->value, "#clobber memory has already been defined");
 					}
+					ate->explicit_clobber_memory = true;
 					ate->clobber_memory = true;
 				} else {
 					error(clobber->value, "Expected either a register, 'flags', or 'memory' for a '#%.*s' specification, got '%.*s'", LIT(clobber->name.string), LIT(str));
@@ -6002,6 +6505,18 @@ gb_internal void check_asm_template_body(AsmCtx *asm_ctx, CheckerContext *ctx, E
 
 		asm_normalize_register_names(asm_ctx, clobber_registers_set);
 		asm_normalize_register_names(asm_ctx, preserve_registers_set);
+
+		if (is_pure_annotated && ate->reads_memory) {
+			error(entity->token, "'asm' template cannot be marked both #pure and '#reads memory'");
+		} else if (is_pure_annotated && ate->scoped_memory) {
+			error(entity->token, "'asm' template cannot be marked #pure with '#reads' or '#writes' memory effects");
+		}
+		if (ate->reads_memory && ate->scoped_memory) {
+			error(entity->token, "'asm' template cannot combine '#reads memory' with '#reads' or '#writes' parameter effects");
+		}
+		if (ate->explicit_clobber_memory && (ate->reads_memory || ate->scoped_memory)) {
+			error(entity->token, "'asm' template cannot combine '#clobber memory' with '#reads' or '#writes' memory effects");
+		}
 	}
 
 
@@ -6278,7 +6793,26 @@ gb_internal void check_asm_template_body(AsmCtx *asm_ctx, CheckerContext *ctx, E
 		}
 	}
 
-	if (type->Proc.result_count == 0 && !ate->is_volatile && !ate->clobber_memory && ate->has_observable_side_effect) {
+	bool has_scoped_read  = false;
+	bool has_scoped_write = false;
+	for (auto const &ed : ate->decls) {
+		has_scoped_read  |= ed.mem_read;
+		has_scoped_write |= ed.mem_write;
+	}
+	if (ate->explicit_clobber_memory || ate->mem_clobber_fallback || cfg.calls_out) {
+		ate->clobber_memory = true;
+	} else if (ate->reads_memory) {
+		if (ate->has_mem_write) {
+			ate->clobber_memory = true;
+		}
+	} else if (ate->scoped_memory) {
+		if ((ate->has_mem_read && !has_scoped_read) ||
+		    (ate->has_mem_write && !has_scoped_write)) {
+			ate->clobber_memory = true;
+		}
+	}
+
+	if (type->Proc.result_count == 0 && !ate->is_volatile && !ate->clobber_memory && !has_scoped_write && ate->has_observable_side_effect) {
 		warning(entity->token,
 		        "This asm template has an observable effect but declares no outputs "
 		        "and does not #volatile in the specification block; it may be optimized away. "
@@ -6297,9 +6831,9 @@ gb_internal void check_asm_template_body(AsmCtx *asm_ctx, CheckerContext *ctx, E
 		        "#align_stack is redundant; this template neither pushes onto the stack, makes a call, nor writes the stack pointer");
 	}
 
-	bool declared_effects = ate->is_volatile || ate->clobber_memory || ate->has_observable_side_effect;
+	bool declared_effects = ate->is_volatile || ate->clobber_memory || ate->reads_memory || ate->scoped_memory || ate->has_observable_side_effect;
 	ate->is_pure = cfg.can_be_pure && !declared_effects && !type->Proc.diverging;
-	if (is_pure_annotated && !ate->is_pure) {
+	if (is_pure_annotated && !ate->is_pure && !ate->reads_memory && !ate->scoped_memory) {
 		char const *why = cfg.impure_reason;
 		if (why == nullptr) {
 			if (type->Proc.diverging) {
