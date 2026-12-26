@@ -2183,9 +2183,18 @@ gb_internal bool check_mnemonic(AsmCtx *asm_ctx, CheckerContext *ctx, Entity *tm
 		}
 
 		if (score == operands.count * 2) {
-			matched = true;
-			valid_form_index = form_index;
-			break;
+			String feat = asm_ctx->feature_name_from_form(forms[form_index]);
+			bool feat_ok = (feat.len == 0) || check_asm_template_feature_is_enabled(tmpl_entity, feat);
+			if (feat_ok) {
+				matched = true;
+				valid_form_index = form_index;
+				break;
+			}
+			if (!matched) {
+				matched = true;
+				valid_form_index = form_index;
+			}
+			continue;
 		}
 
 		// Lexicographic rank: score desc, then width_dist asc, then width_pref desc.

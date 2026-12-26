@@ -154,6 +154,9 @@ INSTRUCTION_TABLE := [Mnemonic][]Form{
 		{{.SUB,            {.Z_REG_H, .P_REG_MERGE, .Z_REG_H,    .Z_REG_H, .NONE}, {.VD, .PG, .VD,    .VN,   .NONE}, 0x04410000, 0xFFFFE000, .SVE,  {}},                                        {written={0}, read={1, 2, 3}}},
 		{{.SUB,            {.Z_REG_S, .P_REG_MERGE, .Z_REG_S,    .Z_REG_S, .NONE}, {.VD, .PG, .VD,    .VN,   .NONE}, 0x04810000, 0xFFFFE000, .SVE,  {}},                                        {written={0}, read={1, 2, 3}}},
 		{{.SUB,            {.Z_REG_D, .P_REG_MERGE, .Z_REG_D,    .Z_REG_D, .NONE}, {.VD, .PG, .VD,    .VN,   .NONE}, 0x04C10000, 0xFFFFE000, .SVE,  {is_64=true}},                              {written={0}, read={1, 2, 3}}},
+		{{.SUB,            {.V_8B,    .V_8B,        .V_8B,       .NONE,    .NONE}, {.VD, .VN, .VM,    .NONE, .NONE}, 0x2E208400, 0xFFE0FC00, .NEON, {}},                                        {written={0}, read={1, 2}}},
+		{{.SUB,            {.V_4H,    .V_4H,        .V_4H,       .NONE,    .NONE}, {.VD, .VN, .VM,    .NONE, .NONE}, 0x2E608400, 0xFFE0FC00, .NEON, {}},                                        {written={0}, read={1, 2}}},
+		{{.SUB,            {.V_2S,    .V_2S,        .V_2S,       .NONE,    .NONE}, {.VD, .VN, .VM,    .NONE, .NONE}, 0x2EA08400, 0xFFE0FC00, .NEON, {}},                                        {written={0}, read={1, 2}}},
 	},
 	.SUBS = {
 		{{.SUBS,           {.W_REG, .WSP_REG, .IMM_12,     .NONE, .NONE}, {.RD, .RN, .IMM12, .NONE, .NONE}, 0x71000000, 0xFF800000, .BASE, {sets_flags=true}},                                  {written={0}, read={1}, nzcv_wr={.N, .Z, .C, .V}}},
@@ -1860,6 +1863,9 @@ INSTRUCTION_TABLE := [Mnemonic][]Form{
 		{{.MUL,            {.V_8H,    .V_8H,        .V_ELEM_H, .VEC_INDEX, .NONE}, {.VD, .VN, .VM, .NEON_INDEX_H, .NONE}, 0x4F408000, 0xFFC0F400, .NEON, {}},                                   {written={0}, read={1, 2}}},
 		{{.MUL,            {.V_2S,    .V_2S,        .V_ELEM_S, .VEC_INDEX, .NONE}, {.VD, .VN, .VM, .NEON_INDEX_S, .NONE}, 0x0F808000, 0xFFC0F400, .NEON, {}},                                   {written={0}, read={1, 2}}},
 		{{.MUL,            {.V_4S,    .V_4S,        .V_ELEM_S, .VEC_INDEX, .NONE}, {.VD, .VN, .VM, .NEON_INDEX_S, .NONE}, 0x4F808000, 0xFFC0F400, .NEON, {}},                                   {written={0}, read={1, 2}}},
+		{{.MUL,            {.V_8B,    .V_8B,        .V_8B,   .NONE,    .NONE}, {.VD, .VN, .VM, .NONE, .NONE}, 0x0E209C00, 0xFFE0FC00, .NEON, {}},                                               {written={0}, read={1, 2}}},
+		{{.MUL,            {.V_4H,    .V_4H,        .V_4H,   .NONE,    .NONE}, {.VD, .VN, .VM, .NONE, .NONE}, 0x0E609C00, 0xFFE0FC00, .NEON, {}},                                               {written={0}, read={1, 2}}},
+		{{.MUL,            {.V_2S,    .V_2S,        .V_2S,   .NONE,    .NONE}, {.VD, .VN, .VM, .NONE, .NONE}, 0x0EA09C00, 0xFFE0FC00, .NEON, {}},                                               {written={0}, read={1, 2}}},
 	},
 	.MLA = {
 		{{.MLA,            {.V_8B,  .V_8B,  .V_8B,  .NONE, .NONE}, {.VD, .VN, .VM, .NONE, .NONE}, 0x0E209400, 0xFFE0FC00, .NEON, {}},                                                           {written={0}, read={0, 1, 2}}},
@@ -2744,6 +2750,9 @@ INSTRUCTION_TABLE := [Mnemonic][]Form{
 		{{.CMEQ,           {.V_8H,  .V_8H,  .V_8H,  .NONE, .NONE}, {.VD, .VN, .VM, .NONE, .NONE}, 0x6E608C00, 0xFFE0FC00, .NEON, {}},                                                           {written={0}, read={1, 2}}},
 		{{.CMEQ,           {.V_4S,  .V_4S,  .V_4S,  .NONE, .NONE}, {.VD, .VN, .VM, .NONE, .NONE}, 0x6EA08C00, 0xFFE0FC00, .NEON, {}},                                                           {written={0}, read={1, 2}}},
 		{{.CMEQ,           {.V_2D,  .V_2D,  .V_2D,  .NONE, .NONE}, {.VD, .VN, .VM, .NONE, .NONE}, 0x6EE08C00, 0xFFE0FC00, .NEON, {}},                                                           {written={0}, read={1, 2}}},
+		{{.CMEQ,           {.V_8B,  .V_8B,  .V_8B,  .NONE, .NONE}, {.VD, .VN, .VM, .NONE, .NONE}, 0x2E208C00, 0xFFE0FC00, .NEON, {}},                                                           {written={0}, read={1, 2}}},
+		{{.CMEQ,           {.V_4H,  .V_4H,  .V_4H,  .NONE, .NONE}, {.VD, .VN, .VM, .NONE, .NONE}, 0x2E608C00, 0xFFE0FC00, .NEON, {}},                                                           {written={0}, read={1, 2}}},
+		{{.CMEQ,           {.V_2S,  .V_2S,  .V_2S,  .NONE, .NONE}, {.VD, .VN, .VM, .NONE, .NONE}, 0x2EA08C00, 0xFFE0FC00, .NEON, {}},                                                           {written={0}, read={1, 2}}},
 	},
 	.CMGE = {
 		{{.CMGE,           {.V_8B,  .V_8B,  .V_8B,  .NONE, .NONE}, {.VD, .VN, .VM, .NONE, .NONE}, 0x0E203C00, 0xFFE0FC00, .NEON, {}},                                                           {written={0}, read={1, 2}}},
@@ -2761,6 +2770,11 @@ INSTRUCTION_TABLE := [Mnemonic][]Form{
 	.CMHI = {
 		{{.CMHI,           {.V_16B, .V_16B, .V_16B, .NONE, .NONE}, {.VD, .VN, .VM, .NONE, .NONE}, 0x6E203400, 0xFFE0FC00, .NEON, {}},                                                           {written={0}, read={1, 2}}},
 		{{.CMHI,           {.V_2D,  .V_2D,  .V_2D,  .NONE, .NONE}, {.VD, .VN, .VM, .NONE, .NONE}, 0x6EE03400, 0xFFE0FC00, .NEON, {}},                                                           {written={0}, read={1, 2}}},
+		{{.CMHI,           {.V_8B,  .V_8B,  .V_8B,  .NONE, .NONE}, {.VD, .VN, .VM, .NONE, .NONE}, 0x2E203400, 0xFFE0FC00, .NEON, {}},                                                           {written={0}, read={1, 2}}},
+		{{.CMHI,           {.V_4H,  .V_4H,  .V_4H,  .NONE, .NONE}, {.VD, .VN, .VM, .NONE, .NONE}, 0x2E603400, 0xFFE0FC00, .NEON, {}},                                                           {written={0}, read={1, 2}}},
+		{{.CMHI,           {.V_8H,  .V_8H,  .V_8H,  .NONE, .NONE}, {.VD, .VN, .VM, .NONE, .NONE}, 0x6E603400, 0xFFE0FC00, .NEON, {}},                                                           {written={0}, read={1, 2}}},
+		{{.CMHI,           {.V_2S,  .V_2S,  .V_2S,  .NONE, .NONE}, {.VD, .VN, .VM, .NONE, .NONE}, 0x2EA03400, 0xFFE0FC00, .NEON, {}},                                                           {written={0}, read={1, 2}}},
+		{{.CMHI,           {.V_4S,  .V_4S,  .V_4S,  .NONE, .NONE}, {.VD, .VN, .VM, .NONE, .NONE}, 0x6EA03400, 0xFFE0FC00, .NEON, {}},                                                           {written={0}, read={1, 2}}},
 	},
 	.CMHS = {
 		{{.CMHS,           {.V_8B,  .V_8B,  .V_8B,  .NONE, .NONE}, {.VD, .VN, .VM, .NONE, .NONE}, 0x2E203C00, 0xFFE0FC00, .NEON, {}},                                                           {written={0}, read={1, 2}}},
@@ -2942,6 +2956,7 @@ INSTRUCTION_TABLE := [Mnemonic][]Form{
 		{{.SSHL,           {.V_2S,  .V_2S,  .V_2S,  .NONE, .NONE}, {.VD, .VN, .VM, .NONE, .NONE}, 0x0EA04400, 0xFFE0FC00, .NEON, {}},                                                           {written={0}, read={1, 2}}},
 		{{.SSHL,           {.V_4S,  .V_4S,  .V_4S,  .NONE, .NONE}, {.VD, .VN, .VM, .NONE, .NONE}, 0x4EA04400, 0xFFE0FC00, .NEON, {}},                                                           {written={0}, read={1, 2}}},
 		{{.SSHL,           {.V_2D,  .V_2D,  .V_2D,  .NONE, .NONE}, {.VD, .VN, .VM, .NONE, .NONE}, 0x4EE04400, 0xFFE0FC00, .NEON, {}},                                                           {written={0}, read={1, 2}}},
+		{{.SSHL,           {.D_REG, .D_REG, .D_REG, .NONE, .NONE}, {.VD, .VN, .VM, .NONE, .NONE}, 0x5EE04400, 0xFFE0FC00, .NEON, {}},                                                           {written={0}, read={1, 2}}},
 	},
 	.USHL = {
 		{{.USHL,           {.V_8B,  .V_8B,  .V_8B,  .NONE, .NONE}, {.VD, .VN, .VM, .NONE, .NONE}, 0x2E204400, 0xFFE0FC00, .NEON, {}},                                                           {written={0}, read={1, 2}}},
@@ -2951,6 +2966,7 @@ INSTRUCTION_TABLE := [Mnemonic][]Form{
 		{{.USHL,           {.V_2S,  .V_2S,  .V_2S,  .NONE, .NONE}, {.VD, .VN, .VM, .NONE, .NONE}, 0x2EA04400, 0xFFE0FC00, .NEON, {}},                                                           {written={0}, read={1, 2}}},
 		{{.USHL,           {.V_4S,  .V_4S,  .V_4S,  .NONE, .NONE}, {.VD, .VN, .VM, .NONE, .NONE}, 0x6EA04400, 0xFFE0FC00, .NEON, {}},                                                           {written={0}, read={1, 2}}},
 		{{.USHL,           {.V_2D,  .V_2D,  .V_2D,  .NONE, .NONE}, {.VD, .VN, .VM, .NONE, .NONE}, 0x6EE04400, 0xFFE0FC00, .NEON, {}},                                                           {written={0}, read={1, 2}}},
+		{{.USHL,           {.D_REG, .D_REG, .D_REG, .NONE, .NONE}, {.VD, .VN, .VM, .NONE, .NONE}, 0x7EE04400, 0xFFE0FC00, .NEON, {}},                                                           {written={0}, read={1, 2}}},
 	},
 	.SLI = {
 		{{.SLI,            {.V_8B,  .V_8B,  .VEC_SHIFT, .NONE, .NONE}, {.VD, .VN, .NEON_SHL_IMM, .NONE, .NONE}, 0x2F085400, 0xFFF8FC00, .NEON, {}},                                             {written={0}, read={0, 1}}},

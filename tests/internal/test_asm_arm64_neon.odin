@@ -306,3 +306,28 @@ test_asm_arm64_neon_permute_and_narrow :: proc(t: ^testing.T) {
 	// 5 lanes satisfy a >= b, each produces 0xFFFF (-1), sum mod 65536 = 0xFFFB
 	testing.expect_value(t, got_sum, u32(0xFFFB))
 }
+
+asm_neon_sub_mul_cmp_64 :: asm(a, b: #simd[4]u16) -> (rs, rm, req, rhi: #simd[4]u16) {
+	sub rs, a, b
+	mul rm, a, b
+	cmeq req, a, b
+	cmhi rhi, a, b
+}
+
+asm_neon_ushl_d :: asm(x, s: f64) -> (r: f64) {
+	ushl r, x, s
+}
+
+@(test)
+test_asm_arm64_neon_64bit_sub_mul_cmp_shift :: proc(t: ^testing.T) {
+	a := [4]u16{10, 5, 20, 3}
+	b := [4]u16{4, 5, 30, 1}
+	rs, rm, req, rhi := asm_neon_sub_mul_cmp_64(transmute(#simd[4]u16)a, transmute(#simd[4]u16)b)
+	testing.expect_value(t, transmute([4]u16)rs, [4]u16{6, 0, u16(0xFFF6), 2})
+	testing.expect_value(t, transmute([4]u16)rm, [4]u16{40, 25, 600, 3})
+	testing.expect_value(t, transmute([4]u16)req, [4]u16{0, 0xFFFF, 0, 0})
+	testing.expect_value(t, transmute([4]u16)rhi, [4]u16{0xFFFF, 0, 0, 0xFFFF})
+
+	got_d := transmute(u64)asm_neon_ushl_d(transmute(f64)u64(0x1234), transmute(f64)u64(8))
+	testing.expect_value(t, got_d, u64(0x123400))
+}
