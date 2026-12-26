@@ -674,7 +674,7 @@ struct lbAsmGenerate {
 
 	virtual bool        is_indirect_control_transfer(AstAsmInstruction *instr)                                            = 0;
 	virtual char const *class_letter                (AsmRegClass rc)                                                      = 0;
-	virtual char const *decl_class_letter           (AstAsmTemplate *tmpl_node, isize decl_index, AsmTemplateEntityDecl const &e) {
+	virtual char const *decl_class_letter           (AstAsmTemplate *tmpl, isize decl_index, AsmTemplateEntityDecl const &e) {
 		return this->class_letter(e.reg_class);
 	}
 	virtual bool        needs_v128_for_constraint   (char const *cls) {
@@ -1668,9 +1668,9 @@ struct lbAsmGenerate_arm64 : lbAsmGenerate {
 		}
 	}
 
-	char const *decl_class_letter(AstAsmTemplate *tmpl_node, isize decl_index, AsmTemplateEntityDecl const &e) override {
+	char const *decl_class_letter(AstAsmTemplate *tmpl, isize decl_index, AsmTemplateEntityDecl const &e) override {
 		if (e.reg_class == AsmRegClass_Vector || e.reg_class == AsmRegClass_Float) {
-			for (Ast *node : tmpl_node->instructions) {
+			for (Ast *node : tmpl->instructions) {
 				if (node->kind != Ast_AsmInstruction) {
 					continue;
 				}
