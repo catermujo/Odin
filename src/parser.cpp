@@ -2842,6 +2842,7 @@ gb_internal Ast *parse_asm_operand(AstFile *f, bool allow_memory_operand) {
 				}
 				break;
 			default:
+				array_add(&registers, first_reg);
 				if (allow_token(f, Token_Comma)) {
 					// allow for trailing comma
 				}

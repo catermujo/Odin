@@ -143,6 +143,10 @@ gb_internal AsmOperandKind determine_asm_operand_kind(Operand const *operand) {
 		return AsmOperand_RegisterShift;
 	case_end;
 
+	case_ast_node(rg, AsmRegisterGroup, expr);
+		return AsmOperand_Register;
+	case_end;
+
 	}
 	return AsmOperand_Invalid;
 }
@@ -247,6 +251,11 @@ gb_internal void check_asm_collect_refs(AsmCtx *asm_ctx, AsmBodyRefs *refs, Ast 
 	case Ast_BinaryExpr:
 		check_asm_collect_refs(asm_ctx, refs, expr->BinaryExpr.left);
 		check_asm_collect_refs(asm_ctx, refs, expr->BinaryExpr.right);
+		return;
+	case Ast_AsmRegisterGroup:
+		for (Ast *elem : expr->AsmRegisterGroup.registers) {
+			check_asm_collect_refs(asm_ctx, refs, elem);
+		}
 		return;
 	}
 }
@@ -813,7 +822,7 @@ gb_internal void check_asm_call_facts(AsmCtx *asm_ctx, Entity *tmpl_entity, AsmI
 
 	for (auto const &ed : tmpl_entity->AsmTemplate->decls) {
 		if (ed.param_group == AsmTemplateEntityDeclParamGroup_Output && ed.pin.len != 0) {
-			array_add(&facts->gen_params, ed.entity);
+			asm_facts_add_gen_param(facts, ed.entity, asm_type_byte_mask(ed.entity->type), /*is_full*/true);
 		}
 	}
 }
@@ -1663,6 +1672,226 @@ gb_internal bool check_asm_instr_targets_internal_label(AstAsmInstruction *instr
 
 
 template <typename AsmCtx>
+gb_internal i32 asm_slot_elem_bits(AsmCtx *asm_ctx, typename AsmCtx::OperandType slot) {
+	gb_unused(asm_ctx); gb_unused(slot);
+	return 0;
+}
+gb_internal i32 asm_slot_elem_bits(Asm_arm64 *asm_ctx, Asm_arm64::OperandType slot) {
+	gb_unused(asm_ctx);
+	switch (slot) {
+	case Asm_arm64::OP_V_8B:  case Asm_arm64::OP_V_16B: case Asm_arm64::OP_B_REG: return 8;
+	case Asm_arm64::OP_V_4H:  case Asm_arm64::OP_V_8H:
+	case Asm_arm64::OP_V_4H_FP16: case Asm_arm64::OP_V_8H_FP16: case Asm_arm64::OP_H_REG: return 16;
+	case Asm_arm64::OP_V_2S:  case Asm_arm64::OP_V_4S:  case Asm_arm64::OP_S_REG: return 32;
+	case Asm_arm64::OP_V_1D:  case Asm_arm64::OP_V_2D:  case Asm_arm64::OP_D_REG: return 64;
+	}
+	return 0;
+}
+
+gb_internal i32 asm_operand_elem_bits(Operand const *operand) {
+	if (operand->type == nullptr) {
+		return 0;
+	}
+	Type *bt = base_type(operand->type);
+	if (bt->kind == Type_SimdVector) {
+		return cast(i32)(type_size_of(base_type(bt->SimdVector.elem)) * 8);
+	}
+	if (is_type_float(bt)) {
+		return cast(i32)(type_size_of(bt) * 8);
+	}
+	return 0;
+}
+
+template <typename AsmCtx>
+gb_internal bool asm_is_narrow_hi2(AsmCtx *asm_ctx, u16 mnemonic) {
+	gb_unused(asm_ctx); gb_unused(mnemonic);
+	return false;
+}
+gb_internal bool asm_is_narrow_hi2(Asm_arm64 *asm_ctx, u16 mnemonic) {
+	gb_unused(asm_ctx);
+	switch (mnemonic) {
+	case Asm_arm64::M_XTN2:
+	case Asm_arm64::M_SQXTN2:
+	case Asm_arm64::M_UQXTN2:
+	case Asm_arm64::M_SQXTUN2:
+	case Asm_arm64::M_FCVTN2:
+	case Asm_arm64::M_SHRN2:
+	case Asm_arm64::M_RSHRN2:
+	case Asm_arm64::M_SQSHRN2:
+	case Asm_arm64::M_SQRSHRN2:
+	case Asm_arm64::M_UQSHRN2:
+	case Asm_arm64::M_UQRSHRN2:
+	case Asm_arm64::M_SQSHRUN2:
+	case Asm_arm64::M_SQRSHRUN2:
+		return true;
+	}
+	return false;
+}
+
+template <typename AsmCtx>
+gb_internal bool asm_slot_is_elem_agnostic(AsmCtx *asm_ctx, Slice<typename AsmCtx::Encoding> const &forms,
+                                           int user_index, Slice<Operand> const &operands, typename AsmCtx::OperandType slot) {
+	gb_unused(asm_ctx); gb_unused(forms); gb_unused(user_index); gb_unused(operands); gb_unused(slot);
+	return true;
+}
+gb_internal bool asm_slot_is_elem_agnostic(Asm_arm64 *asm_ctx, Slice<Asm_arm64::Encoding> const &forms,
+                                           int user_index, Slice<Operand> const &operands, Asm_arm64::OperandType slot) {
+	i32 target_count = cast(i32)operands.count;
+	i32 want_w = asm_ctx->operand_type_bit_width(slot);
+	i32 first_eb = 0;
+	for (auto const &f : forms) {
+		if (asm_form_operand_count(asm_ctx, f) != target_count) {
+			continue;
+		}
+		bool kinds_match = true;
+		for (int k = 0; k < target_count; k++) {
+			int ks = asm_form_operand_slot(asm_ctx, f, k);
+			if (ks < 0 || ks >= gb_count_of(f.ops)) {
+				kinds_match = false;
+				break;
+			}
+			AsmOperandKind dst_k = asm_ctx->kind_from_operand_type(f.ops[ks]);
+			AsmOperandKind src_k = determine_asm_operand_kind(&operands[k]);
+			if (!asm_operand_kind_fits(dst_k, src_k)) {
+				kinds_match = false;
+				break;
+			}
+		}
+		if (!kinds_match) {
+			continue;
+		}
+		int raw_slot = asm_form_operand_slot(asm_ctx, f, user_index);
+		if (raw_slot < 0 || raw_slot >= gb_count_of(f.ops)) {
+			continue;
+		}
+		auto f_slot = f.ops[raw_slot];
+		AsmRegClass cls = asm_ctx->operand_type_reg_class(f_slot);
+		if (cls != AsmRegClass_Vector && cls != AsmRegClass_Float) {
+			continue;
+		}
+		if (asm_ctx->operand_type_bit_width(f_slot) != want_w) {
+			continue;
+		}
+		i32 eb = asm_slot_elem_bits(asm_ctx, f_slot);
+		if (eb > 0) {
+			if (first_eb == 0) {
+				first_eb = eb;
+			} else if (first_eb != eb) {
+				return false;
+			}
+		}
+	}
+	switch (slot) {
+	case Asm_arm64::OP_V_8B:
+	case Asm_arm64::OP_V_16B:
+	case Asm_arm64::OP_B_REG:
+	case Asm_arm64::OP_H_REG:
+	case Asm_arm64::OP_S_REG:
+	case Asm_arm64::OP_D_REG:
+	case Asm_arm64::OP_Q_REG:
+		return true;
+	}
+	return false;
+}
+
+template <typename AsmCtx>
+gb_internal i32 asm_slot_list_count(AsmCtx *asm_ctx, typename AsmCtx::Encoding const &form, int raw_slot) {
+	gb_unused(asm_ctx); gb_unused(form); gb_unused(raw_slot);
+	return 0;
+}
+gb_internal i32 asm_slot_list_count(Asm_arm64 *asm_ctx, Asm_arm64::Encoding const &form, int raw_slot) {
+	gb_unused(asm_ctx);
+	if (raw_slot < 0 || raw_slot >= gb_count_of(form.enc)) {
+		return 0;
+	}
+	switch (form.enc[raw_slot]) {
+	case Asm_arm64::ENC_VD_LIST1: case Asm_arm64::ENC_VN_LIST1: return 1;
+	case Asm_arm64::ENC_VD_LIST2: case Asm_arm64::ENC_VN_LIST2: return 2;
+	case Asm_arm64::ENC_VD_LIST3: case Asm_arm64::ENC_VN_LIST3: return 3;
+	case Asm_arm64::ENC_VD_LIST4: case Asm_arm64::ENC_VN_LIST4: return 4;
+	}
+	return 0;
+}
+
+template <typename AsmCtx>
+gb_internal bool asm_slot_is_simd_post(AsmCtx *asm_ctx, typename AsmCtx::Encoding const &form, int raw_slot) {
+	gb_unused(asm_ctx); gb_unused(form); gb_unused(raw_slot);
+	return false;
+}
+gb_internal bool asm_slot_is_simd_post(Asm_arm64 *asm_ctx, Asm_arm64::Encoding const &form, int raw_slot) {
+	gb_unused(asm_ctx);
+	if (raw_slot < 0 || raw_slot >= gb_count_of(form.enc)) {
+		return false;
+	}
+	return form.enc[raw_slot] == Asm_arm64::ENC_OFFSET_SIMD_POST;
+}
+
+template <typename AsmCtx>
+gb_internal i32 asm_vec_reg_num_from_name(AsmCtx *asm_ctx, String name) {
+	gb_unused(asm_ctx); gb_unused(name);
+	return -1;
+}
+gb_internal i32 asm_vec_reg_num_from_name(Asm_arm64 *asm_ctx, String name) {
+	auto r = asm_ctx->register_lookup(name);
+	if (r == Asm_arm64::REG_INVALID) {
+		return -1;
+	}
+	u32 code = asm_ctx->register_codes[r];
+	switch (asm_ctx->reg_class(code)) {
+	case Asm_arm64::REG_CLASS_V:
+	case Asm_arm64::REG_CLASS_B:
+	case Asm_arm64::REG_CLASS_H:
+	case Asm_arm64::REG_CLASS_S:
+	case Asm_arm64::REG_CLASS_D:
+	case Asm_arm64::REG_CLASS_Q:
+		return cast(i32)(code & 0xFF);
+	}
+	return -1;
+}
+
+template <typename AsmCtx>
+gb_internal i32 asm_reg_group_elem_vec_num(AsmCtx *asm_ctx, Ast *elem, Array<AsmTemplateEntityDecl> const &decls) {
+	if (elem == nullptr) {
+		return -1;
+	}
+	if (elem->kind == Ast_AsmRegister) {
+		return asm_vec_reg_num_from_name(asm_ctx, elem->AsmRegister.name.string);
+	}
+	Entity *e = entity_of_node(elem);
+	if (e != nullptr && e->kind == Entity_Variable) {
+		AsmTemplateEntityDecl *d = check_asm_find_decl(e, decls);
+		if (d != nullptr) {
+			String pin = asm_decl_resolve_pin(decls, d->total_index);
+			if (pin.len != 0) {
+				return asm_vec_reg_num_from_name(asm_ctx, pin);
+			}
+		}
+	}
+	return -1;
+}
+
+template <typename AsmCtx>
+gb_internal i32 asm_reg_group_count(AsmCtx *asm_ctx, Ast *expr, Array<AsmTemplateEntityDecl> const &decls) {
+	if (expr == nullptr || expr->kind != Ast_AsmRegisterGroup) {
+		return 1;
+	}
+	auto const &rg = expr->AsmRegisterGroup;
+	if (rg.range_token.kind == Token_RangeFull || rg.range_token.kind == Token_RangeHalf) {
+		if (rg.registers.count != 2) {
+			return -1;
+		}
+		i32 n0 = asm_reg_group_elem_vec_num(asm_ctx, rg.registers[0], decls);
+		i32 n1 = asm_reg_group_elem_vec_num(asm_ctx, rg.registers[1], decls);
+		if (n0 < 0 || n1 < 0) {
+			return -1;
+		}
+		i32 diff = (n1 - n0 + 32) % 32;
+		return diff + (rg.range_token.kind == Token_RangeFull ? 1 : 0);
+	}
+	return cast(i32)rg.registers.count;
+}
+
+template <typename AsmCtx>
 gb_internal void check_operand_constraints(AsmCtx *asm_ctx, Slice<Operand> const &operands, u16 mnemonic, String const &name) {
 	i32 word_bits = cast(i32)(build_context.metrics.ptr_size * 8);
 
@@ -1731,8 +1960,11 @@ gb_internal bool check_mnemonic(AsmCtx *asm_ctx, CheckerContext *ctx, Entity *tm
 	AsmInstructionFacts *facts = gb_alloc_item(permanent_allocator(), AsmInstructionFacts);
 	facts->node = instr;
 	facts->name = name;
-	facts->gen_params.allocator  = heap_allocator();
-	facts->read_params.allocator = heap_allocator();
+	facts->gen_params.allocator       = heap_allocator();
+	facts->gen_param_masks.allocator  = heap_allocator();
+	facts->gen_param_full.allocator   = heap_allocator();
+	facts->read_params.allocator      = heap_allocator();
+	facts->read_param_masks.allocator = heap_allocator();
 
 	defer ({
 		for (auto const &op : operands) {
@@ -2160,6 +2392,36 @@ gb_internal bool check_mnemonic(AsmCtx *asm_ctx, CheckerContext *ctx, Entity *tm
 			}
 
 			if (spot_ok) {
+				if (src == AsmOperand_Register) {
+					i32 slot_eb = asm_slot_elem_bits(asm_ctx, type);
+					i32 got_eb  = asm_operand_elem_bits(operand);
+					if (slot_eb > 0 && got_eb > 0 && slot_eb != got_eb &&
+					    !asm_slot_is_elem_agnostic(asm_ctx, forms, cast(int)i, operands, type)) {
+						spot_ok = false;
+						fit.mismatch = AsmMismatch_Size;
+					}
+				}
+				if (spot_ok && build_context.metrics.arch == TargetArch_arm64) {
+					int raw_slot = is_pseudo ? user_operand_target_index(cast(int)i) : asm_form_operand_slot(asm_ctx, form, cast(int)i);
+					i32 slot_lc = asm_slot_list_count(asm_ctx, form, raw_slot);
+					if (operand->expr->kind == Ast_AsmRegisterGroup) {
+						i32 grp_lc = asm_reg_group_count(asm_ctx, operand->expr, tmpl_entity->AsmTemplate->decls);
+						if (slot_lc != grp_lc) {
+							spot_ok = false;
+							fit.mismatch = AsmMismatch_Size;
+						}
+					} else if (slot_lc >= 2) {
+						spot_ok = false;
+						fit.mismatch = AsmMismatch_Size;
+					}
+				}
+			}
+
+			if (spot_ok) {
+				if (src == AsmOperand_Register &&
+				    fit.want_bits > 0 && fit.got_bits > 0 && fit.got_bits < fit.want_bits) {
+					width_dist += gb_abs(fit.want_bits - fit.got_bits);
+				}
 				score += 2;
 			} else if (kind_ok && fit.mismatch != AsmMismatch_NamedReg && fit.mismatch != AsmMismatch_Writeback) {
 				// A slot wanting a named hardware register or another writeback is not a near miss.
@@ -2174,6 +2436,8 @@ gb_internal bool check_mnemonic(AsmCtx *asm_ctx, CheckerContext *ctx, Entity *tm
 		return true;
 	};
 
+	bool matched_feat = false;
+	int  matched_dist = I32_MAX;
 	for_array(form_index, forms) {
 		int score      = 0;
 		int width_dist = 0;
@@ -2185,13 +2449,18 @@ gb_internal bool check_mnemonic(AsmCtx *asm_ctx, CheckerContext *ctx, Entity *tm
 		if (score == operands.count * 2) {
 			String feat = asm_ctx->feature_name_from_form(forms[form_index]);
 			bool feat_ok = (feat.len == 0) || check_asm_template_feature_is_enabled(tmpl_entity, feat);
-			if (feat_ok) {
+			if (feat_ok && width_dist == 0) {
 				matched = true;
 				valid_form_index = form_index;
 				break;
 			}
-			if (!matched) {
+			bool better_match = !matched ||
+			                    (feat_ok && !matched_feat) ||
+			                    (feat_ok == matched_feat && width_dist < matched_dist);
+			if (better_match) {
 				matched = true;
+				matched_feat = feat_ok;
+				matched_dist = width_dist;
 				valid_form_index = form_index;
 			}
 			continue;
@@ -2328,6 +2597,22 @@ gb_internal bool check_mnemonic(AsmCtx *asm_ctx, CheckerContext *ctx, Entity *tm
 		// Handle clobbering from mnemonic
 		auto clobber = clobber_forms[valid_form_index];
 
+		// Validate register post-increment (`#post [base + stride]`) is only used on forms that encode it.
+		if (build_context.metrics.arch == TargetArch_arm64) {
+			auto const &vf = forms[valid_form_index];
+			for_array(oi, operands) {
+				Ast *oe = operands[oi].expr;
+				if (oe->kind == Ast_AsmMemoryOperand &&
+				    oe->AsmMemoryOperand.kind == AsmMemoryOperand_Post &&
+				    oe->AsmMemoryOperand.classify.index != nullptr) {
+					int raw_slot = is_pseudo ? user_operand_target_index(cast(int)oi) : asm_form_operand_slot(asm_ctx, vf, cast(int)oi);
+					if (!asm_slot_is_simd_post(asm_ctx, vf, raw_slot)) {
+						error(oe, "'%.*s' does not support register post-increment; use a constant offset", LIT(name));
+					}
+				}
+			}
+		}
+
 		facts->read_regs = cast(u16)clobber.implicit_rd & (asm_ctx->CLOBBER_REGS_NAMED | asm_stack_pointer_bit(asm_ctx));
 
 		// NOTE(bill): reads_mem/writes_mem are per-FORM capability bits.
@@ -2386,6 +2671,43 @@ gb_internal bool check_mnemonic(AsmCtx *asm_ctx, CheckerContext *ctx, Entity *tm
 				continue;
 			}
 			Ast *e = operands[i].expr;
+			if (e->kind == Ast_AsmRegisterGroup) {
+				auto const &rg = e->AsmRegisterGroup;
+				if (rg.range_token.kind == Token_RangeFull || rg.range_token.kind == Token_RangeHalf) {
+					i32 n0 = asm_reg_group_elem_vec_num(asm_ctx, rg.registers[0], ate->decls);
+					i32 cnt = asm_reg_group_count(asm_ctx, e, ate->decls);
+					if (n0 >= 0 && cnt > 0 && cnt <= 4) {
+						for (i32 k = 0; k < cnt; k++) {
+							i32 rnum = (n0 + k) % 32;
+							char buf[8];
+							gb_snprintf(buf, gb_size_of(buf), "v%d", rnum);
+							String rname = copy_string(permanent_allocator(), make_string_c(buf));
+							u16 b = asm_ctx->clobber_bit_for_reg_name(rname);
+							produced |= b;
+							explicit_writes |= b;
+							asm_clobber_written_register(asm_ctx, tmpl_entity, rname);
+						}
+					}
+				} else {
+					for (Ast *elem : rg.registers) {
+						if (elem->kind == Ast_AsmRegister) {
+							u16 b = asm_ctx->clobber_bit_for_reg_name(elem->AsmRegister.name.string);
+							produced |= b;
+							explicit_writes |= b;
+							asm_clobber_written_register(asm_ctx, tmpl_entity, elem->AsmRegister.name.string);
+							continue;
+						}
+						Entity *pe = entity_of_node(elem);
+						if (pe != nullptr && pe->kind == Entity_Variable) {
+							AsmTemplateEntityDecl *d = check_asm_find_decl(pe, ate->decls);
+							check_asm_mark_input_written(ate->decls, d);
+							u16 pin_bit = asm_decl_resolve_pin_bit(asm_ctx, ate->decls, d ? d->total_index : -1);
+							pinned_param_writes |= pin_bit;
+						}
+					}
+				}
+				continue;
+			}
 			if (e->kind == Ast_AsmRegister) {
 				u16 b = asm_ctx->clobber_bit_for_reg_name(e->AsmRegister.name.string);
 				produced |= b;
@@ -2519,52 +2841,110 @@ gb_internal bool check_mnemonic(AsmCtx *asm_ctx, CheckerContext *ctx, Entity *tm
 			// won't see it; record the base's def+use here so liveness sees the
 			// cursor advance and a later read of it isn't flagged undefined.
 			if (operands[i].expr->kind == Ast_AsmMemoryOperand) {
-				auto *m    = &operands[i].expr->AsmMemoryOperand;
-				Ast  *base = m->classify.base; // NOTE(bill): a missing base was already reported
-				if (m->kind != AsmMemoryOperand_Default && base != nullptr) {
+				auto *m     = &operands[i].expr->AsmMemoryOperand;
+				Ast  *base  = m->classify.base; // NOTE(bill): a missing base was already reported
+				Ast  *index = m->classify.index;
+				if (base != nullptr) {
 					Entity *be = entity_of_node(base);
 					if (be != nullptr && be->kind == Entity_Variable) {
-						array_add(&facts->gen_params,  be);
-						array_add(&facts->read_params, be);
-						check_asm_mark_input_written(ate->decls, check_asm_find_decl(be, ate->decls));
+						u16 bmask = asm_type_byte_mask(be->type);
+						asm_facts_add_read_param(facts, be, bmask);
+						if (m->kind != AsmMemoryOperand_Default) {
+							asm_facts_add_gen_param(facts, be, bmask, /*is_full*/true);
+							check_asm_mark_input_written(ate->decls, check_asm_find_decl(be, ate->decls));
+						}
 					}
-					if (base->kind == Ast_AsmRegister) {
+					if (m->kind != AsmMemoryOperand_Default && base->kind == Ast_AsmRegister) {
 						asm_clobber_written_register(asm_ctx, tmpl_entity, base->AsmRegister.name.string);
 						u16 base_bit = asm_ctx->clobber_bit_for_reg_name(base->AsmRegister.name.string);
 						writes_back_stack_pointer |= (base_bit & asm_stack_pointer_bit(asm_ctx)) != 0;
 					}
 				}
-			}
-			Entity *pe = entity_of_node(operands[i].expr);
-			if (pe == nullptr || pe->kind != Entity_Variable) {
+				if (index != nullptr) {
+					Entity *ie_ent = entity_of_node(index);
+					if (ie_ent != nullptr && ie_ent->kind == Entity_Variable) {
+						asm_facts_add_read_param(facts, ie_ent, asm_type_byte_mask(ie_ent->type));
+					}
+				}
 				continue;
 			}
 
 			bool reads  = !self_zeroing && (read_ops & (1u << slot)) != 0;
 			bool writes = (cast(u16)clobber.written & (1u << slot)) != 0;
-			if (reads) {
-				array_add(&facts->read_params, pe);
-			}
-			if (writes) {
-				array_add(&facts->gen_params, pe);
+
+			if (operands[i].expr->kind == Ast_AsmRegisterGroup) {
+				auto const &rg = operands[i].expr->AsmRegisterGroup;
+				if (rg.range_token.kind != Token_RangeFull && rg.range_token.kind != Token_RangeHalf) {
+					for (Ast *elem : rg.registers) {
+						Entity *ge = entity_of_node(elem);
+						if (ge == nullptr || ge->kind != Entity_Variable) {
+							continue;
+						}
+						u16 gmask = asm_type_byte_mask(ge->type);
+						if (reads) {
+							asm_facts_add_read_param(facts, ge, gmask);
+						}
+						if (writes) {
+							asm_facts_add_gen_param(facts, ge, gmask, /*is_full*/true);
+						}
+					}
+				}
+				continue;
 			}
 
-			// View aliasing: a view decl shares its source's physical register.
+			if (operands[i].expr->kind == Ast_IndexExpr) {
+				Ast *base_expr = unparen_expr(operands[i].expr->IndexExpr.expr);
+				Entity *pe = entity_of_node(base_expr);
+				if (pe == nullptr || pe->kind != Entity_Variable) {
+					continue;
+				}
+				i64 elem_bytes = type_size_of(base_array_type(pe->type));
+				u16 lane_mask = 0;
+				bool lane_known = false;
+				Ast *idx_expr = operands[i].expr->IndexExpr.index;
+				if (idx_expr->tav.mode == Addressing_Constant && idx_expr->tav.value().kind == ExactValue_Integer) {
+					i64 lane = exact_value_to_i64(exact_value_to_integer(idx_expr->tav.value()));
+					if (lane >= 0 && elem_bytes > 0 && (lane + 1) * elem_bytes <= 16) {
+						lane_mask = cast(u16)(((1u << elem_bytes) - 1u) << (lane * elem_bytes));
+						lane_known = true;
+					}
+				}
+				if (writes) {
+					// A lane write defines only that lane's bytes and does not read the lane itself.
+					asm_facts_add_gen_param(facts, pe, lane_known ? lane_mask : 0, /*is_full*/false);
+				} else if (reads) {
+					asm_facts_add_read_param(facts, pe, lane_known ? lane_mask : asm_type_byte_mask(pe->type));
+				}
+				continue;
+			}
+
+			Entity *pe = entity_of_node(operands[i].expr);
+			if (pe == nullptr || pe->kind != Entity_Variable) {
+				continue;
+			}
+
+			bool narrow_hi2 = (slot == 0) && asm_is_narrow_hi2(asm_ctx, cast(u16)mnemonic);
+			u16 mask = asm_type_byte_mask(pe->type);
 			AsmTemplateEntityDecl *view = check_asm_find_decl(pe, ate->decls);
 			if (view != nullptr && view->view_of >= 0) {
-				Entity *src_e = ate->decls[view->view_of].entity;
-
-				// A read of the view is a read of the source
+				i32 root_idx = asm_decl_resolve_root(ate->decls, view->total_index);
+				Entity *src_e = ate->decls[root_idx].entity;
+				i32 parent_w = check_asm_operand_bit_width(src_e->type);
+				bool covers_parent = (view->view_bits == parent_w) ||
+				                     (view->view_bits == 32 && check_asm_reg_class_from_type(src_e->type) == AsmRegClass_Integer);
 				if (reads) {
-					array_add(&facts->read_params, src_e);
+					asm_facts_add_read_param(facts, pe, narrow_hi2 ? 0x00FF : mask);
 				}
-
-				// A write of the view defines the source only if it covers the parent
 				if (writes) {
-					i32 parent_w = check_asm_operand_bit_width(src_e->type);
-					if (view->view_bits == 32 || view->view_bits == parent_w) {
-						array_add(&facts->gen_params, src_e);
-					}
+					u16 wmask = narrow_hi2 ? 0xFF00 : (covers_parent ? asm_type_byte_mask(src_e->type) : mask);
+					asm_facts_add_gen_param(facts, pe, wmask, !narrow_hi2 && covers_parent);
+				}
+			} else {
+				if (reads) {
+					asm_facts_add_read_param(facts, pe, narrow_hi2 ? 0x00FF : mask);
+				}
+				if (writes) {
+					asm_facts_add_gen_param(facts, pe, narrow_hi2 ? 0xFF00 : mask, !narrow_hi2);
 				}
 			}
 		}
@@ -3330,9 +3710,12 @@ gb_internal void check_asm_instruction_operand(AsmCtx *asm_ctx, CheckerContext *
 			// NOTE(bill): AArch64 has no absolute addressing. Base register 31 is sp, not xzr.
 			error(expr, "An AArch64 memory operand needs a base register");
 		} else if (mem_op->kind != AsmMemoryOperand_Default) {
-			// NOTE(bill): a writeback moves the base register by a constant offset, e.g. `[x1, #8]!` or `[x1], #8`
+			// NOTE(bill): a writeback moves the base register by a constant offset (or on AArch64 #post, a 64-bit index register for LD1/ST1/LD1R)
 			if (build_context.metrics.arch != TargetArch_arm64) {
 				error(expr, "#pre/#post asm memory operands are not supported by the target platform");
+			} else if (mem_op->kind == AsmMemoryOperand_Post && base.expr != nullptr && index.expr != nullptr &&
+			           scale.expr == nullptr && disp.expr == nullptr && !has_disp_const && label_node == nullptr && index_w == 64) {
+				// valid AArch64 register post-increment
 			} else if (base.expr == nullptr || index.expr != nullptr || label_node != nullptr) {
 				error(expr, "A #%s memory operand takes only a base register and a constant offset", asm_writeback_names[mem_op->kind]);
 			}
@@ -3422,6 +3805,79 @@ gb_internal void check_asm_instruction_operand(AsmCtx *asm_ctx, CheckerContext *
 		if (rhs.mode == Addressing_Constant) {
 			add_type_and_value(ctx, rhs.expr, rhs.mode, rhs.type, rhs.value);
 		}
+		return;
+	case_end;
+
+	case_ast_node(rg, AsmRegisterGroup, expr);
+		if (build_context.metrics.arch != TargetArch_arm64) {
+			error(expr, "Asm register lists are only supported on AArch64");
+			return;
+		}
+		if (rg->registers.count == 0) {
+			error(expr, "Asm register list cannot be empty");
+			return;
+		}
+		bool is_range = rg->range_token.kind == Token_RangeFull || rg->range_token.kind == Token_RangeHalf;
+		Operand first_op = {};
+		bool ok = true;
+		for_array(ri, rg->registers) {
+			Operand elem_op = {};
+			check_asm_instruction_operand(asm_ctx, ctx, entity, &elem_op, rg->registers[ri], false);
+			if (elem_op.mode == Addressing_Invalid || elem_op.type == nullptr || elem_op.type == t_invalid) {
+				ok = false;
+				continue;
+			}
+			AsmOperandKind ek = determine_asm_operand_kind(&elem_op);
+			AsmRegClass ec = check_asm_reg_class_from_type(elem_op.type);
+			if (ek != AsmOperand_Register || (ec != AsmRegClass_Vector && ec != AsmRegClass_Float)) {
+				error(rg->registers[ri], "AArch64 register list elements must be vector/FP registers");
+				ok = false;
+				continue;
+			}
+			if (ri == 0) {
+				first_op = elem_op;
+			} else if (!are_types_identical(elem_op.type, first_op.type) && !is_range) {
+				error(rg->registers[ri], "All elements of an AArch64 register list must have the same type");
+				ok = false;
+			}
+		}
+		if (!ok) {
+			return;
+		}
+		i32 count = cast(i32)rg->registers.count;
+		if (is_range) {
+			i32 n0 = asm_reg_group_elem_vec_num(asm_ctx, rg->registers[0], ate->decls);
+			i32 n1 = asm_reg_group_elem_vec_num(asm_ctx, rg->registers[1], ate->decls);
+			if (n0 < 0 || n1 < 0) {
+				error(expr, "AArch64 register range requires explicit or pinned vector registers (e.g. {%%v0..=%%v3})");
+				return;
+			}
+			count = ((n1 - n0 + 32) % 32) + (rg->range_token.kind == Token_RangeFull ? 1 : 0);
+		}
+		if (count < 1 || count > 4) {
+			error(expr, "AArch64 register list must contain 1 to 4 registers, got %d", count);
+			return;
+		}
+		if (count >= 2 && !is_range) {
+			i32 prev = -1;
+			for_array(ri, rg->registers) {
+				i32 num = asm_reg_group_elem_vec_num(asm_ctx, rg->registers[ri], ate->decls);
+				if (num < 0) {
+					error(rg->registers[ri], "AArch64 multi-register list requires consecutively pinned vector registers (e.g. %%v0, %%v1, ...), because LLVM inline assembly cannot guarantee consecutive register allocation for unpinned operands");
+					return;
+				}
+				if (prev >= 0 && num != ((prev + 1) % 32)) {
+					error(rg->registers[ri], "AArch64 multi-register list requires consecutive vector registers (mod 32)");
+					return;
+				}
+				prev = num;
+			}
+		}
+		operand->expr = expr;
+		operand->mode = Addressing_Value;
+		operand->type = first_op.type;
+		operand->value = {};
+		add_type_and_value(ctx, operand->expr, operand->mode, operand->type, operand->value);
 		return;
 	case_end;
 
@@ -3993,6 +4449,7 @@ gb_internal void check_asm_template_body(AsmCtx *asm_ctx, CheckerContext *ctx, E
 	check_asm_cfg_analyse(asm_ctx, &cfg, entity);
 	if (all_instructions_good) {
 		check_asm_cfg_liveness(asm_ctx, &cfg, entity);
+		check_asm_cfg_coalesce_scratch(asm_ctx, &cfg, entity);
 	}
 
 

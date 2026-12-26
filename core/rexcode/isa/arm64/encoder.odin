@@ -491,6 +491,11 @@ pack_operand_inline :: #force_inline proc(
 		base_bits := (u32(reg_hw(op.mem.base)) & 0x1F) << 5
 		imm_bits  := u32(op.mem.disp) & 0x1FF
 		return base_bits | (imm_bits << 12) | (0x1 << 10)
+	case .OFFSET_SIMD_POST:
+		// NEON LD1/ST1/LD1R post-index: Rm at bits[20:16] (31 = implicit transfer-size imm).
+		base_bits := (u32(reg_hw(op.mem.base)) & 0x1F) << 5
+		rm_bits   := (op.mem.index != NONE ? u32(reg_hw(op.mem.index)) : u32(31)) & 0x1F
+		return base_bits | (rm_bits << 16)
 	case .OFFSET_BASE_A:
 		// Atomic addressing: [Xn] only -- no displacement, no shift.
 		// Used by load/store exclusives, acquire/release, LSE atomics.

@@ -121,9 +121,15 @@ decode_one_inline :: #force_inline proc "contextless" (
 		cnt_used = 1
 		if entry.ops[1] != .NONE {
 			inst.ops[1] = extract_operand_inline(word, pc, entry.ops[1], entry.enc[1])
+			if entry.enc[1] == .OFFSET_SIMD_POST && inst.ops[1].mem.index == NONE {
+				inst.ops[1].mem.disp = simd_post_imm_bytes(entry.ops[0], entry.enc[0])
+			}
 			cnt_used = 2
 			if entry.ops[2] != .NONE {
 				inst.ops[2] = extract_operand_inline(word, pc, entry.ops[2], entry.enc[2])
+				if entry.enc[2] == .OFFSET_SIMD_POST && inst.ops[2].mem.index == NONE {
+					inst.ops[2].mem.disp = simd_post_imm_bytes(entry.ops[0], entry.enc[0])
+				}
 				cnt_used = 3
 				if entry.ops[3] != .NONE {
 					inst.ops[3] = extract_operand_inline(word, pc, entry.ops[3], entry.enc[3])
@@ -140,6 +146,25 @@ decode_one_inline :: #force_inline proc "contextless" (
 	info.offset       = pc
 	info.decode_entry = u16(matched_idx)
 	return matched_idx
+}
+
+@(private="file")
+simd_post_imm_bytes :: #force_inline proc "contextless" (ot: Operand_Type, en: Operand_Encoding) -> i32 {
+	count: i32 = 1
+	#partial switch en {
+	case .VD_LIST2, .VN_LIST2: count = 2
+	case .VD_LIST3, .VN_LIST3: count = 3
+	case .VD_LIST4, .VN_LIST4: count = 4
+	}
+	#partial switch ot {
+	case .V_16B, .V_8H, .V_4S, .V_2D: return count * 16
+	case .V_8B,  .V_4H, .V_2S, .V_1D: return count * 8
+	case .V_ELEM_B: return 1
+	case .V_ELEM_H: return 2
+	case .V_ELEM_S: return 4
+	case .V_ELEM_D: return 8
+	}
+	return 0
 }
 
 @(private="file")
@@ -330,6 +355,21 @@ extract_operand_inline :: #force_inline proc "contextless" (
 				base = Register(REG_X | u16(base_hw)),
 				index = NONE,
 				disp = imm9,
+				mode = .POST_INDEXED,
+			},
+			kind = .MEMORY, size = 4,
+		}
+	case .OFFSET_SIMD_POST:
+		base_hw := u8((word >> 5) & 0x1F)
+		rm_hw   := u8((word >> 16) & 0x1F)
+		idx := NONE
+		if rm_hw != 31 {
+			idx = Register(REG_X | u16(rm_hw))
+		}
+		return Operand{
+			mem = Memory{
+				base = Register(REG_X | u16(base_hw)),
+				index = idx,
 				mode = .POST_INDEXED,
 			},
 			kind = .MEMORY, size = 4,

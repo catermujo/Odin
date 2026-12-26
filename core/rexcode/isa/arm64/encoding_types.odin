@@ -274,6 +274,7 @@ Operand_Encoding :: enum u8 {
 	OFFSET_BASE_S9,   // [Xn, #imm] signed-9 unscaled (LDUR/STUR)
 	OFFSET_BASE_PRE,  // [Xn, #imm]!   signed-9 pre-index
 	OFFSET_BASE_POST, // [Xn], #imm    signed-9 post-index
+	OFFSET_SIMD_POST, // [Xn], #imm|Xm NEON LD1/ST1/LD1R post-index (Rm at 20:16, 31=imm)
 	OFFSET_BASE_A,    // [Xn]          no displacement (exclusives, acquire/release, LSE)
 	// LDP/STP family. Nothing like the single-register modes above: the
 	// displacement is a signed 7-bit value SCALED by the transfer size at

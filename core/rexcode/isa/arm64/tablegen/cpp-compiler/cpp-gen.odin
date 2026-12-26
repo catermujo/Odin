@@ -711,7 +711,9 @@ main :: proc() {
 		bool reg_is_non_allocateable(Register r) const {
 			switch (r) {
 			case REG_XZR:
+			case REG_WZR:
 			case REG_SP:
+			case REG_WSP:
 			case REG_NZCV: case REG_DAIF: case REG_FPCR: case REG_FPSR:
 				return true;
 			}

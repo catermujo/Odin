@@ -217,6 +217,7 @@ struct AsmTemplateEntityDecl {
 
 	i32 view_of; // total_index of the source operand this is a width-view of, else -1
 	i32 view_bits; // the view width in bits, otherwise 0
+	i32 coalesce_with; // total_index of canonical scratch decl this coalesces into, else -1
 
 	bool no_init;
 	bool overwritten; // an input whose register the template writes, lowered as tied to a discarded output
@@ -511,8 +512,9 @@ gb_internal AsmTemplateEntityDecl asm_template_entity_decl_default(Entity *entit
 	ed.param_index  = -1;
 	ed.result_index = -1;
 	ed.tie          = -1;
-	ed.view_of      = -1;
-	ed.view_bits    =  0;
+	ed.view_of       = -1;
+	ed.view_bits     =  0;
+	ed.coalesce_with = -1;
 
 	return ed;
 }

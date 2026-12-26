@@ -222,6 +222,12 @@ struct lbAsmGenerate {
 			if (e.view_of >= 0) {
 				continue; // width-view: resolved to its source's operand, owns no slot
 			}
+			if (e.coalesce_with >= 0) {
+				GB_ASSERT(e.coalesce_with < i);
+				GB_ASSERT(op_number[e.coalesce_with] >= 0);
+				op_number[i] = op_number[e.coalesce_with];
+				continue;
+			}
 
 			// Flag output: an output pinned to a condition flag (e.g. `= %flags.zf`).
 			// Lowers to LLVM's `=@cc<suffix>` (i1). Takes a return-struct slot but is
@@ -1649,7 +1655,19 @@ struct lbAsmGenerate_arm64 : lbAsmGenerate {
 					if (ed == nullptr) {
 						continue;
 					}
-					isize root = (ed->view_of >= 0) ? ed->view_of : ed->total_index;
+					isize root = ed->total_index;
+					while (root >= 0) {
+						auto const &d = (*this->ops)[root];
+						if (d.view_of >= 0) {
+							root = d.view_of;
+							continue;
+						}
+						if (d.coalesce_with >= 0) {
+							root = d.coalesce_with;
+							continue;
+						}
+						break;
+					}
 					if (root == decl_index || (root >= 0 && root < this->ops->count && (*this->ops)[root].tie == decl_index)) {
 						return "x";
 					}
@@ -1749,7 +1767,11 @@ struct lbAsmGenerate_arm64 : lbAsmGenerate {
 			if (ed->view_of >= 0) {
 				// Width-view (e.g. `p0w: u32 = p0` or `p_lo: #simd[4]i16 = p`): the allocator
 				// picks one register; print it at the requested width/arrangement so both names share it.
-				i32 idx = op_number[ed->view_of];
+				i32 src = ed->view_of;
+				while ((*this->ops)[src].view_of >= 0) {
+					src = (*this->ops)[src].view_of;
+				}
+				i32 idx = op_number[src];
 				GB_ASSERT(idx >= 0);
 				AsmRegClass view_rc = check_asm_reg_class_from_type(ed->entity->type);
 				if (view_rc == AsmRegClass_Vector || view_rc == AsmRegClass_Float) {
@@ -1843,6 +1865,70 @@ struct lbAsmGenerate_arm64 : lbAsmGenerate {
 			if (wrap_list1) {
 				write_cstr("}");
 			}
+		case_end;
+		case_ast_node(rg, AsmRegisterGroup, op);
+			String arr = {};
+			if (instr != nullptr && rg->type == nullptr) {
+				arr = this->arm64_arrangement_suffix(instr, opi, op->tav.type);
+			}
+			write_cstr("{");
+			bool is_range = rg->range_token.kind == Token_RangeFull || rg->range_token.kind == Token_RangeHalf;
+			if (is_range) {
+				auto get_vnum = [&](Ast *elem) -> i32 {
+					if (elem->kind == Ast_AsmRegister) {
+						auto r = g_asm_arm64.register_lookup(elem->AsmRegister.name.string);
+						return r ? cast(i32)(g_asm_arm64.register_codes[r] & 0xFF) : -1;
+					}
+					if (elem->kind == Ast_Ident) {
+						auto *ed = entity_op(entity_of_node(elem));
+						String pin = ed->pin;
+						if (pin.len == 0 && ed->view_of >= 0) {
+							i32 src = ed->view_of;
+							while ((*this->ops)[src].view_of >= 0) src = (*this->ops)[src].view_of;
+							pin = (*this->ops)[src].pin;
+						}
+						if (pin.len != 0) {
+							auto r = g_asm_arm64.register_lookup(pin);
+							return r ? cast(i32)(g_asm_arm64.register_codes[r] & 0xFF) : -1;
+						}
+					}
+					return -1;
+				};
+				i32 n0 = get_vnum(rg->registers[0]);
+				i32 n1 = get_vnum(rg->registers[1]);
+				GB_ASSERT(n0 >= 0 && n1 >= 0);
+				i32 count = ((n1 - n0 + 32) % 32) + (rg->range_token.kind == Token_RangeFull ? 1 : 0);
+				for (i32 k = 0; k < count; k++) {
+					if (k > 0) write_cstr(", ");
+					asm_string = gb_string_append_fmt(asm_string, "v%d", (n0 + k) % 32);
+					if (arr.len != 0) write_string(arr);
+				}
+			} else {
+				for_array(ri, rg->registers) {
+					if (ri > 0) write_cstr(", ");
+					Ast *elem = rg->registers[ri];
+					if (elem->kind == Ast_AsmRegister) {
+						String rname = elem->AsmRegister.name.string;
+						bool has_dot = false;
+						for (isize ci = 0; ci < rname.len; ci++) {
+							if (rname.text[ci] == '.') { has_dot = true; break; }
+						}
+						write_string(rname);
+						if (!has_dot && arr.len != 0) write_string(arr);
+					} else if (elem->kind == Ast_Ident) {
+						auto *ed = entity_op(entity_of_node(elem));
+						i32 src = ed->total_index;
+						while ((*this->ops)[src].view_of >= 0) src = (*this->ops)[src].view_of;
+						i32 idx = op_number[src];
+						GB_ASSERT(idx >= 0);
+						asm_string = gb_string_append_fmt(asm_string, "$%d", idx);
+						if (arr.len != 0) write_string(arr);
+					} else {
+						GB_PANIC("asm: unexpected element in AArch64 register list");
+					}
+				}
+			}
+			write_cstr("}");
 		case_end;
 		case_ast_node(ie, IndexExpr, op);
 			bool wrap_list1 = this->arm64_is_list1_slot(instr, opi);
@@ -2144,7 +2230,7 @@ struct lbAsmGenerate_arm64 : lbAsmGenerate {
 		if (cl.base != nullptr) {
 			this->write_operand(op_number, cl.base, flags&~WriteOperandFlag_PrintPrefixes);
 		}
-		if (cl.index != nullptr) {
+		if (cl.index != nullptr && mem_op->kind != AsmMemoryOperand_Post) {
 			write_cstr(", ");
 			this->write_operand(op_number, cl.index, flags&~WriteOperandFlag_PrintPrefixes);
 			if (cl.scale != nullptr) {
@@ -2172,8 +2258,13 @@ struct lbAsmGenerate_arm64 : lbAsmGenerate {
 		case AsmMemoryOperand_Pre: // [x1, #8]!
 			write_cstr("!");
 			break;
-		case AsmMemoryOperand_Post: // [x1], #8
-			asm_string = gb_string_append_fmt(asm_string, ", #%lld", cast(long long)disp);
+		case AsmMemoryOperand_Post: // [x1], #8  or  [x1], x2
+			if (cl.index != nullptr) {
+				write_cstr(", ");
+				this->write_operand(op_number, cl.index, flags&~WriteOperandFlag_PrintPrefixes);
+			} else {
+				asm_string = gb_string_append_fmt(asm_string, ", #%lld", cast(long long)disp);
+			}
 			break;
 		}
 	}

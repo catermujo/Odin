@@ -697,8 +697,13 @@ write_memory :: proc(sb: ^strings.Builder, m: Memory, index_shape: u8, opts: ^Pr
 		strings.write_string(sb, "]!")
 
 	case .POST_INDEXED:
-		strings.write_string(sb, "], #")
-		write_signed_decimal(sb, i64(m.disp))
+		if m.index != NONE {
+			strings.write_string(sb, "], ")
+			write_register(sb, m.index, opts.uppercase)
+		} else {
+			strings.write_string(sb, "], #")
+			write_signed_decimal(sb, i64(m.disp))
+		}
 
 	case .REG_OFFSET:
 		strings.write_string(sb, ", ")

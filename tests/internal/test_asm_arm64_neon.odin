@@ -441,3 +441,313 @@ test_asm_arm64_neon_cmp_zero :: proc(t: ^testing.T) {
 	testing.expect_value(t, transmute([4]u32)lt_f, [4]u32{0xFFFFFFFF, 0, 0, 0})
 	testing.expect_value(t, transmute([4]u32)le_f, [4]u32{0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0})
 }
+
+// Item 1: views must not consume the 64-decl CFG parameter cap.
+// 36 non-view decls + 32 views = 68 total declarations.
+asm_neon_many_views_over_64 :: asm(a: #simd[8]i16, b: #simd[8]i16) -> (out: #simd[8]i16) [
+	s0:  #simd[8]i16, v0:  #simd[4]i16 = s0,
+	s1:  #simd[8]i16, v1:  #simd[4]i16 = s1,
+	s2:  #simd[8]i16, v2:  #simd[4]i16 = s2,
+	s3:  #simd[8]i16, v3:  #simd[4]i16 = s3,
+	s4:  #simd[8]i16, v4:  #simd[4]i16 = s4,
+	s5:  #simd[8]i16, v5:  #simd[4]i16 = s5,
+	s6:  #simd[8]i16, v6:  #simd[4]i16 = s6,
+	s7:  #simd[8]i16, v7:  #simd[4]i16 = s7,
+	s8:  #simd[8]i16, v8:  #simd[4]i16 = s8,
+	s9:  #simd[8]i16, v9:  #simd[4]i16 = s9,
+	s10: #simd[8]i16, v10: #simd[4]i16 = s10,
+	s11: #simd[8]i16, v11: #simd[4]i16 = s11,
+	s12: #simd[8]i16, v12: #simd[4]i16 = s12,
+	s13: #simd[8]i16, v13: #simd[4]i16 = s13,
+	s14: #simd[8]i16, v14: #simd[4]i16 = s14,
+	s15: #simd[8]i16, v15: #simd[4]i16 = s15,
+	s16: #simd[8]i16, v16: #simd[4]i16 = s16,
+	s17: #simd[8]i16, v17: #simd[4]i16 = s17,
+	s18: #simd[8]i16, v18: #simd[4]i16 = s18,
+	s19: #simd[8]i16, v19: #simd[4]i16 = s19,
+	s20: #simd[8]i16, v20: #simd[4]i16 = s20,
+	s21: #simd[8]i16, v21: #simd[4]i16 = s21,
+	s22: #simd[8]i16, v22: #simd[4]i16 = s22,
+	s23: #simd[8]i16, v23: #simd[4]i16 = s23,
+	s24: #simd[8]i16, v24: #simd[4]i16 = s24,
+	s25: #simd[8]i16, v25: #simd[4]i16 = s25,
+	s26: #simd[8]i16, v26: #simd[4]i16 = s26,
+	s27: #simd[8]i16, v27: #simd[4]i16 = s27,
+	s28: #simd[8]i16, v28: #simd[4]i16 = s28,
+	s29: #simd[8]i16, v29: #simd[4]i16 = s29,
+	s30: #simd[8]i16, v30: #simd[4]i16 = s30,
+	s31: #simd[8]i16, v31: #simd[4]i16 = s31,
+	acc: #simd[8]i16,
+] {
+	add s0,  a, b; add v0,  v0, v0
+	add s1,  a, b; add v1,  v1, v1
+	add s2,  a, b; add v2,  v2, v2
+	add s3,  a, b; add v3,  v3, v3
+	add s4,  a, b; add v4,  v4, v4
+	add s5,  a, b; add v5,  v5, v5
+	add s6,  a, b; add v6,  v6, v6
+	add s7,  a, b; add v7,  v7, v7
+	add s8,  a, b; add v8,  v8, v8
+	add s9,  a, b; add v9,  v9, v9
+	add s10, a, b; add v10, v10, v10
+	add s11, a, b; add v11, v11, v11
+	add s12, a, b; add v12, v12, v12
+	add s13, a, b; add v13, v13, v13
+	add s14, a, b; add v14, v14, v14
+	add s15, a, b; add v15, v15, v15
+	add s16, a, b; add v16, v16, v16
+	add s17, a, b; add v17, v17, v17
+	add s18, a, b; add v18, v18, v18
+	add s19, a, b; add v19, v19, v19
+	add s20, a, b; add v20, v20, v20
+	add s21, a, b; add v21, v21, v21
+	add s22, a, b; add v22, v22, v22
+	add s23, a, b; add v23, v23, v23
+	add s24, a, b; add v24, v24, v24
+	add s25, a, b; add v25, v25, v25
+	add s26, a, b; add v26, v26, v26
+	add s27, a, b; add v27, v27, v27
+	add s28, a, b; add v28, v28, v28
+	add s29, a, b; add v29, v29, v29
+	add s30, a, b; add v30, v30, v30
+	add s31, a, b; add v31, v31, v31
+	mov acc, s0
+	add acc, acc, s31
+	mov out, acc
+}
+
+// Item 2: intra-block and CFG scratch register coalescing.
+// 40 distinct unpinned #simd[8]i16 scratch names exceed the 32 hardware v-regs unless coalesced.
+asm_neon_coalesce_40_scratches :: asm(a, b, c: #simd[8]i16, n: i32) -> (out: #simd[8]i16) [
+	s0: #simd[8]i16, s1: #simd[8]i16, s2: #simd[8]i16, s3: #simd[8]i16, s4: #simd[8]i16,
+	s5: #simd[8]i16, s6: #simd[8]i16, s7: #simd[8]i16, s8: #simd[8]i16, s9: #simd[8]i16,
+	s10: #simd[8]i16, s11: #simd[8]i16, s12: #simd[8]i16, s13: #simd[8]i16, s14: #simd[8]i16,
+	s15: #simd[8]i16, s16: #simd[8]i16, s17: #simd[8]i16, s18: #simd[8]i16, s19: #simd[8]i16,
+	s20: #simd[8]i16, s21: #simd[8]i16, s22: #simd[8]i16, s23: #simd[8]i16, s24: #simd[8]i16,
+	s25: #simd[8]i16, s26: #simd[8]i16, s27: #simd[8]i16, s28: #simd[8]i16, s29: #simd[8]i16,
+	s30: #simd[8]i16, s31: #simd[8]i16, s32: #simd[8]i16, s33: #simd[8]i16, s34: #simd[8]i16,
+	s35: #simd[8]i16, s36: #simd[8]i16, s37: #simd[8]i16, s38: #simd[8]i16, s39: #simd[8]i16,
+	x0: #simd[8]i16, x1: #simd[8]i16,
+	acc: #simd[8]i16,
+] {
+	mov acc, a
+	add s0,  acc, b; add acc, acc, s0
+	add s1,  acc, b; add acc, acc, s1
+	add s2,  acc, b; add acc, acc, s2
+	add s3,  acc, b; add acc, acc, s3
+	add s4,  acc, b; add acc, acc, s4
+	add s5,  acc, b; add acc, acc, s5
+	add s6,  acc, b; add acc, acc, s6
+	add s7,  acc, b; add acc, acc, s7
+	add s8,  acc, b; add acc, acc, s8
+	add s9,  acc, b; add acc, acc, s9
+	add s10, acc, b; add acc, acc, s10
+	add s11, acc, b; add acc, acc, s11
+	add s12, acc, b; add acc, acc, s12
+	add s13, acc, b; add acc, acc, s13
+	add s14, acc, b; add acc, acc, s14
+	add s15, acc, b; add acc, acc, s15
+	add s16, acc, b; add acc, acc, s16
+	add s17, acc, b; add acc, acc, s17
+	add s18, acc, b; add acc, acc, s18
+	add s19, acc, b; add acc, acc, s19
+	add s20, acc, b; add acc, acc, s20
+	add s21, acc, b; add acc, acc, s21
+	add s22, acc, b; add acc, acc, s22
+	add s23, acc, b; add acc, acc, s23
+	add s24, acc, b; add acc, acc, s24
+	add s25, acc, b; add acc, acc, s25
+	add s26, acc, b; add acc, acc, s26
+	add s27, acc, b; add acc, acc, s27
+	add s28, acc, b; add acc, acc, s28
+	add s29, acc, b; add acc, acc, s29
+	add s30, acc, b; add acc, acc, s30
+	add s31, acc, b; add acc, acc, s31
+	add s32, acc, b; add acc, acc, s32
+	add s33, acc, b; add acc, acc, s33
+	add s34, acc, b; add acc, acc, s34
+	add s35, acc, b; add acc, acc, s35
+	add s36, acc, b; add acc, acc, s36
+	add s37, acc, b; add acc, acc, s37
+	add s38, acc, b; add acc, acc, s38
+	add s39, acc, b; add acc, acc, s39
+	cbz n, .skip
+	mov x0, c
+	sqrdmulh acc, acc, x0[0]
+	mov x1, c
+	sqrdmulh acc, acc, x1[1]
+.skip:
+	mov out, acc
+}
+
+// Item 3: #simd[1]u64 / #simd[1]i64 must match D_REG, not OP_V_8B.
+asm_neon_ushl_1u64 :: asm(v: #simd[1]u64, sh: #simd[1]i64) -> (r: #simd[1]u64) {
+	ushl r, v, sh
+}
+
+asm_neon_sshl_1i64 :: asm(v: #simd[1]i64, sh: #simd[1]i64) -> (r: #simd[1]i64) {
+	sshl r, v, sh
+}
+
+asm_neon_movi_d_zero :: asm() -> (r: #simd[1]u64) {
+	movi r, 0
+}
+
+// Item 4: full-coverage lane loads/inserts satisfy definite assignment without dead movi 0.
+asm_neon_lane_def_assign :: asm(
+	p0, p1: [^]u32,
+	r0, r1: #simd[4]i16,
+) -> (out_u8: #simd[8]u8, out_i16: #simd[8]i16) [
+	d0: #simd[4]u32,
+	d0_b: #simd[8]u8 = d0,
+	a: #simd[8]i16,
+	a_d2: #simd[2]u64 = a,
+	r0_d: #simd[1]u64 = r0,
+	r1_d: #simd[1]u64 = r1,
+	#clobber memory,
+] {
+	ins a_d2[0], r0_d[0]
+	ins a_d2[1], r1_d[0]
+	srshr a, a, 4
+	ld1 d0[0], [p0]
+	ld1 d0[1], [p1]
+	uaddw a, a, d0_b
+	sqxtun d0_b, a
+	mov out_u8, d0_b
+	mov out_i16, a
+}
+
+// Item 5: %wzr/%xzr, LD1/ST1/LD1R post-index (imm and reg), and multi-register lists.
+asm_arm64_zero_regs :: asm(dst16: [^]i16, dst64: [^]u64, x: u64) -> (v: u64) [
+	#clobber memory,
+] {
+	strh %wzr, [dst16]
+	str %xzr, [dst64]
+	add v, %xzr, x
+}
+
+asm_neon_ld1_st1_post :: asm(
+	src, dst: [^]i16,
+	stride: int,
+) -> (next_src, next_dst: [^]i16, lane0: #simd[8]i16, rep: #simd[8]i16) [
+	src -> next_src,
+	dst -> next_dst,
+	v: #simd[8]i16,
+	p: [^]i16,
+	#clobber memory,
+] {
+	ld1 v, #post [next_src + 16]
+	st1 v, #post [next_dst + 16]
+	ld1 v, #post [next_src + stride]
+	st1 v, #post [next_dst + stride]
+	mov p, next_src
+	ld1r rep, #post [p + stride]
+	ld1 lane0[0], #post [p + stride]
+	mov lane0, rep
+}
+
+asm_neon_ld1_st1_post_lane :: asm(
+	src: [^]u32,
+	stride: int,
+) -> (out: #simd[4]u32, next_src: [^]u32) [
+	src -> next_src,
+	#clobber memory,
+] {
+	ld1 out[0], #post [next_src + stride]
+	ld1 out[1], #post [next_src + stride]
+	ld1 out[2], #post [next_src + stride]
+	ld1 out[3], #post [next_src + stride]
+}
+
+asm_neon_ld1_st1_reg_list :: asm(src, dst: [^]i16) [
+	r0: #simd[8]i16 = %v0,
+	r1: #simd[8]i16 = %v1,
+	r2: #simd[8]i16 = %v2,
+	r3: #simd[8]i16 = %v3,
+	ps: [^]i16,
+	pd: [^]i16,
+	#clobber memory,
+] {
+	mov ps, src
+	mov pd, dst
+	ld1 {r0, r1}, #post [ps + 32]
+	st1 {r0, r1}, #post [pd + 32]
+	ld1 {r0, r1, r2, r3}, #post [ps + 64]
+	st1 {r0, r1, r2, r3}, #post [pd + 64]
+	ld1 {r0}, [src]
+	ld1 {%v0..=%v3}, [src]
+	st1 {%v0..=%v3}, [dst]
+}
+
+@(test)
+test_asm_arm64_neon_improvements :: proc(t: ^testing.T) {
+	// Item 1
+	a := [8]i16{1, 2, 3, 4, 5, 6, 7, 8}
+	b := [8]i16{10, 20, 30, 40, 50, 60, 70, 80}
+	got_mv := transmute([8]i16)asm_neon_many_views_over_64(transmute(#simd[8]i16)a, transmute(#simd[8]i16)b)
+	for i in 0..<8 {
+		// 64-bit NEON writes to v0/v31 zero the upper 64 bits of s0/s31.
+		want := i < 4 ? (a[i] + b[i]) * 4 : 0
+		testing.expect_value(t, got_mv[i], want)
+	}
+
+	// Item 2
+	c := [8]i16{16384, 8192, 0, 0, 0, 0, 0, 0}
+	got_c0 := transmute([8]i16)asm_neon_coalesce_40_scratches(transmute(#simd[8]i16)a, transmute(#simd[8]i16)b, transmute(#simd[8]i16)c, 0)
+	want_c0 := a
+	for _ in 0..<40 {
+		for i in 0..<8 {
+			want_c0[i] += want_c0[i] + b[i]
+		}
+	}
+	testing.expect_value(t, got_c0, want_c0)
+
+	// Item 3
+	u_in := #simd[1]u64{0x0000_0000_0000_00FF}
+	u_got := asm_neon_ushl_1u64(u_in, #simd[1]i64{8})
+	testing.expect_value(t, (transmute([1]u64)u_got)[0], u64(0x0000_0000_0000_FF00))
+	u_shr := asm_neon_ushl_1u64(#simd[1]u64{0x0100_0000_0000_0000}, #simd[1]i64{-12})
+	testing.expect_value(t, (transmute([1]u64)u_shr)[0], u64(0x0000_1000_0000_0000))
+	s_got := asm_neon_sshl_1i64(#simd[1]i64{-256}, #simd[1]i64{-4})
+	testing.expect_value(t, (transmute([1]i64)s_got)[0], i64(-16))
+	testing.expect_value(t, (transmute([1]u64)asm_neon_movi_d_zero())[0], u64(0))
+
+	// Item 4
+	p0_val: u32 = 0x0403_0201
+	p1_val: u32 = 0x0807_0605
+	r0 := [4]i16{16, 32, 48, 64}
+	r1 := [4]i16{80, 96, 112, 128}
+	got_u8, got_i16 := asm_neon_lane_def_assign(&p0_val, &p1_val, transmute(#simd[4]i16)r0, transmute(#simd[4]i16)r1)
+	testing.expect_value(t, transmute([8]u8)got_u8, [8]u8{2, 4, 6, 8, 10, 12, 14, 16})
+	testing.expect_value(t, transmute([8]i16)got_i16, [8]i16{2, 4, 6, 8, 10, 12, 14, 16})
+
+	// Item 5a: %wzr / %xzr
+	z16: i16 = 1234
+	z64: u64 = 0xDEAD_BEEF
+	v42 := asm_arm64_zero_regs(&z16, &z64, 42)
+	testing.expect_value(t, z16, i16(0))
+	testing.expect_value(t, z64, u64(0))
+	testing.expect_value(t, v42, u64(42))
+
+	// Item 5b: post-index imm and reg
+	src := [32]i16{}
+	dst := [32]i16{}
+	for i in 0..<32 { src[i] = i16(i + 1) }
+	ns, nd, _, rep := asm_neon_ld1_st1_post(&src[0], &dst[0], 32)
+	testing.expect_value(t, ns, &src[24])
+	testing.expect_value(t, nd, &dst[24])
+	for i in 0..<16 { testing.expect_value(t, dst[i], src[i]) }
+	testing.expect_value(t, transmute([8]i16)rep, [8]i16{25, 25, 25, 25, 25, 25, 25, 25})
+
+	rows := [8]u32{10, 0, 20, 0, 30, 0, 40, 0}
+	got_rows, next_row := asm_neon_ld1_st1_post_lane(&rows[0], 8)
+	testing.expect_value(t, transmute([4]u32)got_rows, [4]u32{10, 20, 30, 40})
+	testing.expect_value(t, next_row, raw_data(rows[8:]))
+
+	// Item 5c: multi-register lists
+	lsrc := [48]i16{}
+	ldst := [48]i16{}
+	for i in 0..<48 { lsrc[i] = i16(100 + i) }
+	asm_neon_ld1_st1_reg_list(&lsrc[0], &ldst[0])
+	for i in 0..<48 { testing.expect_value(t, ldst[i], lsrc[i]) }
+}
