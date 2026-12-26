@@ -347,6 +347,20 @@ gb_internal cbValue cb_emit_const_value(cbProcedure *p, ExactValue const &ev_in,
 			cbValue ev_elem = cb_emit_const_value(p, ev, bt->Array.elem);
 			return cb_broadcast_elem_to_array(p, ev_elem, t);
 		}
+		if (bt != nullptr && bt->kind == Type_SimdVector) {
+			u32 vcl = cb_scalar_cl_type(t);
+			cbValue ev_elem = cb_emit_const_value(p, ev, bt->SimdVector.elem);
+			if (vcl != CL_VOID) {
+				return cb_scalar_value(cl_splat(p->b, vcl, cb_as_scalar(p, ev_elem)), t);
+			}
+			i64 sz = gb_max(1, type_size_of(t)), al = gb_max(1, type_align_of(t));
+			i64 esz = gb_max(1, type_size_of(bt->SimdVector.elem));
+			ClValue ptr = cb_alloc_temp_ptr(p, sz, al);
+			for (i64 k = 0; k < bt->SimdVector.count; k++) {
+				cb_store_to_ptr(p, k == 0 ? ptr : cl_iadd(p->b, ptr, cl_iconst(p->b, CL_I64, k * esz)), ev_elem, bt->SimdVector.elem);
+			}
+			return cbValue{cbVal_Addr, t, {ptr}};
+		}
 		u32 cl = cb_scalar_cl_type(t);
 		if (cl == CL_VOID) cl = CL_I8;
 		return cb_scalar_value(cl_iconst(p->b, cl, ev.value_bool ? 1 : 0), t);
@@ -667,6 +681,11 @@ gb_internal cbValue cb_emit_const_value(cbProcedure *p, ExactValue const &ev_in,
 	}
 	case ExactValue_Compound:
 		if (ev.value_compound != nullptr && ev.value_compound->kind == Ast_CompoundLit) {
+			Type *lit_t = ev.value_compound->tav.type;
+			if (lit_t != nullptr && !are_types_identical(base_type(lit_t), base_type(t))) {
+				cbValue inner = cb_emit_comp_lit(p, ev.value_compound, lit_t);
+				return cb_emit_convert(p, inner, t);
+			}
 			return cb_emit_comp_lit(p, ev.value_compound, t);
 		}
 		return cb_zero_value(p, t);
@@ -972,6 +991,13 @@ gb_internal bool cb_encode_const_bytes(
 		i64 sz = type_size_of(type);
 		switch (ev.kind) {
 		case ExactValue_Bool:
+			if (bt->kind == Type_SimdVector) {
+				i64 esz = gb_max(1, type_size_of(bt->SimdVector.elem));
+				for (i64 k = 0; k < bt->SimdVector.count; k++) {
+					if (esz >= 1) buf[base_off + k * esz] = ev.value_bool ? 1 : 0;
+				}
+				return true;
+			}
 			if (sz >= 1) buf[base_off] = ev.value_bool ? 1 : 0;
 			return true;
 		case ExactValue_Integer: {
@@ -1034,6 +1060,11 @@ gb_internal bool cb_encode_const_bytes(
 		}
 		case ExactValue_Compound:
 			if (ev.value_compound != nullptr && ev.value_compound->kind == Ast_CompoundLit) {
+				Type *lit_t = ev.value_compound->tav.type;
+				if (lit_t != nullptr && bt->kind == Type_Array &&
+				    !are_types_identical(base_type(lit_t), bt)) {
+					return false;
+				}
 				// Fall through to Ast_CompoundLit encoder below
 				expr = ev.value_compound;
 				break;

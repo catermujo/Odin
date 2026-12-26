@@ -464,6 +464,10 @@ gb_internal ClValue cb_emit_scalar_binop(cbProcedure *p, TokenKind op, ClValue l
 	}
 
 	bool is_signed = cb_is_signed_type(op_type);
+	if (cb_is_bool_type(op_type) && (op == Token_CmpEq || op == Token_NotEq)) {
+		lv = cb_ensure_i1_bool(p, lv, op_type);
+		rv = cb_ensure_i1_bool(p, rv, op_type);
+	}
 	ClValue cmp = 0;
 	if (cb_emit_int_cmp(p, op, lv, rv, is_signed, &cmp)) {
 		return cb_bool_to_type(p, cmp, res_type);
@@ -1583,6 +1587,23 @@ gb_internal cbValue cb_emit_binary_op(cbProcedure *p, TokenKind op, cbValue lhs,
 	return cb_scalar_value(cb_emit_scalar_binop(p, op, lv, rv, op_t, result_type), result_type);
 }
 
+gb_internal bool cb_can_broadcast_to_array_elem(Type *dst_elem, Type *st) {
+	if (st == nullptr || dst_elem == nullptr) return false;
+	Type *de = dst_elem;
+	for (;;) {
+		if (are_types_identical(st, de) || are_types_identical(base_type(st), base_type(de))) return true;
+		Type *bde = base_type(de);
+		if (bde->kind == Type_Union &&
+		    (cb_union_variant_index(bde, st) >= 0 || cb_union_variant_index(bde, base_type(st)) >= 0 ||
+		     cb_find_broadcast_or_nested_union_variant(bde, st) != nullptr)) {
+			return true;
+		}
+		if (bde->kind != Type_Array) break;
+		de = bde->Array.elem;
+	}
+	return false;
+}
+
 gb_internal cbValue cb_emit_convert(cbProcedure *p, cbValue val, Type *dst_type) {
 	if (p->block_terminated) return cb_empty_value(dst_type);
 	if (dst_type == nullptr) return val;
@@ -1958,7 +1979,7 @@ gb_internal cbValue cb_emit_convert(cbProcedure *p, cbValue val, Type *dst_type)
 		bool d_sig = cb_is_signed_type(de);
 		i64 s_esz = type_size_of(se);
 		i64 d_esz = type_size_of(de);
-		if (svcl != CL_VOID && dvcl != CL_VOID && scount == dcount && s_esz == d_esz) {
+		if (svcl != CL_VOID && dvcl != CL_VOID && scount == dcount && s_esz == d_esz && !cb_is_bool_type(de)) {
 			ClValue sv = cb_as_scalar(p, val);
 			if (svcl == dvcl) return cb_scalar_value(sv, dst_type);
 			if (!s_is_f && !d_is_f) {
@@ -1989,7 +2010,10 @@ gb_internal cbValue cb_emit_convert(cbProcedure *p, cbValue val, Type *dst_type)
 	}
 
 	// Fixed-array -> fixed-array element-wise conversion (e.g. ([3]u8)(vec3f))
-	if (dst_t->kind == Type_Array && src_t != nullptr && src_t->kind == Type_Array && dst_t->Array.count == src_t->Array.count) {
+	// Skip when src broadcasts directly to dst's element (e.g. [4]f32 -> [4][4]f32).
+	if (dst_t->kind == Type_Array && src_t != nullptr && src_t->kind == Type_Array &&
+	    dst_t->Array.count == src_t->Array.count &&
+	    !cb_can_broadcast_to_array_elem(dst_t->Array.elem, val.type)) {
 		i64 n = dst_t->Array.count;
 		Type *se = src_t->Array.elem;
 		Type *de = dst_t->Array.elem;
@@ -2113,6 +2137,11 @@ gb_internal cbValue cb_emit_convert(cbProcedure *p, cbValue val, Type *dst_type)
 			return cl_bswap(p->b, v);
 		};
 		ClValue sv = cb_as_scalar(p, val);
+		if (cb_is_bool_type(dst_t) && s_cl >= CL_I8 && s_cl <= CL_I128) {
+			if (s_swap) sv = bswap_scalar(sv, s_cl);
+			ClValue nz = cl_icmp(p->b, CL_ICC_NE, sv, cb_zero_cl_value(p, s_cl));
+			return cb_scalar_value(cb_bool_to_type(p, nz, dst_type), dst_type);
+		}
 		if (s_cl == d_cl) {
 			if (s_swap != d_swap) {
 				sv = bswap_scalar(sv, s_cl);
@@ -2360,21 +2389,9 @@ gb_internal cbValue cb_emit_convert(cbProcedure *p, cbValue val, Type *dst_type)
 	}
 
 	// Scalar / element -> Fixed array broadcast (handles flat, nested, and non-flattenable arrays)
-	auto can_broadcast_to_elem = [](Type *dst_elem, Type *st) -> bool {
-		if (st == nullptr || dst_elem == nullptr) return false;
-		Type *de = base_type(dst_elem);
-		while (de->kind == Type_Array) de = base_type(de->Array.elem);
-		if (are_types_identical(st, de) || are_types_identical(base_type(st), base_type(de))) return true;
-		if (de->kind == Type_Union &&
-		    (cb_union_variant_index(de, st) >= 0 || cb_union_variant_index(de, base_type(st)) >= 0 ||
-		     cb_find_broadcast_or_nested_union_variant(de, st) != nullptr)) {
-			return true;
-		}
-		return false;
-	};
 	if (dst_t->kind == Type_Array &&
 	    ((s_cl != CL_VOID && (src_t == nullptr || (src_t->kind != Type_SimdVector && src_t->kind != Type_Pointer))) ||
-	     can_broadcast_to_elem(dst_t->Array.elem, val.type))) {
+	     cb_can_broadcast_to_array_elem(dst_t->Array.elem, val.type))) {
 		cbValue ev = cb_emit_convert(p, val, dst_t->Array.elem);
 		return cb_broadcast_elem_to_array(p, ev, dst_type);
 	}
@@ -5324,6 +5341,26 @@ gb_internal cbValue cb_emit_builtin_call(cbProcedure *p, Ast *call_node, Builtin
 			return cb_load_from_ptr(p, rptr, res_t);
 		}
 		break;
+	case BuiltinProc_simd_indices: {
+		Type *vt = res_t != nullptr ? res_t : (args.count > 0 ? args[0]->tav.type : nullptr);
+		Type *bt = base_type(vt);
+		if (bt == nullptr || bt->kind != Type_SimdVector) {
+			return cb_zero_value(p, vt);
+		}
+		i64 lanes = bt->SimdVector.count;
+		Type *et = bt->SimdVector.elem;
+		i64 esz = gb_max(1, type_size_of(et));
+		bool is_f16_elem = is_type_float(et) && type_size_of(et) == 2;
+		ClValue rptr = cb_alloc_temp_ptr(p, gb_max(1, type_size_of(vt)), gb_max(1, type_align_of(vt)));
+		for (i64 i = 0; i < lanes; i++) {
+			cbValue lane_v = is_f16_elem
+				? cb_emit_convert(p, cb_scalar_value(cl_f32const(p->b, cast(f32)i), t_f32), et)
+				: cb_emit_const_value(p, exact_value_i64(i), et);
+			ClValue dst = (i == 0) ? rptr : cl_iadd(p->b, rptr, cl_iconst(p->b, CL_I64, i * esz));
+			cb_store_to_ptr(p, dst, lane_v, et);
+		}
+		return cb_load_from_ptr(p, rptr, vt);
+	}
 	case BuiltinProc_simd_interleave:
 		if (args.count >= 1) {
 			Type *out_t = base_type(res_t);

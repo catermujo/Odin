@@ -129,6 +129,34 @@ uint32x4_t cl_llvm_sha256su1(uint32x4_t tw0_3, uint32x4_t w8_11, uint32x4_t w12_
 	return vsha256su1q_u32(tw0_3, w8_11, w12_15);
 }
 
+__attribute__((target("crypto")))
+uint8x16_t cl_llvm_aese(uint8x16_t data, uint8x16_t key) LLVM_SYM("llvm.aarch64.crypto.aese");
+__attribute__((target("crypto")))
+uint8x16_t cl_llvm_aese(uint8x16_t data, uint8x16_t key) {
+	return vaeseq_u8(data, key);
+}
+
+__attribute__((target("crypto")))
+uint8x16_t cl_llvm_aesd(uint8x16_t data, uint8x16_t key) LLVM_SYM("llvm.aarch64.crypto.aesd");
+__attribute__((target("crypto")))
+uint8x16_t cl_llvm_aesd(uint8x16_t data, uint8x16_t key) {
+	return vaesdq_u8(data, key);
+}
+
+__attribute__((target("crypto")))
+uint8x16_t cl_llvm_aesmc(uint8x16_t data) LLVM_SYM("llvm.aarch64.crypto.aesmc");
+__attribute__((target("crypto")))
+uint8x16_t cl_llvm_aesmc(uint8x16_t data) {
+	return vaesmcq_u8(data);
+}
+
+__attribute__((target("crypto")))
+uint8x16_t cl_llvm_aesimc(uint8x16_t data) LLVM_SYM("llvm.aarch64.crypto.aesimc");
+__attribute__((target("crypto")))
+uint8x16_t cl_llvm_aesimc(uint8x16_t data) {
+	return vaesimcq_u8(data);
+}
+
 __attribute__((target("sha3")))
 uint64x2_t cl_llvm_eor3u(uint64x2_t a, uint64x2_t b, uint64x2_t c) LLVM_SYM("llvm.aarch64.crypto.eor3u.v2i64");
 __attribute__((target("sha3")))

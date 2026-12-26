@@ -498,8 +498,11 @@ gb_internal bool cb_generate_code(cbGenerator *gen, CodeGenGlobalPlan const &pla
 	gen->ptr_type = cl_module_pointer_type(gen->mod);
 	gen->default_cc = cl_module_default_cc(gen->mod);
 
-	// Register required foreign libraries from the plan
+	// Register required foreign libraries from the plan and @(require) foreign imports
 	for (Entity *lib : plan.foreign_libraries) {
+		cb_add_foreign_library(gen, lib);
+	}
+	for (Entity *lib : gen->info->required_foreign_imports_through_force) {
 		cb_add_foreign_library(gen, lib);
 	}
 
@@ -692,5 +695,6 @@ gb_internal bool cb_generate_code(cbGenerator *gen, CodeGenGlobalPlan const &pla
 			array_add(&gen->output_object_paths, shim_obj);
 		}
 	}
+	array_sort(gen->foreign_libraries, foreign_library_cmp);
 	return true;
 }

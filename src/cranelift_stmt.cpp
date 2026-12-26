@@ -34,6 +34,28 @@ gb_internal void cb_ensure_writable_context(cbProcedure *p) {
 	}
 }
 
+struct cbContextScopeGuard {
+	cbProcedure *p;
+	bool has_prev_ctx;
+	ClValue prev_ctx;
+	bool prev_ctx_is_param;
+	isize prev_ctx_defer_count;
+	cbContextScopeGuard(cbProcedure *proc)
+		: p(proc)
+		, has_prev_ctx(proc->has_context)
+		, prev_ctx(proc->context_ptr)
+		, prev_ctx_is_param(proc->context_is_param)
+		, prev_ctx_defer_count(proc->context_copy_defer_count) {
+		proc->context_is_param = true;
+	}
+	~cbContextScopeGuard() {
+		p->has_context = has_prev_ctx;
+		p->context_ptr = prev_ctx;
+		p->context_is_param = prev_ctx_is_param;
+		p->context_copy_defer_count = prev_ctx_defer_count;
+	}
+};
+
 gb_internal void cb_emit_defer_item(cbProcedure *p, cbDefer const &d) {
 	bool prev_has_ctx = p->has_context;
 	ClValue prev_ctx = p->context_ptr;
@@ -1249,6 +1271,7 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 	}
 
 	case Ast_IfStmt: {
+		cbContextScopeGuard _if_ctx(p);
 		p->scope_depth++;
 		isize my_depth = p->scope_depth;
 		if (stmt->IfStmt.init != nullptr) cb_emit_stmt(p, stmt->IfStmt.init);
@@ -1270,11 +1293,17 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 		}
 		cb_emit_brif(p, cond, then_blk, stmt->IfStmt.else_stmt != nullptr ? else_blk : end_blk);
 		cb_start_block(p, then_blk);
-		cb_emit_stmt(p, stmt->IfStmt.body);
+		{
+			cbContextScopeGuard _then_ctx(p);
+			cb_emit_stmt(p, stmt->IfStmt.body);
+		}
 		if (!p->block_terminated) cb_emit_jump(p, end_blk);
 		if (stmt->IfStmt.else_stmt != nullptr) {
 			cb_start_block(p, else_blk);
-			cb_emit_stmt(p, stmt->IfStmt.else_stmt);
+			{
+				cbContextScopeGuard _else_ctx(p);
+				cb_emit_stmt(p, stmt->IfStmt.else_stmt);
+			}
 			if (!p->block_terminated) cb_emit_jump(p, end_blk);
 		}
 		cb_start_block(p, end_blk);
@@ -1285,6 +1314,7 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 	}
 
 	case Ast_ForStmt: {
+		cbContextScopeGuard _for_ctx(p);
 		p->scope_depth++;
 		isize my_depth = p->scope_depth;
 		if (stmt->ForStmt.init != nullptr) cb_emit_stmt(p, stmt->ForStmt.init);
@@ -1310,10 +1340,16 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 			cb_emit_jump(p, body_blk);
 		}
 		cb_start_block(p, body_blk);
-		cb_emit_stmt(p, stmt->ForStmt.body);
+		{
+			cbContextScopeGuard _body_ctx(p);
+			cb_emit_stmt(p, stmt->ForStmt.body);
+		}
 		if (!p->block_terminated) cb_emit_jump(p, post_blk);
 		cb_start_block(p, post_blk);
-		if (stmt->ForStmt.post != nullptr) cb_emit_stmt(p, stmt->ForStmt.post);
+		if (stmt->ForStmt.post != nullptr) {
+			cbContextScopeGuard _post_ctx(p);
+			cb_emit_stmt(p, stmt->ForStmt.post);
+		}
 		if (!p->block_terminated) cb_emit_jump(p, cond_blk);
 		cb_start_block(p, exit_blk);
 		array_pop(&p->loops);
@@ -1323,6 +1359,7 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 	}
 
 	case Ast_RangeStmt: {
+		cbContextScopeGuard _range_ctx(p);
 		p->scope_depth++;
 		isize my_depth = p->scope_depth;
 		if (stmt->RangeStmt.init != nullptr) cb_emit_stmt(p, stmt->RangeStmt.init);
@@ -1478,7 +1515,10 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 			if (v0_loc != nullptr) cb_store_addr(p, cb_local_to_addr(p, v0_loc), cb_scalar_value(cur, vt));
 			if (v1_loc != nullptr) cb_store_addr(p, cb_local_to_addr(p, v1_loc), cb_scalar_value(cl_use_var(p->b, cnt), t_int));
 			emit_store_lane(cl_use_var(p->b, cnt));
-			cb_emit_stmt(p, stmt->RangeStmt.body);
+			{
+				cbContextScopeGuard _body_ctx(p);
+				cb_emit_stmt(p, stmt->RangeStmt.body);
+			}
 			if (!p->block_terminated) cb_emit_jump(p, step_blk);
 
 			cb_start_block(p, step_blk);
@@ -1559,7 +1599,10 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 				}
 				if (v1_loc != nullptr) cb_store_addr(p, cb_local_to_addr(p, v1_loc), cb_scalar_value(fi_val, t_int));
 				emit_store_lane(i_val);
-				cb_emit_stmt(p, stmt->RangeStmt.body);
+				{
+					cbContextScopeGuard _body_ctx(p);
+					cb_emit_stmt(p, stmt->RangeStmt.body);
+				}
 				if (!p->block_terminated) cb_emit_jump(p, step_blk);
 				cb_start_block(p, step_blk);
 				cl_def_var(p->b, iv, cl_iadd(p->b, i_val, cl_iconst(p->b, CL_I64, 1)));
@@ -1652,7 +1695,10 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 					if (v1_by_ref) cl_def_var(p->b, v_loc->vars[0], vp);
 					else cb_store_addr(p, cb_local_to_addr(p, v_loc), cb_load_from_ptr(p, vp, bt->Map.value));
 				}
-				cb_emit_stmt(p, stmt->RangeStmt.body);
+				{
+					cbContextScopeGuard _body_ctx(p);
+					cb_emit_stmt(p, stmt->RangeStmt.body);
+				}
 				if (!p->block_terminated) cb_emit_jump(p, step_blk);
 
 				cb_start_block(p, step_blk);
@@ -1704,7 +1750,10 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 					ClValue elem_v = cl_iadd(p->b, bit64, cl_iconst(p->b, CL_I64, bs->BitSet.lower));
 					if (v0_loc != nullptr) cb_store_addr(p, cb_local_to_addr(p, v0_loc), cb_scalar_value(cb_coerce_int(p, elem_v, CL_I64, ecl, cb_is_signed_type(elem_t)), elem_t));
 					if (v1_loc != nullptr) cb_store_addr(p, cb_local_to_addr(p, v1_loc), cb_scalar_value(cl_use_var(p->b, cnt), t_int));
-					cb_emit_stmt(p, stmt->RangeStmt.body);
+					{
+						cbContextScopeGuard _body_ctx(p);
+						cb_emit_stmt(p, stmt->RangeStmt.body);
+					}
 					if (!p->block_terminated) cb_emit_jump(p, step_blk);
 					cb_start_block(p, step_blk);
 					cl_def_var(p->b, bv, next_cur);
@@ -1771,7 +1820,10 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 					ClValue elem_v = cl_iadd(p->b, cl_iadd(p->b, bit64, cl_imul(p->b, wi, cl_iconst(p->b, CL_I64, wbits))), cl_iconst(p->b, CL_I64, bs->BitSet.lower));
 					if (v0_loc != nullptr) cb_store_addr(p, cb_local_to_addr(p, v0_loc), cb_scalar_value(cb_coerce_int(p, elem_v, CL_I64, ecl, cb_is_signed_type(elem_t)), elem_t));
 					if (v1_loc != nullptr) cb_store_addr(p, cb_local_to_addr(p, v1_loc), cb_scalar_value(cl_use_var(p->b, cnt), t_int));
-					cb_emit_stmt(p, stmt->RangeStmt.body);
+					{
+						cbContextScopeGuard _body_ctx(p);
+						cb_emit_stmt(p, stmt->RangeStmt.body);
+					}
 					if (!p->block_terminated) cb_emit_jump(p, step_blk);
 					cb_start_block(p, step_blk);
 					cl_def_var(p->b, wb_var, next_cur);
@@ -1832,7 +1884,10 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 				for (isize i = 0; i < out_locs.count && i < parts.count; i++) {
 					if (out_locs[i] != nullptr) cb_store_addr(p, cb_local_to_addr(p, out_locs[i]), parts[i]);
 				}
-				cb_emit_stmt(p, stmt->RangeStmt.body);
+				{
+					cbContextScopeGuard _body_ctx(p);
+					cb_emit_stmt(p, stmt->RangeStmt.body);
+				}
 				if (!p->block_terminated) cb_emit_jump(p, cond_blk);
 			} else if (bt != nullptr && bt->kind == Type_Struct && bt->Struct.soa_kind != StructSoa_None) {
 				isize nf = soa_field_count(bt);
@@ -1900,7 +1955,10 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 				}
 				if (v1_loc != nullptr) cb_store_addr(p, cb_local_to_addr(p, v1_loc), cb_scalar_value(cur, t_int));
 				emit_store_lane(cur);
-				cb_emit_stmt(p, stmt->RangeStmt.body);
+				{
+					cbContextScopeGuard _body_ctx(p);
+					cb_emit_stmt(p, stmt->RangeStmt.body);
+				}
 				if (!p->block_terminated) cb_emit_jump(p, step_blk);
 				cb_start_block(p, step_blk);
 				cl_def_var(p->b, iv, reverse ? cl_isub(p->b, cur, cl_iconst(p->b, CL_I64, 1)) : cl_iadd(p->b, cur, cl_iconst(p->b, CL_I64, 1)));
@@ -1945,7 +2003,10 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 				cl_def_var(p->b, next_off, reverse ? cur_idx : cl_iadd(p->b, off, w_val));
 				if (v0_loc != nullptr) cb_store_addr(p, cb_local_to_addr(p, v0_loc), cb_scalar_value(r_val, t_rune));
 				if (v1_loc != nullptr) cb_store_addr(p, cb_local_to_addr(p, v1_loc), cb_scalar_value(cur_idx, t_int));
-				cb_emit_stmt(p, stmt->RangeStmt.body);
+				{
+					cbContextScopeGuard _body_ctx(p);
+					cb_emit_stmt(p, stmt->RangeStmt.body);
+				}
 				if (!p->block_terminated) cb_emit_jump(p, step_blk);
 				cb_start_block(p, step_blk);
 				cl_def_var(p->b, offv, cl_use_var(p->b, next_off));
@@ -2005,7 +2066,10 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 					if (v1_loc != nullptr && n_fields >= 3) {
 						cb_store_addr(p, cb_local_to_addr(p, v1_loc), cb_emit_convert(p, field_vals[1], v1_ent->type));
 					}
-					cb_emit_stmt(p, stmt->RangeStmt.body);
+					{
+						cbContextScopeGuard _body_ctx(p);
+						cb_emit_stmt(p, stmt->RangeStmt.body);
+					}
 					if (!p->block_terminated) cb_emit_jump(p, step_blk);
 
 					cb_start_block(p, step_blk);
@@ -2163,7 +2227,10 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 				cb_store_addr(p, cb_local_to_addr(p, v1_loc), cb_emit_convert(p, cb_scalar_value(idx_val, t_i64), v1_loc->type));
 			}
 			emit_store_lane(cur);
-			cb_emit_stmt(p, stmt->RangeStmt.body);
+			{
+				cbContextScopeGuard _body_ctx(p);
+				cb_emit_stmt(p, stmt->RangeStmt.body);
+			}
 			if (!p->block_terminated) cb_emit_jump(p, step_blk);
 
 			cb_start_block(p, step_blk);
@@ -2180,6 +2247,7 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 	}
 
 	case Ast_SwitchStmt: {
+		cbContextScopeGuard _switch_ctx(p);
 		p->scope_depth++;
 		isize my_depth = p->scope_depth;
 		if (stmt->SwitchStmt.init != nullptr) cb_emit_stmt(p, stmt->SwitchStmt.init);
@@ -2276,6 +2344,7 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 
 		for (isize i = 0; i < nclauses; i++) {
 			cb_start_block(p, case_blks[i]);
+			cbContextScopeGuard _case_ctx(p);
 			p->scope_depth++;
 			isize case_depth = p->scope_depth;
 			Slice<Ast *> cstmts = clauses[i]->CaseClause.stmts;
@@ -2307,6 +2376,7 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 	}
 
 	case Ast_TypeSwitchStmt: {
+		cbContextScopeGuard _tswitch_ctx(p);
 		p->scope_depth++;
 		isize my_depth = p->scope_depth;
 		Ast *tag_stmt = stmt->TypeSwitchStmt.tag;
@@ -2388,6 +2458,7 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 
 		for (isize i = 0; i < nclauses; i++) {
 			cb_start_block(p, case_blks[i]);
+			cbContextScopeGuard _case_ctx(p);
 			Ast *cc = clauses[i];
 			Entity *ce = implicit_entity_of_node(cc);
 			if (ce == nullptr) ce = cc->CaseClause.implicit_entity;
@@ -2439,6 +2510,7 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 			cb_emit_stmt(p, stmt->WithStmt.opener);
 			break;
 		}
+		cbContextScopeGuard _with_ctx(p);
 		p->scope_depth++;
 		isize my_depth = p->scope_depth;
 		bool has_label = (stmt->WithStmt.label != nullptr);

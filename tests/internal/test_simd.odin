@@ -385,3 +385,13 @@ simd_approx_recip :: proc(t: ^testing.T) {
 	check_approx_recip_width(t, 32)
 	check_approx_recip_width(t, 64)
 }
+
+@(test)
+simd_indices_ops :: proc(t: ^testing.T) {
+	testing.expect_value(t, simd.to_array(intrinsics.simd_indices(#simd[4]u32)), [4]u32{0, 1, 2, 3})
+	testing.expect_value(t, simd.to_array(intrinsics.simd_indices(#simd[8]i16)), [8]i16{0, 1, 2, 3, 4, 5, 6, 7})
+	testing.expect_value(t, simd.to_array(intrinsics.simd_indices(#simd[16]u8)), [16]u8{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15})
+	testing.expect_value(t, simd.to_array(intrinsics.simd_indices(#simd[4]f32)), [4]f32{0, 1, 2, 3})
+	testing.expect_value(t, simd.to_array(intrinsics.simd_indices(#simd[2]f64)), [2]f64{0, 1})
+	testing.expect_value(t, simd.to_array(intrinsics.simd_indices(#simd[4]f16)), [4]f16{0, 1, 2, 3})
+}

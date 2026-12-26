@@ -191,7 +191,7 @@ CRANELIFT_LIB="src/cranelift/target/release/libcranelift_odin.a"
 if [ -z "$ODIN_NO_CRANELIFT" ] && [ -f "src/cranelift/Cargo.toml" ] && [ -n "$(command -v cargo)" ]; then
 	cargo build --release --manifest-path src/cranelift/Cargo.toml
 	if [ "$OS_NAME" = "Darwin" ] && [ "$OS_ARCH" = "arm64" ] && [ -f "src/cranelift/arm64_llvm_shims.c" ]; then
-		clang -O2 -arch arm64 -c src/cranelift/arm64_llvm_shims.c -o src/cranelift/arm64_llvm_shims.o
+		clang -O2 -arch arm64 -mmacosx-version-min=11.0 -c src/cranelift/arm64_llvm_shims.c -o src/cranelift/arm64_llvm_shims.o
 	fi
 	if [ "$OS_ARCH" = "x86_64" ] || [ "$OS_ARCH" = "amd64" ]; then
 		if [ -f "src/cranelift/x64_llvm_shims.c" ]; then
