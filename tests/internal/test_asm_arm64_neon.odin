@@ -768,3 +768,24 @@ test_asm_arm64_neon_view_write_zero_extends :: proc(t: ^testing.T) {
 	got := transmute([8]i16)asm_neon_view_write_zero_extends(transmute(#simd[4]i16)in4)
 	testing.expect_value(t, got, [8]i16{4, 3, 2, 1, 0, 0, 0, 0})
 }
+
+// A scratch read solely through a shifted operand (BinaryExpr) must stay live
+// across subsequent writes so coalescing cannot reuse its register.
+asm_arm64_coalesce_shifted_read :: asm(a, b, sh: u64) -> (out: u64) [
+	s1: u64,
+	s2: u64,
+	acc: u64,
+] {
+	mov acc, a
+	mov s1, b
+	lsr s1, s1, sh
+	mov s2, 0xFF
+	lsl s2, s2, 16
+	sub acc, acc, s1 << 8
+	add out, acc, s2
+}
+
+@(test)
+test_asm_arm64_coalesce_shifted_read :: proc(t: ^testing.T) {
+	testing.expect_value(t, asm_arm64_coalesce_shifted_read(0x10_0000, 0x0123, 4), u64(0x10_0000 - (0x12 << 8) + 0x00FF_0000))
+}

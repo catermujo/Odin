@@ -2918,7 +2918,11 @@ gb_internal bool check_mnemonic(AsmCtx *asm_ctx, CheckerContext *ctx, Entity *tm
 				continue;
 			}
 
-			Entity *pe = entity_of_node(operands[i].expr);
+			Ast *op_expr = operands[i].expr;
+			if (op_expr->kind == Ast_BinaryExpr) {
+				op_expr = op_expr->BinaryExpr.left;
+			}
+			Entity *pe = entity_of_node(op_expr);
 			if (pe == nullptr || pe->kind != Entity_Variable) {
 				continue;
 			}

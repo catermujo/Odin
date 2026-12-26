@@ -705,6 +705,10 @@ gb_internal void check_asm_cfg_analyse(AsmCtx *asm_ctx, AsmCfg *cfg, Entity *ent
 							loc = op;
 							break;
 						}
+						if (op->kind == Ast_BinaryExpr && entity_of_node(op->BinaryExpr.left) == pe) {
+							loc = op;
+							break;
+						}
 						if (op->kind == Ast_AsmMemoryOperand) {
 							auto const &cl = op->AsmMemoryOperand.classify;
 							if (entity_of_node(cl.base) == pe || entity_of_node(cl.index) == pe) {
