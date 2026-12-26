@@ -278,7 +278,9 @@ struct lbAsmGenerate {
 			}
 
 			LLVMTypeRef ty = (is_alloc_scratch || is_overwritten) ? lb_type(m, e.entity->type) : this->output_llvm_type(m, e);
-			if (widen_x && type_size_of(e.entity->type) == 8) {
+			bool is_vec_or_flt = (e.reg_class == AsmRegClass_Vector || e.reg_class == AsmRegClass_Float);
+			bool tied_to_v128  = (is_output && is_vec_or_flt && e.tie >= 0 && type_size_of((*ops)[e.tie].entity->type) == 16);
+			if ((widen_x || tied_to_v128) && type_size_of(e.entity->type) == 8) {
 				ty = LLVMVectorType(LLVMInt64TypeInContext(ctx), 2);
 				widened_ret[i] = true;
 			}
@@ -327,7 +329,16 @@ struct lbAsmGenerate {
 				i32 n = op_number[e.tie];
 				GB_ASSERT(n >= 0);
 				constraints = gb_string_append_fmt(constraints, "%d", n);
-				add_input_value(&param_types, &call_args, widen_if_64(v.value, widened_ret[e.tie] && type_size_of(v.type) == 8));
+				bool is_vec_or_flt = (e.reg_class == AsmRegClass_Vector || e.reg_class == AsmRegClass_Float);
+				bool out_is_v128   = widened_ret[e.tie] || type_size_of((*ops)[e.tie].entity->type) == 16;
+				LLVMValueRef arg   = widen_if_64(v.value, is_vec_or_flt && out_is_v128 && type_size_of(v.type) == 8);
+				if (is_vec_or_flt && out_is_v128) {
+					LLVMTypeRef out_ty = ret_types[ret_slot[e.tie]];
+					if (LLVMTypeOf(arg) != out_ty) {
+						arg = LLVMBuildBitCast(p->builder, arg, out_ty, "");
+					}
+				}
+				add_input_value(&param_types, &call_args, arg);
 			} else if (e.overwritten) {
 				GB_ASSERT(tie_op[i] >= 0);
 				constraints = gb_string_append_fmt(constraints, "%d", tie_op[i]);

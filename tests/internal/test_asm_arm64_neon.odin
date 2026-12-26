@@ -789,3 +789,34 @@ asm_arm64_coalesce_shifted_read :: asm(a, b, sh: u64) -> (out: u64) [
 test_asm_arm64_coalesce_shifted_read :: proc(t: ^testing.T) {
 	testing.expect_value(t, asm_arm64_coalesce_shifted_read(0x10_0000, 0x0123, 4), u64(0x10_0000 - (0x12 << 8) + 0x00FF_0000))
 }
+
+// Mixed-width tied SIMD operands: 128-bit input tied to 64-bit output must not
+// truncate the input before reading its upper lane via a width-view.
+asm_neon_tied_split_8h_to_4h :: asm(r0: #simd[8]i16) -> (lo: #simd[4]i16, hi: #simd[4]i16) [
+	r0 -> lo,
+	r0d: #simd[2]u64 = r0,
+	hid: #simd[1]u64 = hi,
+] {
+	mov hid, r0d[1]
+}
+
+// Mixed-width tied SIMD operands: 64-bit input tied to 128-bit output must widen
+// the input to 128-bit so LLVM's matching constraint types agree.
+asm_neon_tied_pack_4h_to_8h :: asm(lo, hi: #simd[4]i16) -> (out: #simd[8]i16) [
+	lo -> out,
+	outd: #simd[2]u64 = out,
+	hid: #simd[1]u64 = hi,
+] {
+	ins outd[1], hid[0]
+}
+
+@(test)
+test_asm_arm64_neon_mixed_width_tied_simd :: proc(t: ^testing.T) {
+	src := [8]i16{1, 2, 3, 4, 5, 6, 7, 8}
+	lo, hi := asm_neon_tied_split_8h_to_4h(transmute(#simd[8]i16)src)
+	testing.expect_value(t, transmute([4]i16)lo, [4]i16{1, 2, 3, 4})
+	testing.expect_value(t, transmute([4]i16)hi, [4]i16{5, 6, 7, 8})
+
+	packed := transmute([8]i16)asm_neon_tied_pack_4h_to_8h(lo, hi)
+	testing.expect_value(t, packed, src)
+}
