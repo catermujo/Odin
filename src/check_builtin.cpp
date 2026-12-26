@@ -963,6 +963,37 @@ gb_internal bool check_atomic_memory_order_argument(CheckerContext *c, Ast *expr
 }
 
 
+gb_internal Type *simd_dsp_widen_elem_type(Type *elem) {
+	if (elem == nullptr) return nullptr;
+	Type *bt = base_type(elem);
+	if (bt->kind != Type_Basic) return nullptr;
+	switch (bt->Basic.kind) {
+	case Basic_i8:  return t_i16;
+	case Basic_u8:  return t_u16;
+	case Basic_i16: return t_i32;
+	case Basic_u16: return t_u32;
+	case Basic_i32: return t_i64;
+	case Basic_u32: return t_u64;
+	default:        return nullptr;
+	}
+}
+
+gb_internal bool simd_dsp_is_valid_narrow_sat(Type *src_elem, Type *dst_elem) {
+	if (src_elem == nullptr || dst_elem == nullptr) return false;
+	Type *sb = base_type(src_elem);
+	Type *db = base_type(dst_elem);
+	if (sb->kind != Type_Basic || db->kind != Type_Basic) return false;
+	switch (sb->Basic.kind) {
+	case Basic_i16: return db->Basic.kind == Basic_i8  || db->Basic.kind == Basic_u8;
+	case Basic_u16: return db->Basic.kind == Basic_u8;
+	case Basic_i32: return db->Basic.kind == Basic_i16 || db->Basic.kind == Basic_u16;
+	case Basic_u32: return db->Basic.kind == Basic_u16;
+	case Basic_i64: return db->Basic.kind == Basic_i32 || db->Basic.kind == Basic_u32;
+	case Basic_u64: return db->Basic.kind == Basic_u32;
+	default:        return false;
+	}
+}
+
 gb_internal bool check_builtin_simd_operation(CheckerContext *c, Operand *operand, Ast *call, i32 id, Type *type_hint) {
 	ast_node(ce, CallExpr, call);
 
@@ -2113,6 +2144,198 @@ gb_internal bool check_builtin_simd_operation(CheckerContext *c, Operand *operan
 			return true;
 		}
 		break;
+
+	case BuiltinProc_simd_mul_widen:
+		{
+			Operand x = {};
+			Operand y = {};
+			check_expr(c, &x, ce->args[0]);                        if (x.mode == Addressing_Invalid) return false;
+			check_expr_with_type_hint(c, &y, ce->args[1], x.type); if (y.mode == Addressing_Invalid) return false;
+			convert_to_typed(c, &y, x.type);                       if (y.mode == Addressing_Invalid) return false;
+			if (!is_type_simd_vector(x.type)) {
+				error(x.expr, "'%.*s' expected a simd vector type", LIT(builtin_name));
+				return false;
+			}
+			if (!is_type_simd_vector(y.type)) {
+				error(y.expr, "'%.*s' expected a simd vector type", LIT(builtin_name));
+				return false;
+			}
+			if (!are_types_identical(x.type, y.type)) {
+				gbString xs = type_to_string(x.type);
+				gbString ys = type_to_string(y.type);
+				error(x.expr, "'%.*s' expected 2 arguments of the same type, got '%s' vs '%s'", LIT(builtin_name), xs, ys);
+				gb_string_free(ys);
+				gb_string_free(xs);
+				return false;
+			}
+			Type *elem = base_array_type(x.type);
+			Type *wide_elem = simd_dsp_widen_elem_type(elem);
+			if (wide_elem == nullptr) {
+				gbString xs = type_to_string(x.type);
+				error(x.expr, "'%.*s' expected a #simd vector of i8, u8, i16, u16, i32, or u32, got '%s'", LIT(builtin_name), xs);
+				gb_string_free(xs);
+				return false;
+			}
+			i64 count = get_array_type_count(x.type);
+			operand->mode = Addressing_Value;
+			operand->type = alloc_type_simd_vector(count, wide_elem);
+			return true;
+		}
+
+	case BuiltinProc_simd_madd_widen:
+		{
+			Operand acc = {};
+			Operand x = {};
+			Operand y = {};
+			check_expr_with_type_hint(c, &acc, ce->args[0], type_hint); if (acc.mode == Addressing_Invalid) return false;
+			check_expr(c, &x, ce->args[1]);                             if (x.mode == Addressing_Invalid) return false;
+			check_expr_with_type_hint(c, &y, ce->args[2], x.type);      if (y.mode == Addressing_Invalid) return false;
+			convert_to_typed(c, &y, x.type);                            if (y.mode == Addressing_Invalid) return false;
+			if (!is_type_simd_vector(x.type)) {
+				error(x.expr, "'%.*s' expected a simd vector type", LIT(builtin_name));
+				return false;
+			}
+			if (!is_type_simd_vector(y.type)) {
+				error(y.expr, "'%.*s' expected a simd vector type", LIT(builtin_name));
+				return false;
+			}
+			if (!are_types_identical(x.type, y.type)) {
+				gbString xs = type_to_string(x.type);
+				gbString ys = type_to_string(y.type);
+				error(x.expr, "'%.*s' expected multiplicands of the same type, got '%s' vs '%s'", LIT(builtin_name), xs, ys);
+				gb_string_free(ys);
+				gb_string_free(xs);
+				return false;
+			}
+			Type *elem = base_array_type(x.type);
+			Type *wide_elem = simd_dsp_widen_elem_type(elem);
+			if (wide_elem == nullptr) {
+				gbString xs = type_to_string(x.type);
+				error(x.expr, "'%.*s' expected multiplicands of i8, u8, i16, u16, i32, or u32, got '%s'", LIT(builtin_name), xs);
+				gb_string_free(xs);
+				return false;
+			}
+			i64 count = get_array_type_count(x.type);
+			Type *wide_vec = alloc_type_simd_vector(count, wide_elem);
+			convert_to_typed(c, &acc, wide_vec);
+			if (acc.mode == Addressing_Invalid) return false;
+			if (!are_types_identical(acc.type, wide_vec)) {
+				gbString as = type_to_string(acc.type);
+				gbString ws = type_to_string(wide_vec);
+				error(acc.expr, "'%.*s' expected accumulator of type '%s', got '%s'", LIT(builtin_name), ws, as);
+				gb_string_free(ws);
+				gb_string_free(as);
+				return false;
+			}
+			operand->mode = Addressing_Value;
+			operand->type = wide_vec;
+			return true;
+		}
+
+	case BuiltinProc_simd_shr_round:
+		{
+			Operand x = {};
+			check_expr(c, &x, ce->args[0]); if (x.mode == Addressing_Invalid) return false;
+			if (!is_type_simd_vector(x.type)) {
+				error(x.expr, "'%.*s' expected a simd vector type", LIT(builtin_name));
+				return false;
+			}
+			Type *elem = base_array_type(x.type);
+			Type *bt = base_type(elem);
+			if (!is_type_integer(bt) || bt->kind != Type_Basic) {
+				gbString xs = type_to_string(x.type);
+				error(x.expr, "'%.*s' expected a #simd vector of integers, got '%s'", LIT(builtin_name), xs);
+				gb_string_free(xs);
+				return false;
+			}
+			i64 elem_size = type_size_of(elem);
+			if (elem_size != 1 && elem_size != 2 && elem_size != 4 && elem_size != 8) {
+				gbString xs = type_to_string(x.type);
+				error(x.expr, "'%.*s' expected an 8, 16, 32, or 64-bit integer element type, got '%s'", LIT(builtin_name), xs);
+				gb_string_free(xs);
+				return false;
+			}
+			u64 bit_width = cast(u64)(elem_size * 8);
+
+			Operand s = {};
+			check_expr(c, &s, ce->args[1]); if (s.mode == Addressing_Invalid) return false;
+			if (s.mode != Addressing_Constant || s.value.kind != ExactValue_Integer || !is_type_integer(base_type(s.type))) {
+				error(s.expr, "'%.*s' expected a constant integer shift amount", LIT(builtin_name));
+				return false;
+			}
+			if (big_int_is_neg(&s.value.value_integer)) {
+				error(s.expr, "'%.*s' shift amount must be in range 1..<%llu", LIT(builtin_name), cast(unsigned long long)bit_width);
+				return false;
+			}
+			convert_to_typed(c, &s, t_uint);
+			if (s.mode == Addressing_Invalid) return false;
+			u64 shift = exact_value_to_u64(s.value);
+			if (shift < 1 || shift >= bit_width) {
+				error(s.expr, "'%.*s' shift amount must be in range 1..<%llu, got %llu", LIT(builtin_name), cast(unsigned long long)bit_width, cast(unsigned long long)shift);
+				return false;
+			}
+			operand->mode = Addressing_Value;
+			operand->type = x.type;
+			return true;
+		}
+
+	case BuiltinProc_simd_narrow_sat:
+		{
+			Operand x = {};
+			check_expr(c, &x, ce->args[0]); if (x.mode == Addressing_Invalid) return false;
+			if (!is_type_simd_vector(x.type)) {
+				error(x.expr, "'%.*s' expected a simd vector type", LIT(builtin_name));
+				return false;
+			}
+			Operand dt = {};
+			check_expr_or_type(c, &dt, ce->args[1], nullptr); if (dt.mode == Addressing_Invalid) return false;
+			if (dt.mode != Addressing_Type) {
+				gbString s = expr_to_string(dt.expr);
+				error(dt.expr, "'%.*s' expected a target integer type, got '%s'", LIT(builtin_name), s);
+				gb_string_free(s);
+				return false;
+			}
+			Type *src_elem = base_array_type(x.type);
+			Type *dst_elem = base_type(dt.type);
+			if (!simd_dsp_is_valid_narrow_sat(src_elem, dst_elem)) {
+				gbString xs = type_to_string(src_elem);
+				gbString ds = type_to_string(dt.type);
+				error(dt.expr, "'%.*s' does not support narrowing from '%s' to '%s'", LIT(builtin_name), xs, ds);
+				gb_string_free(ds);
+				gb_string_free(xs);
+				return false;
+			}
+			i64 count = get_array_type_count(x.type);
+			operand->mode = Addressing_Value;
+			operand->type = alloc_type_simd_vector(count, dst_elem);
+			return true;
+		}
+
+	case BuiltinProc_simd_table_lookup:
+		{
+			Type *expected = alloc_type_simd_vector(16, t_u8);
+			Operand tbl = {};
+			Operand idx = {};
+			check_expr_with_type_hint(c, &tbl, ce->args[0], expected); if (tbl.mode == Addressing_Invalid) return false;
+			convert_to_typed(c, &tbl, expected);                       if (tbl.mode == Addressing_Invalid) return false;
+			check_expr_with_type_hint(c, &idx, ce->args[1], expected); if (idx.mode == Addressing_Invalid) return false;
+			convert_to_typed(c, &idx, expected);                       if (idx.mode == Addressing_Invalid) return false;
+			if (!are_types_identical(tbl.type, expected)) {
+				gbString ts = type_to_string(tbl.type);
+				error(tbl.expr, "'%.*s' expected table of type '#simd[16]u8', got '%s'", LIT(builtin_name), ts);
+				gb_string_free(ts);
+				return false;
+			}
+			if (!are_types_identical(idx.type, expected)) {
+				gbString is = type_to_string(idx.type);
+				error(idx.expr, "'%.*s' expected indices of type '#simd[16]u8', got '%s'", LIT(builtin_name), is);
+				gb_string_free(is);
+				return false;
+			}
+			operand->mode = Addressing_Value;
+			operand->type = expected;
+			return true;
+		}
 
 
 	case BuiltinProc_simd_x86__MM_SHUFFLE:

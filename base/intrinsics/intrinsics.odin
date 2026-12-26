@@ -427,6 +427,12 @@ simd_pairwise_sub :: proc(a, b: #simd[LANES]T) -> #simd[LANES]T where LANES % 2 
 simd_interleave   :: proc(a, ..#simd[LANES/N]T)       -> #simd[LANES]T where N >= 1 ---
 simd_deinterleave :: proc(a: #simd[LANES]T, $N: uint) -> (..#simd[LANES/N]T) where N >= 1, LANES % N == 0 --- // returns N multiple vectors
 
+simd_mul_widen    :: proc(a, b: #simd[N]T) -> #simd[N]W where type_is_integer(T) ---
+simd_madd_widen   :: proc(acc: #simd[N]W, a, b: #simd[N]T) -> #simd[N]W where type_is_integer(T) ---
+simd_shr_round    :: proc(a: #simd[N]T, $shift: uint) -> #simd[N]T where type_is_integer(T) ---
+simd_narrow_sat   :: proc(a: #simd[N]W, $T: typeid) -> #simd[N]T where type_is_integer(W), type_is_integer(T) ---
+simd_table_lookup :: proc(table: #simd[16]u8, indices: #simd[16]u8) -> #simd[16]u8 ---
+
 soa_copy_from_slice :: proc(ptr: ^$A/#soa[dynamic]$E, offset: int, args: []$E) ---
 
 // Checks if the current target supports the given target features.

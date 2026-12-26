@@ -3501,6 +3501,156 @@ gb_internal lbValue lb_build_builtin_simd_proc(lbProcedure *p, Ast *expr, TypeAn
 			res.value = agg;
 			return res;
 		}
+
+	case BuiltinProc_simd_shr_round:
+		{
+			lbValue val = lb_build_expr(p, ce->args[0]);
+			ExactValue shift_ev = exact_value_to_integer(ce->args[1]->tav.value());
+			u64 shift = exact_value_to_u64(shift_ev);
+
+			Type *vt = base_type(val.type);
+			GB_ASSERT(vt->kind == Type_SimdVector);
+			Type *vt_elem = vt->SimdVector.elem;
+			i64 count = vt->SimdVector.count;
+			i64 elem_size = type_size_of(vt_elem);
+			i64 total_bytes = count * elem_size;
+			bool signed_elem = !is_type_unsigned(vt_elem);
+
+			LLVMTypeRef vec_llvm_type = lb_type(m, val.type);
+			LLVMTypeRef elem_llvm_type = lb_type(m, vt_elem);
+
+			if (build_context.metrics.arch == TargetArch_arm64 &&
+			    count >= 2 &&
+			    (total_bytes == 8 || total_bytes == 16) &&
+			    check_target_feature_is_enabled(str_lit("neon"), nullptr)) {
+				lb_add_target_features_to_proc(m, p->value, str_lit("+neon"));
+				LLVMValueRef neg_shift_scalar = LLVMConstInt(elem_llvm_type, cast(u64)(-cast(i64)shift), true);
+				LLVMValueRef *shift_lanes = temporary_alloc_array<LLVMValueRef>(count);
+				for (i64 i = 0; i < count; i++) {
+					shift_lanes[i] = neg_shift_scalar;
+				}
+				LLVMValueRef shift_vec = LLVMConstVector(shift_lanes, cast(unsigned)count);
+				char const *iname = signed_elem ? "llvm.aarch64.neon.srshl" : "llvm.aarch64.neon.urshl";
+				LLVMValueRef args[2] = { val.value, shift_vec };
+				LLVMTypeRef overloads[1] = { vec_llvm_type };
+				res.value = lb_call_intrinsic(p, iname, args, 2, overloads, 1);
+				return res;
+			}
+
+			LLVMValueRef *s_lanes = temporary_alloc_array<LLVMValueRef>(count);
+			LLVMValueRef *sm1_lanes = temporary_alloc_array<LLVMValueRef>(count);
+			LLVMValueRef *one_lanes = temporary_alloc_array<LLVMValueRef>(count);
+			LLVMValueRef s_scalar = LLVMConstInt(elem_llvm_type, shift, false);
+			LLVMValueRef sm1_scalar = LLVMConstInt(elem_llvm_type, shift - 1, false);
+			LLVMValueRef one_scalar = LLVMConstInt(elem_llvm_type, 1, false);
+			for (i64 i = 0; i < count; i++) {
+				s_lanes[i] = s_scalar;
+				sm1_lanes[i] = sm1_scalar;
+				one_lanes[i] = one_scalar;
+			}
+			LLVMValueRef s_vec = LLVMConstVector(s_lanes, cast(unsigned)count);
+			LLVMValueRef one_vec = LLVMConstVector(one_lanes, cast(unsigned)count);
+			LLVMOpcode shr_op = signed_elem ? LLVMAShr : LLVMLShr;
+			LLVMValueRef shifted = LLVMBuildBinOp(p->builder, shr_op, val.value, s_vec, "");
+			LLVMValueRef round_src = val.value;
+			if (shift > 1) {
+				LLVMValueRef sm1_vec = LLVMConstVector(sm1_lanes, cast(unsigned)count);
+				round_src = LLVMBuildBinOp(p->builder, shr_op, val.value, sm1_vec, "");
+			}
+			LLVMValueRef round_bit = LLVMBuildAnd(p->builder, round_src, one_vec, "");
+			res.value = LLVMBuildAdd(p->builder, shifted, round_bit, "");
+			return res;
+		}
+
+	case BuiltinProc_simd_narrow_sat:
+		{
+			lbValue val = lb_build_expr(p, ce->args[0]);
+			Type *src_vt = base_type(val.type);
+			Type *dst_vt = base_type(tv.type);
+			GB_ASSERT(src_vt->kind == Type_SimdVector && dst_vt->kind == Type_SimdVector);
+			Type *src_elem = src_vt->SimdVector.elem;
+			Type *dst_elem = dst_vt->SimdVector.elem;
+			i64 count = src_vt->SimdVector.count;
+			i64 src_elem_size = type_size_of(src_elem);
+			i64 total_src_bytes = count * src_elem_size;
+			bool src_signed = !is_type_unsigned(src_elem);
+			bool dst_signed = !is_type_unsigned(dst_elem);
+			i64 dst_bits = type_size_of(dst_elem) * 8;
+
+			LLVMTypeRef src_llvm_type = lb_type(m, val.type);
+			LLVMTypeRef dst_llvm_type = lb_type(m, tv.type);
+
+			if (build_context.metrics.arch == TargetArch_arm64 &&
+			    (total_src_bytes == 16 || total_src_bytes == 32) &&
+			    count >= 2 &&
+			    check_target_feature_is_enabled(str_lit("neon"), nullptr)) {
+				lb_add_target_features_to_proc(m, p->value, str_lit("+neon"));
+				char const *iname = src_signed
+					? (dst_signed ? "llvm.aarch64.neon.sqxtn" : "llvm.aarch64.neon.sqxtun")
+					: "llvm.aarch64.neon.uqxtn";
+				if (total_src_bytes == 16) {
+					LLVMValueRef args[1] = { val.value };
+					LLVMTypeRef overloads[1] = { dst_llvm_type };
+					res.value = lb_call_intrinsic(p, iname, args, 1, overloads, 1);
+					return res;
+				}
+				i64 half = count / 2;
+				LLVMTypeRef i32_ty = LLVMInt32TypeInContext(m->ctx);
+				LLVMValueRef *lo_idx = temporary_alloc_array<LLVMValueRef>(half);
+				LLVMValueRef *hi_idx = temporary_alloc_array<LLVMValueRef>(half);
+				for (i64 i = 0; i < half; i++) {
+					lo_idx[i] = LLVMConstInt(i32_ty, cast(u64)i, false);
+					hi_idx[i] = LLVMConstInt(i32_ty, cast(u64)(half + i), false);
+				}
+				LLVMValueRef undef_src = LLVMGetUndef(src_llvm_type);
+				LLVMValueRef lo = LLVMBuildShuffleVector(p->builder, val.value, undef_src, LLVMConstVector(lo_idx, cast(unsigned)half), "");
+				LLVMValueRef hi = LLVMBuildShuffleVector(p->builder, val.value, undef_src, LLVMConstVector(hi_idx, cast(unsigned)half), "");
+				LLVMTypeRef half_dst_type = LLVMVectorType(lb_type(m, dst_elem), cast(unsigned)half);
+				LLVMTypeRef overloads[1] = { half_dst_type };
+				LLVMValueRef lo_args[1] = { lo };
+				LLVMValueRef hi_args[1] = { hi };
+				LLVMValueRef lo_res = lb_call_intrinsic(p, iname, lo_args, 1, overloads, 1);
+				LLVMValueRef hi_res = lb_call_intrinsic(p, iname, hi_args, 1, overloads, 1);
+				LLVMValueRef *cat_idx = temporary_alloc_array<LLVMValueRef>(count);
+				for (i64 i = 0; i < count; i++) {
+					cat_idx[i] = LLVMConstInt(i32_ty, cast(u64)i, false);
+				}
+				res.value = LLVMBuildShuffleVector(p->builder, lo_res, hi_res, LLVMConstVector(cat_idx, cast(unsigned)count), "");
+				return res;
+			}
+
+			i64 min_val = 0;
+			u64 max_val = 0;
+			if (src_signed && dst_signed) {
+				min_val = -(1LL << (dst_bits - 1));
+				max_val = (1ULL << (dst_bits - 1)) - 1ULL;
+			} else {
+				min_val = 0;
+				max_val = (1ULL << dst_bits) - 1ULL;
+			}
+			LLVMTypeRef src_elem_llvm = lb_type(m, src_elem);
+			LLVMValueRef hi_scalar = LLVMConstInt(src_elem_llvm, max_val, src_signed);
+			LLVMValueRef *hi_lanes = temporary_alloc_array<LLVMValueRef>(count);
+			for (i64 i = 0; i < count; i++) {
+				hi_lanes[i] = hi_scalar;
+			}
+			LLVMValueRef hi_vec = LLVMConstVector(hi_lanes, cast(unsigned)count);
+			LLVMValueRef clamped = val.value;
+			if (src_signed) {
+				LLVMValueRef lo_scalar = LLVMConstInt(src_elem_llvm, cast(u64)min_val, true);
+				LLVMValueRef *lo_lanes = temporary_alloc_array<LLVMValueRef>(count);
+				for (i64 i = 0; i < count; i++) {
+					lo_lanes[i] = lo_scalar;
+				}
+				LLVMValueRef lo_vec = LLVMConstVector(lo_lanes, cast(unsigned)count);
+				clamped = LLVMBuildSelect(p->builder, LLVMBuildICmp(p->builder, LLVMIntSLT, clamped, lo_vec, ""), lo_vec, clamped, "");
+				clamped = LLVMBuildSelect(p->builder, LLVMBuildICmp(p->builder, LLVMIntSGT, clamped, hi_vec, ""), hi_vec, clamped, "");
+			} else {
+				clamped = LLVMBuildSelect(p->builder, LLVMBuildICmp(p->builder, LLVMIntUGT, clamped, hi_vec, ""), hi_vec, clamped, "");
+			}
+			res.value = LLVMBuildTrunc(p->builder, clamped, dst_llvm_type, "");
+			return res;
+		}
 	}
 
 	// NOTE: runtime operands must be built exactly once,
@@ -3518,6 +3668,78 @@ gb_internal lbValue lb_build_builtin_simd_proc(lbProcedure *p, Ast *expr, TypeAn
 	LLVMOpcode op_code = cast(LLVMOpcode)0;
 
 	switch (builtin_id) {
+	case BuiltinProc_simd_mul_widen:
+		{
+			LLVMTypeRef wide_type = lb_type(m, tv.type);
+			LLVMValueRef a = is_signed ? LLVMBuildSExt(p->builder, arg0.value, wide_type, "") : LLVMBuildZExt(p->builder, arg0.value, wide_type, "");
+			LLVMValueRef b = is_signed ? LLVMBuildSExt(p->builder, arg1.value, wide_type, "") : LLVMBuildZExt(p->builder, arg1.value, wide_type, "");
+			res.value = LLVMBuildMul(p->builder, a, b, "");
+			return res;
+		}
+
+	case BuiltinProc_simd_madd_widen:
+		{
+			LLVMTypeRef wide_type = lb_type(m, tv.type);
+			LLVMValueRef a = is_signed ? LLVMBuildSExt(p->builder, arg1.value, wide_type, "") : LLVMBuildZExt(p->builder, arg1.value, wide_type, "");
+			LLVMValueRef b = is_signed ? LLVMBuildSExt(p->builder, arg2.value, wide_type, "") : LLVMBuildZExt(p->builder, arg2.value, wide_type, "");
+			LLVMValueRef prod = LLVMBuildMul(p->builder, a, b, "");
+			res.value = LLVMBuildAdd(p->builder, arg0.value, prod, "");
+			return res;
+		}
+
+	case BuiltinProc_simd_table_lookup:
+		{
+			LLVMValueRef tbl = arg0.value;
+			LLVMValueRef idx = arg1.value;
+			LLVMTypeRef vec_llvm_type = LLVMTypeOf(tbl);
+
+			if (build_context.metrics.arch == TargetArch_arm64 &&
+			    check_target_feature_is_enabled(str_lit("neon"), nullptr)) {
+				lb_add_target_features_to_proc(m, p->value, str_lit("+neon"));
+				LLVMValueRef args[2] = { tbl, idx };
+				LLVMTypeRef overloads[1] = { vec_llvm_type };
+				res.value = lb_call_intrinsic(p, "llvm.aarch64.neon.tbl1", args, 2, overloads, 1);
+				return res;
+			}
+			if ((build_context.metrics.arch == TargetArch_amd64 || build_context.metrics.arch == TargetArch_i386) &&
+			    check_target_feature_is_enabled(str_lit("ssse3"), nullptr)) {
+				lb_add_target_features_to_proc(m, p->value, str_lit("+ssse3"));
+				lb_add_attribute_to_proc_with_string(m, p->value, str_lit("min-legal-vector-width"), str_lit("128"));
+				LLVMValueRef args[2] = { tbl, idx };
+				LLVMValueRef shuffled = lb_call_intrinsic(p, "llvm.x86.ssse3.pshuf.b.128", args, 2, nullptr, 0);
+				LLVMTypeRef i8_ty = LLVMInt8TypeInContext(m->ctx);
+				LLVMValueRef sixteen = LLVMConstInt(i8_ty, 16, false);
+				LLVMValueRef limit_lanes[16];
+				for (int i = 0; i < 16; i++) {
+					limit_lanes[i] = sixteen;
+				}
+				LLVMValueRef limit_vec = LLVMConstVector(limit_lanes, 16);
+				LLVMValueRef in_range = LLVMBuildICmp(p->builder, LLVMIntULT, idx, limit_vec, "");
+				LLVMValueRef mask = LLVMBuildSExt(p->builder, in_range, vec_llvm_type, "");
+				res.value = LLVMBuildAnd(p->builder, shuffled, mask, "");
+				return res;
+			}
+
+			LLVMTypeRef i8_ty = LLVMInt8TypeInContext(m->ctx);
+			LLVMTypeRef i32_ty = LLVMInt32TypeInContext(m->ctx);
+			LLVMValueRef zero_i8 = LLVMConstInt(i8_ty, 0, false);
+			LLVMValueRef mask_i8 = LLVMConstInt(i8_ty, 15, false);
+			LLVMValueRef limit_i8 = LLVMConstInt(i8_ty, 16, false);
+			LLVMValueRef out_vec = LLVMGetUndef(vec_llvm_type);
+			for (unsigned i = 0; i < 16; i++) {
+				LLVMValueRef lane_i = LLVMConstInt(i32_ty, i, false);
+				LLVMValueRef idx_lane = LLVMBuildExtractElement(p->builder, idx, lane_i, "");
+				LLVMValueRef in_range = LLVMBuildICmp(p->builder, LLVMIntULT, idx_lane, limit_i8, "");
+				LLVMValueRef safe_idx = LLVMBuildAnd(p->builder, idx_lane, mask_i8, "");
+				LLVMValueRef safe_idx32 = LLVMBuildZExt(p->builder, safe_idx, i32_ty, "");
+				LLVMValueRef picked = LLVMBuildExtractElement(p->builder, tbl, safe_idx32, "");
+				LLVMValueRef lane_out = LLVMBuildSelect(p->builder, in_range, picked, zero_i8, "");
+				out_vec = LLVMBuildInsertElement(p->builder, out_vec, lane_out, lane_i, "");
+			}
+			res.value = out_vec;
+			return res;
+		}
+
 	case BuiltinProc_simd_add:
 	case BuiltinProc_simd_sub:
 	case BuiltinProc_simd_mul:

@@ -249,6 +249,12 @@ BuiltinProc__simd_begin,
 	BuiltinProc_simd_interleave,
 	BuiltinProc_simd_deinterleave,
 
+	BuiltinProc_simd_mul_widen,
+	BuiltinProc_simd_madd_widen,
+	BuiltinProc_simd_shr_round,
+	BuiltinProc_simd_narrow_sat,
+	BuiltinProc_simd_table_lookup,
+
 
 	// Platform specific SIMD intrinsics
 	BuiltinProc_simd_x86__MM_SHUFFLE,
@@ -674,6 +680,12 @@ gb_global BuiltinProc builtin_procs[BuiltinProc_COUNT] = {
 
 	{STR_LIT("simd_interleave"),   1, true,  Expr_Expr, BuiltinProcPkg_intrinsics},
 	{STR_LIT("simd_deinterleave"), 2, false, Expr_Expr, BuiltinProcPkg_intrinsics},
+
+	{STR_LIT("simd_mul_widen"),    2, false, Expr_Expr, BuiltinProcPkg_intrinsics},
+	{STR_LIT("simd_madd_widen"),   3, false, Expr_Expr, BuiltinProcPkg_intrinsics},
+	{STR_LIT("simd_shr_round"),    2, false, Expr_Expr, BuiltinProcPkg_intrinsics},
+	{STR_LIT("simd_narrow_sat"),   2, false, Expr_Expr, BuiltinProcPkg_intrinsics},
+	{STR_LIT("simd_table_lookup"), 2, false, Expr_Expr, BuiltinProcPkg_intrinsics},
 
 	{STR_LIT("simd_x86__MM_SHUFFLE"), 4, false, Expr_Expr, BuiltinProcPkg_intrinsics},
 
