@@ -8,7 +8,7 @@ package rexcode_arm64_generated
 import lib "../.."
 
 @(rodata)
-DECODE_ENTRIES := [2830]lib.Decode_Entry{
+DECODE_ENTRIES := [2837]lib.Decode_Entry{
 	{ .AMX_SET, {.NONE,.NONE,.NONE,.NONE,.NONE}, {.NONE,.NONE,.NONE,.NONE,.NONE}, 0x00201220, 0xFFFFFFFF, .AMX, {} },
 	{ .AMX_CLR, {.NONE,.NONE,.NONE,.NONE,.NONE}, {.NONE,.NONE,.NONE,.NONE,.NONE}, 0x00201240, 0xFFFFFFFF, .AMX, {} },
 	{ .AMX_LDX, {.X_REG,.NONE,.NONE,.NONE,.NONE}, {.RT,.NONE,.NONE,.NONE,.NONE}, 0x00201000, 0xFFFFFFE0, .AMX, {is_64=true, explicit_count=1} },
@@ -1291,6 +1291,13 @@ DECODE_ENTRIES := [2830]lib.Decode_Entry{
 	{ .URECPE, {.V_4S,.V_4S,.NONE,.NONE,.NONE}, {.VD,.VN,.NONE,.NONE,.NONE}, 0x4EA1C800, 0xFFFFFC00, .NEON, {explicit_count=2} },
 	{ .URSQRTE, {.V_2S,.V_2S,.NONE,.NONE,.NONE}, {.VD,.VN,.NONE,.NONE,.NONE}, 0x2EA1C800, 0xFFFFFC00, .NEON, {explicit_count=2} },
 	{ .URSQRTE, {.V_4S,.V_4S,.NONE,.NONE,.NONE}, {.VD,.VN,.NONE,.NONE,.NONE}, 0x6EA1C800, 0xFFFFFC00, .NEON, {explicit_count=2} },
+	{ .SQNEG, {.V_8B,.V_8B,.NONE,.NONE,.NONE}, {.VD,.VN,.NONE,.NONE,.NONE}, 0x2E207800, 0xFFFFFC00, .NEON, {explicit_count=2} },
+	{ .SQNEG, {.V_16B,.V_16B,.NONE,.NONE,.NONE}, {.VD,.VN,.NONE,.NONE,.NONE}, 0x6E207800, 0xFFFFFC00, .NEON, {explicit_count=2} },
+	{ .SQNEG, {.V_4H,.V_4H,.NONE,.NONE,.NONE}, {.VD,.VN,.NONE,.NONE,.NONE}, 0x2E607800, 0xFFFFFC00, .NEON, {explicit_count=2} },
+	{ .SQNEG, {.V_8H,.V_8H,.NONE,.NONE,.NONE}, {.VD,.VN,.NONE,.NONE,.NONE}, 0x6E607800, 0xFFFFFC00, .NEON, {explicit_count=2} },
+	{ .SQNEG, {.V_2S,.V_2S,.NONE,.NONE,.NONE}, {.VD,.VN,.NONE,.NONE,.NONE}, 0x2EA07800, 0xFFFFFC00, .NEON, {explicit_count=2} },
+	{ .SQNEG, {.V_4S,.V_4S,.NONE,.NONE,.NONE}, {.VD,.VN,.NONE,.NONE,.NONE}, 0x6EA07800, 0xFFFFFC00, .NEON, {explicit_count=2} },
+	{ .SQNEG, {.V_2D,.V_2D,.NONE,.NONE,.NONE}, {.VD,.VN,.NONE,.NONE,.NONE}, 0x6EE07800, 0xFFFFFC00, .NEON, {explicit_count=2} },
 	{ .DUP, {.V_2D,.V_ELEM_D,.VEC_INDEX,.NONE,.NONE}, {.VD,.VN,.NEON_IDX5,.NONE,.NONE}, 0x4E080400, 0xFFEFFC00, .NEON, {explicit_count=3} },
 	{ .INS, {.V_ELEM_D,.VEC_INDEX,.X_REG,.NONE,.NONE}, {.VD,.NEON_IDX5,.RN,.NONE,.NONE}, 0x4E081C00, 0xFFEFFC00, .NEON, {explicit_count=3} },
 	{ .UMOV, {.X_REG,.V_ELEM_D,.NONE,.NONE,.NONE}, {.RD,.NEON_IDX5,.NONE,.NONE,.NONE}, 0x4E083C00, 0xFFEFFC00, .NEON, {is_64=true, explicit_count=2} },
@@ -2848,14 +2855,14 @@ DECODE_INDEX_OP0 := [16]lib.Decode_Index{
 	0x04 = { 751,  76},
 	0x05 = { 827,  50},
 	0x06 = { 877,  71},
-	0x07 = { 948, 1159},
-	0x08 = {2107,  16},
-	0x09 = {2123,  34},
-	0x0A = {2157, 130},
-	0x0B = {2287,  21},
-	0x0C = {2308, 167},
-	0x0D = {2475, 122},
-	0x0E = {2597,  49},
-	0x0F = {2646, 184},
+	0x07 = { 948, 1166},
+	0x08 = {2114,  16},
+	0x09 = {2130,  34},
+	0x0A = {2164, 130},
+	0x0B = {2294,  21},
+	0x0C = {2315, 167},
+	0x0D = {2482, 122},
+	0x0E = {2604,  49},
+	0x0F = {2653, 184},
 }
 

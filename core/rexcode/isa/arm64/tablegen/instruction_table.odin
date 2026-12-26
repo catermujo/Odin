@@ -4644,4 +4644,13 @@ INSTRUCTION_TABLE := [Mnemonic][]Form{
 		{{.SMOV,           {.X_REG, .V_ELEM_H, .NONE, .NONE, .NONE}, {.RD, .NEON_IDX5, .NONE, .NONE, .NONE}, 0x4E022C00, 0xFFE3FC00, .NEON, {is_64=true}},                                    {written={0}, read={1}}},
 		{{.SMOV,           {.X_REG, .V_ELEM_S, .NONE, .NONE, .NONE}, {.RD, .NEON_IDX5, .NONE, .NONE, .NONE}, 0x4E042C00, 0xFFE7FC00, .NEON, {is_64=true}},                                    {written={0}, read={1}}},
 	},
+	.SQNEG = {
+		{{.SQNEG,          {.V_8B,  .V_8B,  .NONE, .NONE, .NONE}, {.VD, .VN, .NONE, .NONE, .NONE}, 0x2E207800, 0xFFFFFC00, .NEON, {}},                                                          {written={0}, read={1}, fpsr_wr={.QC}}},
+		{{.SQNEG,          {.V_16B, .V_16B, .NONE, .NONE, .NONE}, {.VD, .VN, .NONE, .NONE, .NONE}, 0x6E207800, 0xFFFFFC00, .NEON, {}},                                                          {written={0}, read={1}, fpsr_wr={.QC}}},
+		{{.SQNEG,          {.V_4H,  .V_4H,  .NONE, .NONE, .NONE}, {.VD, .VN, .NONE, .NONE, .NONE}, 0x2E607800, 0xFFFFFC00, .NEON, {}},                                                          {written={0}, read={1}, fpsr_wr={.QC}}},
+		{{.SQNEG,          {.V_8H,  .V_8H,  .NONE, .NONE, .NONE}, {.VD, .VN, .NONE, .NONE, .NONE}, 0x6E607800, 0xFFFFFC00, .NEON, {}},                                                          {written={0}, read={1}, fpsr_wr={.QC}}},
+		{{.SQNEG,          {.V_2S,  .V_2S,  .NONE, .NONE, .NONE}, {.VD, .VN, .NONE, .NONE, .NONE}, 0x2EA07800, 0xFFFFFC00, .NEON, {}},                                                          {written={0}, read={1}, fpsr_wr={.QC}}},
+		{{.SQNEG,          {.V_4S,  .V_4S,  .NONE, .NONE, .NONE}, {.VD, .VN, .NONE, .NONE, .NONE}, 0x6EA07800, 0xFFFFFC00, .NEON, {}},                                                          {written={0}, read={1}, fpsr_wr={.QC}}},
+		{{.SQNEG,          {.V_2D,  .V_2D,  .NONE, .NONE, .NONE}, {.VD, .VN, .NONE, .NONE, .NONE}, 0x6EE07800, 0xFFFFFC00, .NEON, {}},                                                          {written={0}, read={1}, fpsr_wr={.QC}}},
+	},
 }
