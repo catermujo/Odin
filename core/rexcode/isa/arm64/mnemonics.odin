@@ -607,4 +607,5 @@ Mnemonic :: enum u16 {
 	NEGS,                                      // NEGS Rd, Rm{,shift} =  SUBS Rd, ZR, Rm{,shift}
 	CMP,                                       // CMP Rn, Rm{,shift}  =  SUBS ZR, Rn, Rm{,shift}
 	CMN,                                       // CMN Rn, Rm{,shift}  =  ADDS ZR, Rn, Rm{,shift}
+	UMOV, SMOV,                                // NEON unsigned/signed lane extract to GPR
 }

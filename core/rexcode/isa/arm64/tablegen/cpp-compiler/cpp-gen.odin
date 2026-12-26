@@ -3,6 +3,7 @@ package cpp_gen
 import "base:intrinsics"
 import "core:fmt"
 import "core:os"
+import "core:slice"
 import "core:strings"
 import "core:reflect"
 import "core:rexcode/isa/arm64"
@@ -11,10 +12,87 @@ import gen ".."
 
 ISA_NAME :: "arm64"
 
+is_v_elem :: proc(op: arm64.Operand_Type) -> bool {
+	#partial switch op {
+	case .V_ELEM_B, .V_ELEM_H, .V_ELEM_S, .V_ELEM_D:
+		return true
+	}
+	return false
+}
+
+// Collapse adjacent {.V_ELEM_*, .VEC_INDEX} pairs into a single .V_ELEM_* slot
+// for C++ semantic asm tables, where `v[i]` is parsed as one AsmOperand_Lane.
+// Leaves standalone .VEC_INDEX (such as EXT's byte index) and core:rexcode's
+// binary tables untouched.
+collapse_lane_index_pairs :: proc(raw_enc: []u8, raw_clob: []u8) -> (out_enc: []u8, out_clob: []u8) {
+	out_enc = slice.clone(raw_enc)
+	out_clob = slice.clone(raw_clob)
+	encs := slice.reinterpret([]arm64.Encoding, out_enc)
+	clobs := slice.reinterpret([]arm64.Clobber, out_clob)
+	assert(len(encs) == len(clobs))
+
+	for i in 0..<len(encs) {
+		e := &encs[i]
+		c := &clobs[i]
+
+		has_pair := false
+		for j in 0..<4 {
+			if is_v_elem(e.ops[j]) && e.ops[j+1] == .VEC_INDEX {
+				has_pair = true
+				break
+			}
+		}
+		if !has_pair {
+			continue
+		}
+
+		new_ops: [5]arm64.Operand_Type
+		new_enc: [5]arm64.Operand_Encoding
+		slot_map := [5]int{-1, -1, -1, -1, -1}
+		dst := 0
+		removed := 0
+		for j := 0; j < 5; j += 1 {
+			if j > 0 && is_v_elem(e.ops[j-1]) && e.ops[j] == .VEC_INDEX {
+				slot_map[j] = slot_map[j-1]
+				removed += 1
+				continue
+			}
+			new_ops[dst] = e.ops[j]
+			new_enc[dst] = e.enc[j]
+			slot_map[j] = dst
+			dst += 1
+		}
+		e.ops = new_ops
+		e.enc = new_enc
+		if int(e.flags.explicit_count) >= removed {
+			e.flags.explicit_count = u8(int(e.flags.explicit_count) - removed)
+		}
+
+		new_wr: arm64.Operand_Set
+		new_rd: arm64.Operand_Set
+		for j in 0..<5 {
+			nj := slot_map[j]
+			if nj < 0 || nj >= 5 {
+				continue
+			}
+			if j in c.written {
+				new_wr += {nj}
+			}
+			if j in c.read {
+				new_rd += {nj}
+			}
+		}
+		c.written = new_wr
+		c.read = new_rd
+	}
+	return out_enc, out_clob
+}
+
 main :: proc() {
 	raw_encode_runs   := #load("../../tables/arm64.encode_runs.bin",  []arm64.Encode_Run)
-	raw_encode_forms  := #load("../../tables/arm64.encode_forms.bin", []u8)
-	raw_clobber_forms := #load("../../tables/arm64.clobber_forms.bin", []u8)
+	raw_encode_forms_bin  := #load("../../tables/arm64.encode_forms.bin", []u8)
+	raw_clobber_forms_bin := #load("../../tables/arm64.clobber_forms.bin", []u8)
+	raw_encode_forms, raw_clobber_forms := collapse_lane_index_pairs(raw_encode_forms_bin, raw_clobber_forms_bin)
 	// NOTE: arm64 has no pseudo-alias table (unlike riscv). Nothing to load here.
 
 	sb := strings.builder_make()
@@ -967,6 +1045,7 @@ main :: proc() {
 			case F_FP16:   return "fullfp16";
 			case F_BF16:   return "bf16";
 			case F_DOT:    return "dotprod";
+			case F_I8MM:   return "i8mm";
 			case F_PAC:    return "pauth";
 			case F_BTI:    return "bti";
 			case F_MTE:    return "mte";

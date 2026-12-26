@@ -18,8 +18,6 @@ struct lbAsmGenerate {
 	i32                   curr_instr_pos;
 	Array<lbValue> const *curr_args;
 
-	PtrSet<Entity *>      lane_written;
-
 	PtrMap<Entity *, i32> symbol_numbers; // the operand number of each procedure named in the body
 
 	enum WriteOperandFlags : u32 {
@@ -50,23 +48,6 @@ struct lbAsmGenerate {
 		this->constraints = gb_string_make_reserve(heap_allocator(), 64);
 		map_init(&this->label_numbers);
 		map_init(&this->symbol_numbers);
-
-		// Pre-scan the body: any `dst[i]` operand written by INS marks its base
-		// entity as lane-written.
-		for (Ast *node : this->tmpl_node->instructions) {
-			if (node->kind != Ast_AsmInstruction) {
-				continue;
-			}
-			auto *in = &node->AsmInstruction;
-			// Destination is operand 0 on A64 (dst-first). A lane dest is an IndexExpr.
-			if (in->operands.count >= 1 && in->operands[0]->kind == Ast_IndexExpr) {
-				Ast *base = in->operands[0]->IndexExpr.expr;
-				Entity *be = entity_of_node(base);
-				if (be != nullptr) {
-					ptr_set_add(&this->lane_written, be);
-				}
-			}
-		}
 	}
 
 	void destroy() {
@@ -75,7 +56,6 @@ struct lbAsmGenerate {
 		map_destroy(&this->label_numbers);
 		map_destroy(&this->label_def_pos);
 		map_destroy(&this->symbol_numbers);
-		ptr_set_destroy(&this->lane_written);
 	}
 
 	Entity *procedure_of_operand(Ast *op) {
@@ -271,22 +251,14 @@ struct lbAsmGenerate {
 
 			sep();
 
-			// A lane-written operand is only PARTIALLY written (INS touches one lane,
-			// the rest read through), so it must be read-write '+' and cannot be
-			// early-clobber. Everything else is a normal '=' (early-clobber when a
-			// later instruction could read past it).
-			bool lane_rw = !is_overwritten && ptr_set_exists(&this->lane_written, e.entity);
-
 			// Register output: '=' ['&'] ( '{pin}' | class-letter )
-			if (lane_rw) {
-				raw("+");
-			} else {
-				raw("=");
-				// early-clobber: keep scratch, and any output a later instruction could
-				// read past, off an input's register.
-				if (is_alloc_scratch || tmpl_node->instructions.count > 1) {
-					raw("&");
-				}
+			// LLVM IR does not accept GCC-style '+' constraints; read-write operands
+			// are lowered in Pass 2 via numeric tie constraints (`[in -> out]`).
+			raw("=");
+			// early-clobber: keep scratch, and any output a later instruction could
+			// read past, off an input's register.
+			if (is_alloc_scratch || tmpl_node->instructions.count > 1) {
+				raw("&");
 			}
 			if (e.pin.len != 0) {
 				clobber("{", e.pin, "}");
@@ -298,13 +270,6 @@ struct lbAsmGenerate {
 
 			ret_slot[i] = cast(i32)ret_types.count;
 			array_add(&ret_types, ty);
-			// A '+' operand is both a result and an argument: it needs an input value
-			// too. A scratch has no incoming value, so pass undef; a real output that
-			// is lane-written likewise starts undef (the body fully defines its lanes).
-			if (lane_rw) {
-				LLVMValueRef undef = LLVMGetUndef(ty);
-				add_input_value(&param_types, &call_args, undef);
-			}
 			if (is_overwritten) {
 				tie_op[i] = next_op++; // the input keeps its own $N from Pass 2
 			} else {
@@ -1489,6 +1454,53 @@ struct lbAsmGenerate_arm64 : lbAsmGenerate {
 
 	// NEON arrangement suffix (".4s", ".2d", ...) for a #simd operand in a slot that
 	// wants a vector arrangement rather than a scalar name. Empty when not applicable.
+	static String arm64_op_arrangement_suffix(Asm_arm64::OperandType op) {
+		switch (op) {
+		case Asm_arm64::OP_V_8B:       return str_lit(".8b");
+		case Asm_arm64::OP_V_16B:      return str_lit(".16b");
+		case Asm_arm64::OP_V_4H:       return str_lit(".4h");
+		case Asm_arm64::OP_V_8H:       return str_lit(".8h");
+		case Asm_arm64::OP_V_4H_FP16:  return str_lit(".4h");
+		case Asm_arm64::OP_V_8H_FP16:  return str_lit(".8h");
+		case Asm_arm64::OP_V_2S:       return str_lit(".2s");
+		case Asm_arm64::OP_V_4S:       return str_lit(".4s");
+		case Asm_arm64::OP_V_1D:       return str_lit(".1d");
+		case Asm_arm64::OP_V_2D:       return str_lit(".2d");
+		}
+		return {};
+	}
+
+	static Asm_arm64::OperandType arm64_type_arrangement_op(Type *operand_type) {
+		Type *bt = base_type(operand_type);
+		if (bt->kind != Type_SimdVector) {
+			return Asm_arm64::OP_NONE;
+		}
+		i64 lanes = bt->SimdVector.count;
+		i64 esz   = type_size_of(base_type(bt->SimdVector.elem));
+		switch (esz) {
+		case 1: return (lanes == 8) ? Asm_arm64::OP_V_8B : (lanes == 16) ? Asm_arm64::OP_V_16B : Asm_arm64::OP_NONE;
+		case 2: return (lanes == 4) ? Asm_arm64::OP_V_4H : (lanes == 8)  ? Asm_arm64::OP_V_8H  : Asm_arm64::OP_NONE;
+		case 4: return (lanes == 2) ? Asm_arm64::OP_V_2S : (lanes == 4)  ? Asm_arm64::OP_V_4S  : Asm_arm64::OP_NONE;
+		case 8: return (lanes == 1) ? Asm_arm64::OP_V_1D : (lanes == 2)  ? Asm_arm64::OP_V_2D  : Asm_arm64::OP_NONE;
+		}
+		return Asm_arm64::OP_NONE;
+	}
+
+	bool arm64_is_list1_slot(AstAsmInstruction *instr, isize i) {
+		if (instr == nullptr || instr->mnemonic == 0 || instr->valid_form_index < 0) {
+			return false;
+		}
+		auto forms = g_asm_arm64.encoding_forms(instr->mnemonic);
+		if (instr->valid_form_index >= forms.count) {
+			return false;
+		}
+		auto const &form = forms[instr->valid_form_index];
+		if (i < 0 || i >= cast(isize)gb_count_of(form.enc)) {
+			return false;
+		}
+		return form.enc[i] == Asm_arm64::ENC_VD_LIST1 || form.enc[i] == Asm_arm64::ENC_VN_LIST1;
+	}
+
 	String arm64_arrangement_suffix(AstAsmInstruction *instr, isize i, Type *operand_type) {
 		if (instr->mnemonic == 0 || instr->valid_form_index < 0) {
 			return {};
@@ -1504,17 +1516,23 @@ struct lbAsmGenerate_arm64 : lbAsmGenerate {
 		if (!g_asm_arm64.operand_type_wants_arrangement(form.ops[i])) {
 			return {};
 		}
-		Type *bt = base_type(operand_type);
-		if (bt->kind != Type_SimdVector) {
-			return {};
-		}
-		i64 lanes = bt->SimdVector.count;
-		i64 esz   = type_size_of(base_type(bt->SimdVector.elem));
-		switch (esz) {
-		case 1: return (lanes == 8)  ? str_lit(".8b")  : (lanes == 16) ? str_lit(".16b") : String{};
-		case 2: return (lanes == 4)  ? str_lit(".4h")  : (lanes == 8)  ? str_lit(".8h")  : String{};
-		case 4: return (lanes == 2)  ? str_lit(".2s")  : (lanes == 4)  ? str_lit(".4s")  : String{};
-		case 8: return (lanes == 1)  ? str_lit(".1d")  : (lanes == 2)  ? str_lit(".2d")  : String{};
+		Asm_arm64::OperandType want = arm64_type_arrangement_op(operand_type);
+		if (want != Asm_arm64::OP_NONE) {
+			for (isize fi = 0; fi < forms.count; fi++) {
+				auto slot = forms[fi].ops[i];
+				if (slot == want) {
+					return arm64_op_arrangement_suffix(want);
+				}
+				if (want == Asm_arm64::OP_V_4H && slot == Asm_arm64::OP_V_4H_FP16) {
+					return str_lit(".4h");
+				}
+				if (want == Asm_arm64::OP_V_8H && slot == Asm_arm64::OP_V_8H_FP16) {
+					return str_lit(".8h");
+				}
+			}
+			// Fixed-arrangement ops (bsl, bit, bif, not, and, orr, eor, bic, orn, ext, tbl, tbx)
+			// accept any same-width SIMD register in Odin but only encode byte arrangements.
+			return arm64_op_arrangement_suffix(form.ops[i]);
 		}
 		return {};
 	}
@@ -1630,19 +1648,43 @@ struct lbAsmGenerate_arm64 : lbAsmGenerate {
 			auto *ed = entity_op(e);
 
 			if (ed->view_of >= 0) {
-				// Width-view (e.g. `p0w: u32 = p0`): the allocator picks one register;
-				// print it at the requested width via LLVM's w/x operand modifier so both
-				// names share it. ARM64 GPRs only expose 32-bit (w) and 64-bit (x)
-				// names; sub-word views still use the w register.
+				// Width-view (e.g. `p0w: u32 = p0` or `p_lo: #simd[4]i16 = p`): the allocator
+				// picks one register; print it at the requested width/arrangement so both names share it.
 				i32 idx = op_number[ed->view_of];
 				GB_ASSERT(idx >= 0);
-				char mod = 0;
-				switch (ed->view_bits) {
-				case 8: case 16: case 32: mod = 'w'; break;
-				case 64:                  mod = 'x'; break;
-				default: GB_PANIC("asm: invalid ARM64 width-view size %d", ed->view_bits); break;
+				AsmRegClass view_rc = check_asm_reg_class_from_type(ed->entity->type);
+				if (view_rc == AsmRegClass_Vector || view_rc == AsmRegClass_Float) {
+					String arr = {};
+					if (instr != nullptr) {
+						arr = this->arm64_arrangement_suffix(instr, opi, ed->entity->type);
+					}
+					bool wrap_list1 = this->arm64_is_list1_slot(instr, opi);
+					if (wrap_list1) {
+						write_cstr("{");
+					}
+					if (arr.len != 0) {
+						asm_string = gb_string_append_fmt(asm_string, "$%d", idx);
+						write_string(arr);
+					} else {
+						char mod = (instr != nullptr) ? this->arm64_slot_reg_modifier(instr, opi) : 0;
+						if (mod != 0) {
+							asm_string = gb_string_append_fmt(asm_string, "${%d:%c}", idx, mod);
+						} else {
+							asm_string = gb_string_append_fmt(asm_string, "$%d", idx);
+						}
+					}
+					if (wrap_list1) {
+						write_cstr("}");
+					}
+				} else {
+					char mod = 0;
+					switch (ed->view_bits) {
+					case 8: case 16: case 32: mod = 'w'; break;
+					case 64:                  mod = 'x'; break;
+					default: GB_PANIC("asm: invalid ARM64 width-view size %d", ed->view_bits); break;
+					}
+					asm_string = gb_string_append_fmt(asm_string, "${%d:%c}", idx, mod);
 				}
-				asm_string = gb_string_append_fmt(asm_string, "${%d:%c}", idx, mod);
 			} else {
 				i32 idx = op_number[ed->total_index];
 				GB_ASSERT(idx >= 0);
@@ -1663,6 +1705,10 @@ struct lbAsmGenerate_arm64 : lbAsmGenerate {
 					if (instr != nullptr) {
 						arr = this->arm64_arrangement_suffix(instr, opi, ed->entity->type);
 					}
+					bool wrap_list1 = this->arm64_is_list1_slot(instr, opi);
+					if (wrap_list1) {
+						write_cstr("{");
+					}
 					if (arr.len != 0) {
 						asm_string = gb_string_append_fmt(asm_string, "$%d", idx);
 						write_string(arr);
@@ -1673,6 +1719,9 @@ struct lbAsmGenerate_arm64 : lbAsmGenerate {
 						} else {
 							asm_string = gb_string_append_fmt(asm_string, "$%d", idx);
 						}
+					}
+					if (wrap_list1) {
+						write_cstr("}");
 					}
 				}
 			}
@@ -1687,9 +1736,20 @@ struct lbAsmGenerate_arm64 : lbAsmGenerate {
 			this->write_label(&label->name->Ident);
 		case_end;
 		case_ast_node(reg, AsmRegister, op);
+			bool wrap_list1 = this->arm64_is_list1_slot(instr, opi);
+			if (wrap_list1) {
+				write_cstr("{");
+			}
 			this->write_string(reg->name.string); // bare: x0, w0, sp, xzr, v0, ...
+			if (wrap_list1) {
+				write_cstr("}");
+			}
 		case_end;
 		case_ast_node(ie, IndexExpr, op);
+			bool wrap_list1 = this->arm64_is_list1_slot(instr, opi);
+			if (wrap_list1) {
+				write_cstr("{");
+			}
 			// Vector-lane access: `acc[0]` -> `$N.d[0]` (i.e. v<N>.d[0]). The base names
 			// the SIMD operand; the index is a constant lane encoded in the instruction.
 			Ast *base_op = ie->expr;
@@ -1749,6 +1809,9 @@ struct lbAsmGenerate_arm64 : lbAsmGenerate {
 				              "(e.g. '%.*s.d[%lld]')",
 				              LIT(rname), LIT(rname), cast(long long)lane);
 				this->write_string(rname);
+				if (wrap_list1) {
+					write_cstr("}");
+				}
 				asm_string = gb_string_append_fmt(asm_string, "[%lld]", cast(long long)lane);
 			case_end;
 
@@ -1773,6 +1836,10 @@ struct lbAsmGenerate_arm64 : lbAsmGenerate {
 				// normal path below and emit e.g. `mov s0, v0.s[2]` — with the scalar
 				// destination coming from the matched form's S_REG/D_REG slot (Fix 1).
 				bool is_fmov = instr != nullptr && instr->mnemonic == Asm_arm64::M_FMOV;
+				bool is_dot4b = instr != nullptr && (
+					instr->mnemonic == Asm_arm64::M_SDOT ||
+					instr->mnemonic == Asm_arm64::M_UDOT ||
+					instr->mnemonic == Asm_arm64::M_USDOT);
 				if (is_fmov && (q == 's' || q == 'd')) {
 					GB_ASSERT_MSG(lane == 0 || (q == 'd' && lane == 1),
 					              "asm: fmov has no lane form for %c[%lld]; only s[0]/d[0] (scalar) and d[1] exist",
@@ -1783,8 +1850,18 @@ struct lbAsmGenerate_arm64 : lbAsmGenerate {
 					} else {
 						asm_string = gb_string_append_fmt(asm_string, "${%d:%c}", idx, q);
 					}
+				} else if (is_dot4b && q == 'b') {
+					if (wrap_list1) {
+						asm_string = gb_string_append_fmt(asm_string, "$%d.4b}[%lld]", idx, cast(long long)lane);
+					} else {
+						asm_string = gb_string_append_fmt(asm_string, "$%d.4b[%lld]", idx, cast(long long)lane);
+					}
 				} else {
-					asm_string = gb_string_append_fmt(asm_string, "$%d.%c[%lld]", idx, q, cast(long long)lane);
+					if (wrap_list1) {
+						asm_string = gb_string_append_fmt(asm_string, "$%d.%c}[%lld]", idx, q, cast(long long)lane);
+					} else {
+						asm_string = gb_string_append_fmt(asm_string, "$%d.%c[%lld]", idx, q, cast(long long)lane);
+					}
 				}
 			case_end;
 

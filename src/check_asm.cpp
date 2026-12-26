@@ -1300,8 +1300,18 @@ gb_internal void check_asm_specs(AsmCtx *asm_ctx, CheckerContext *ctx, Scope *sc
 							AsmRegClass view_class = check_asm_reg_class_from_type(type);
 							AsmRegClass src_class  = check_asm_reg_class_from_type(src->entity->type);
 
-							if (view_class != AsmRegClass_Integer || src_class != AsmRegClass_Integer) {
-								error(spec->type, "Width-views are only supported for integer registers");
+							bool both_int = (view_class == AsmRegClass_Integer && src_class == AsmRegClass_Integer);
+							bool both_vec_fp =
+								(view_class == AsmRegClass_Vector || view_class == AsmRegClass_Float) &&
+								(src_class  == AsmRegClass_Vector || src_class  == AsmRegClass_Float);
+
+							if (!both_int && !both_vec_fp) {
+								error(spec->type, "Width-views are only supported between integer registers or between SIMD/float registers");
+							} else if (both_vec_fp) {
+								if (view_w <= 0 || view_w > src_w || view_w > 128) {
+									error(spec->type, "A SIMD/float width-view (%d-bit) cannot be wider than its source '%.*s' (%d-bit)",
+									      cast(int)view_w, LIT(other_scratch->token.string), cast(int)src_w);
+								}
 							} else {
 								switch (view_w) {
 								case 8: case 16: case 32: case 64:
