@@ -830,6 +830,49 @@ read :: asm(port: u16) -> (r: u8, s: u8) [port = %dx, r = %al, #volatile] {
 }
 
 @test
+test_parse_asm_shifted_operand :: proc(t: ^testing.T) {
+	context.allocator = context.temp_allocator
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
+
+	file := ast.File{
+		fullpath = "test.odin",
+		src = `
+package main
+
+shift_ops :: asm(a, b: u64) -> (out: u64) [a = %x0, b = %x1, out = %x0] {
+	sub a, a, b >> 4
+	sub out, a, b << 48
+	mul out, a, b * 2
+}
+		`,
+	}
+
+	p := parser.default_parser()
+	p.err = proc(pos: tokenizer.Pos, format: string, args: ..any) {
+		log.errorf("%s(%d:%d): %s", pos.file, pos.line, pos.column, fmt.tprintf(format, ..args))
+	}
+
+	ok := parser.parse_file(&p, &file)
+	testing.expect(t, ok, "bad parse")
+	testing.expect_value(t, file.syntax_error_count, 0)
+	if !ok || file.syntax_error_count != 0 {
+		return
+	}
+
+	decl := file.decls[0].derived_stmt.(^ast.Value_Decl)
+	tmpl := decl.values[0].derived_expr.(^ast.Asm_Template)
+	testing.expect_value(t, len(tmpl.instructions), 3)
+	for stmt, i in tmpl.instructions {
+		instr := stmt.derived_stmt.(^ast.Asm_Instruction)
+		testing.expectf(t, len(instr.operands) == 3, "instr %d expected 3 operands, got %d", i, len(instr.operands))
+		if len(instr.operands) == 3 {
+			_, is_bin := instr.operands[2].derived_expr.(^ast.Binary_Expr)
+			testing.expectf(t, is_bin, "instr %d operand 2 should be Binary_Expr", i)
+		}
+	}
+}
+
+@test
 test_parse_unroll :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
 	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()

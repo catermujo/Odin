@@ -4332,6 +4332,17 @@ parse_asm_register :: proc(p: ^Parser) -> ^ast.Asm_Register {
 	return reg
 }
 
+asm_operand_is_shiftable :: proc(operand: ^ast.Expr) -> bool {
+	if operand == nil {
+		return false
+	}
+	#partial switch _ in operand.derived_expr {
+	case ^ast.Asm_Register, ^ast.Ident:
+		return true
+	}
+	return false
+}
+
 parse_asm_operand :: proc(p: ^Parser, allow_memory_operand: bool) -> ^ast.Expr {
 	operand: ^ast.Expr
 
@@ -4522,6 +4533,20 @@ parse_asm_operand :: proc(p: ^Parser, allow_memory_operand: bool) -> ^ast.Expr {
 		ie.close = close.pos
 		operand = ie
 	}
+
+	if allow_memory_operand && asm_operand_is_shiftable(operand) {
+		#partial switch p.curr_tok.kind {
+		case .Mul, .Shl, .Shr:
+			op := advance_token(p)
+			amount := parse_asm_operand(p, false)
+			be := ast.new(ast.Binary_Expr, operand.pos, end_pos(p.prev_tok))
+			be.left  = operand
+			be.op    = op
+			be.right = amount
+			operand = be
+		}
+	}
+
 	return operand
 }
 
