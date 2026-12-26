@@ -1012,6 +1012,28 @@ gb_internal void cb_store_addr(cbProcedure *p, cbAddr addr, cbValue v) {
 	}
 }
 
+gb_internal void cb_zero_addr(cbProcedure *p, cbAddr addr) {
+	if (p->block_terminated) return;
+	switch (addr.kind) {
+	case cbAddr_Invalid:
+	case cbAddr_Empty:
+		return;
+	case cbAddr_LocalVars:
+		for (isize i = 0; i < addr.leaf_count; i++) {
+			cl_def_var(p->b, addr.local->vars[addr.leaf_start + i], cb_zero_cl_value(p, addr.local->flat.leaves[addr.leaf_start + i].cl_type));
+		}
+		return;
+	case cbAddr_Mem:
+		if (addr.type != nullptr && !cb_is_zero_sized(addr.type)) {
+			cb_emit_memset_zero(p, addr.ptr, type_size_of(addr.type), gb_max(1, type_align_of(addr.type)));
+		}
+		return;
+	default:
+		cb_store_addr(p, addr, cb_zero_value(p, addr.type));
+		return;
+	}
+}
+
 gb_internal ClValue cb_addr_to_ptr(cbProcedure *p, cbAddr addr) {
 	if (addr.kind == cbAddr_Mem) return addr.ptr;
 	if (addr.kind == cbAddr_LocalVars) {
@@ -1041,6 +1063,17 @@ gb_internal ClValue cb_coerce_int(cbProcedure *p, ClValue v, u32 src_cl, u32 dst
 		return is_signed ? cl_sextend(p->b, dst_cl, v) : cl_uextend(p->b, dst_cl, v);
 	}
 	return cl_ireduce(p->b, dst_cl, v);
+}
+
+gb_internal ClValue cb_value_to_i64(cbProcedure *p, cbValue v) {
+	ClValue sv = cb_as_scalar(p, v);
+	u32 scl = cl_value_type(p->b, sv);
+	if (scl == CL_VOID) scl = cb_scalar_cl_type(v.type);
+	if (scl == CL_VOID) return cl_iconst(p->b, CL_I64, 0);
+	if (v.type != nullptr && is_type_different_to_arch_endianness(core_type(v.type)) && cb_cl_type_size(scl) >= 2) {
+		sv = cl_bswap(p->b, sv);
+	}
+	return cb_coerce_int(p, sv, scl, CL_I64, cb_is_signed_type(v.type));
 }
 
 gb_internal ClValue cb_ensure_i1_bool(cbProcedure *p, ClValue v, Type *t) {

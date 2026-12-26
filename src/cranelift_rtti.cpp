@@ -182,7 +182,7 @@ gb_internal ClFuncId cb_get_equal_proc_id(cbGenerator *gen, Type *type) {
 			cbValue rv = cb_scalar_value(rp, t_cstring16);
 			result = cb_as_scalar(&p, cb_emit_binary_op(&p, Token_CmpEq, lv, rv, t_bool));
 		}
-	} else if (type->kind == Type_Basic && is_type_float(type)) {
+	} else if (type->kind == Type_Basic && (is_type_float(type) || is_type_complex(type) || is_type_quaternion(type))) {
 		cbValue lv = cb_load_from_ptr(&p, lhs, type);
 		cbValue rv = cb_load_from_ptr(&p, rhs, type);
 		result = cb_as_scalar(&p, cb_emit_binary_op(&p, Token_CmpEq, lv, rv, t_bool));
@@ -219,7 +219,22 @@ gb_internal ClFuncId cb_get_equal_proc_id(cbGenerator *gen, Type *type) {
 		p.block_terminated = true;
 		cb_start_block(&p, fail_blk);
 		result = cl_iconst(p.b, CL_I8, 0);
-	} else if (type->kind == Type_Array && !is_type_simple_compare(type)) {
+	} else if ((type->kind == Type_Array || type->kind == Type_EnumeratedArray || type->kind == Type_Matrix || type->kind == Type_SimdVector) && !is_type_simple_compare(type)) {
+		Type *elem = nullptr;
+		i64 count = 0;
+		if (type->kind == Type_Array) {
+			elem = type->Array.elem;
+			count = type->Array.count;
+		} else if (type->kind == Type_EnumeratedArray) {
+			elem = type->EnumeratedArray.elem;
+			count = type->EnumeratedArray.count;
+		} else if (type->kind == Type_Matrix) {
+			elem = base_array_type(type);
+			count = matrix_type_total_internal_elems(type);
+		} else {
+			elem = base_array_type(type);
+			count = type->SimdVector.count;
+		}
 		ClVar iv = cl_declare_var(p.b, CL_I64);
 		cl_def_var(p.b, iv, cl_iconst(p.b, CL_I64, 0));
 		ClBlock hdr = cl_block_new(p.b);
@@ -229,11 +244,11 @@ gb_internal ClFuncId cb_get_equal_proc_id(cbGenerator *gen, Type *type) {
 		cb_emit_jump(&p, hdr);
 		cb_start_block(&p, hdr);
 		ClValue i = cl_use_var(p.b, iv);
-		cb_emit_brif(&p, cl_icmp(p.b, CL_ICC_SLT, i, cl_iconst(p.b, CL_I64, type->Array.count)), body, eq_blk);
+		cb_emit_brif(&p, cl_icmp(p.b, CL_ICC_SLT, i, cl_iconst(p.b, CL_I64, count)), body, eq_blk);
 		cb_start_block(&p, body);
-		i64 esz = type_size_of(type->Array.elem);
+		i64 esz = type_size_of(elem);
 		ClValue off = cl_imul(p.b, i, cl_iconst(p.b, CL_I64, esz));
-		ClFuncId eeq_id = cb_get_equal_proc_id(gen, type->Array.elem);
+		ClFuncId eeq_id = cb_get_equal_proc_id(gen, elem);
 		ClFuncRef eeq_ref = cl_import_func(gen->mod, p.func, eeq_id);
 		ClValue eargs[2] = {cl_iadd(p.b, lhs, off), cl_iadd(p.b, rhs, off)};
 		ClValue ok = 0;
@@ -381,7 +396,114 @@ gb_internal ClFuncId cb_get_hasher_proc_id(cbGenerator *gen, Type *type) {
 
 	ClValue result = seed;
 	bool handled = false;
-	if (type->kind == Type_Basic && type->Basic.kind == Basic_string) {
+	if (type_size_of(type) == 0) {
+		result = seed;
+		handled = true;
+	} else if (is_type_simple_compare(type)) {
+		char const *hname = runtime_default_hasher_fixed_name(gen->info);
+		if (Entity *hp = cb_find_runtime_proc(gen, hname)) {
+			ClFuncRef fref = cb_import_proc(&p, hp);
+			ClValue args[3] = {key_ptr, seed, cl_iconst(p.b, CL_I64, type_size_of(type))};
+			cl_call(p.b, fref, args, 3, &result, 1);
+			handled = true;
+		}
+	} else if (type->kind == Type_Struct) {
+		type_set_offsets(type);
+		ClValue cur_seed = seed;
+		for (isize i = 0; i < type->Struct.fields.count; i++) {
+			Entity *field = type->Struct.fields[i];
+			if (cb_is_zero_sized(field->type)) continue;
+			i64 offset = type->Struct.offsets[i];
+			ClFuncId fh_id = cb_get_hasher_proc_id(gen, field->type);
+			ClFuncRef fh_ref = cl_import_func(gen->mod, p.func, fh_id);
+			ClValue fptr = offset == 0 ? key_ptr : cl_iadd(p.b, key_ptr, cl_iconst(p.b, CL_I64, offset));
+			ClValue args[2] = {fptr, cur_seed};
+			cl_call(p.b, fh_ref, args, 2, &cur_seed, 1);
+		}
+		result = cur_seed;
+		handled = true;
+	} else if (type->kind == Type_Union) {
+		if (is_type_union_maybe_pointer(type)) {
+			ClFuncId vh_id = cb_get_hasher_proc_id(gen, type->Union.variants[0]);
+			ClFuncRef vh_ref = cl_import_func(gen->mod, p.func, vh_id);
+			ClValue args[2] = {key_ptr, seed};
+			cl_call(p.b, vh_ref, args, 2, &result, 1);
+		} else {
+			cbValue uval = {};
+			uval.kind = cbVal_Addr;
+			uval.type = type;
+			uval.addr = key_ptr;
+			ClValue tag = cb_emit_union_tag_load(&p, uval, type);
+			bool no_nil = (type->Union.kind == UnionType_no_nil);
+			for (isize i = 0; i < type->Union.variants.count; i++) {
+				Type *vt = type->Union.variants[i];
+				i64 vtag = no_nil ? cast(i64)i : cast(i64)(i + 1);
+				ClBlock match_blk = cl_block_new(p.b);
+				ClBlock next_blk = cl_block_new(p.b);
+				cb_emit_brif(&p, cl_icmp(p.b, CL_ICC_EQ, tag, cl_iconst(p.b, CL_I64, vtag)), match_blk, next_blk);
+				cb_start_block(&p, match_blk);
+				if (cb_is_zero_sized(vt)) {
+					cl_return(p.b, &seed, 1);
+				} else {
+					ClFuncId vh_id = cb_get_hasher_proc_id(gen, vt);
+					ClFuncRef vh_ref = cl_import_func(gen->mod, p.func, vh_id);
+					ClValue args[2] = {key_ptr, seed};
+					ClValue res = seed;
+					cl_call(p.b, vh_ref, args, 2, &res, 1);
+					cl_return(p.b, &res, 1);
+				}
+				p.block_terminated = true;
+				cb_start_block(&p, next_blk);
+			}
+			result = seed;
+		}
+		handled = true;
+	} else if (type->kind == Type_Array || type->kind == Type_EnumeratedArray || type->kind == Type_Matrix || type->kind == Type_SimdVector) {
+		Type *elem = nullptr;
+		i64 count = 0;
+		if (type->kind == Type_Array) {
+			elem = type->Array.elem;
+			count = type->Array.count;
+		} else if (type->kind == Type_EnumeratedArray) {
+			elem = type->EnumeratedArray.elem;
+			count = type->EnumeratedArray.count;
+		} else if (type->kind == Type_Matrix) {
+			elem = base_array_type(type);
+			count = matrix_type_total_internal_elems(type);
+		} else {
+			elem = base_array_type(type);
+			count = type->SimdVector.count;
+		}
+		i64 esz = type_size_of(elem);
+		if (count == 0 || esz == 0) {
+			result = seed;
+		} else {
+			ClVar sv = cl_declare_var(p.b, CL_I64);
+			ClVar iv = cl_declare_var(p.b, CL_I64);
+			cl_def_var(p.b, sv, seed);
+			cl_def_var(p.b, iv, cl_iconst(p.b, CL_I64, 0));
+			ClBlock hdr = cl_block_new(p.b);
+			ClBlock body = cl_block_new(p.b);
+			ClBlock done = cl_block_new(p.b);
+			cb_emit_jump(&p, hdr);
+			cb_start_block(&p, hdr);
+			ClValue i = cl_use_var(p.b, iv);
+			cb_emit_brif(&p, cl_icmp(p.b, CL_ICC_SLT, i, cl_iconst(p.b, CL_I64, count)), body, done);
+			cb_start_block(&p, body);
+			ClFuncId eh_id = cb_get_hasher_proc_id(gen, elem);
+			ClFuncRef eh_ref = cl_import_func(gen->mod, p.func, eh_id);
+			ClValue eptr = cl_iadd(p.b, key_ptr, cl_imul(p.b, i, cl_iconst(p.b, CL_I64, esz)));
+			ClValue args[2] = {eptr, cl_use_var(p.b, sv)};
+			ClValue next_seed = seed;
+			cl_call(p.b, eh_ref, args, 2, &next_seed, 1);
+			cl_def_var(p.b, sv, next_seed);
+			cl_def_var(p.b, iv, cl_iadd(p.b, i, cl_iconst(p.b, CL_I64, 1)));
+			cb_emit_jump(&p, hdr);
+			cb_start_block(&p, done);
+			result = cl_use_var(p.b, sv);
+		}
+		handled = true;
+	} else if (type->kind == Type_Basic && type->Basic.kind == Basic_string) {
 		if (Entity *hp = cb_find_runtime_proc(gen, "default_hasher_string")) {
 			ClFuncRef fref = cb_import_proc(&p, hp);
 			ClValue args[2] = {key_ptr, seed};
@@ -417,13 +539,28 @@ gb_internal ClFuncId cb_get_hasher_proc_id(cbGenerator *gen, Type *type) {
 			cl_call(p.b, fref, args, 2, &result, 1);
 			handled = true;
 		}
-	}
-	if (!handled && is_type_simple_compare(type)) {
-		char const *hname = runtime_default_hasher_fixed_name(gen->info);
-		if (Entity *hp = cb_find_runtime_proc(gen, hname)) {
+	} else if (type->kind == Type_Basic && is_type_complex(type)) {
+		if (Entity *hp = cb_find_runtime_proc(gen, "default_hasher_complex128")) {
+			Type *et = base_complex_elem_type(type);
+			i64 esz = type_size_of(et);
+			cbValue xv = cb_emit_convert(&p, cb_load_from_ptr(&p, key_ptr, et), t_f64);
+			cbValue yv = cb_emit_convert(&p, cb_load_from_ptr(&p, cl_iadd(p.b, key_ptr, cl_iconst(p.b, CL_I64, esz)), et), t_f64);
 			ClFuncRef fref = cb_import_proc(&p, hp);
-			ClValue args[3] = {key_ptr, seed, cl_iconst(p.b, CL_I64, type_size_of(type))};
+			ClValue args[3] = {cb_as_scalar(&p, xv), cb_as_scalar(&p, yv), seed};
 			cl_call(p.b, fref, args, 3, &result, 1);
+			handled = true;
+		}
+	} else if (type->kind == Type_Basic && is_type_quaternion(type)) {
+		if (Entity *hp = cb_find_runtime_proc(gen, "default_hasher_quaternion256")) {
+			Type *et = base_complex_elem_type(type);
+			i64 esz = type_size_of(et);
+			cbValue xv = cb_emit_convert(&p, cb_load_from_ptr(&p, key_ptr, et), t_f64);
+			cbValue yv = cb_emit_convert(&p, cb_load_from_ptr(&p, cl_iadd(p.b, key_ptr, cl_iconst(p.b, CL_I64, esz)), et), t_f64);
+			cbValue zv = cb_emit_convert(&p, cb_load_from_ptr(&p, cl_iadd(p.b, key_ptr, cl_iconst(p.b, CL_I64, esz * 2)), et), t_f64);
+			cbValue wv = cb_emit_convert(&p, cb_load_from_ptr(&p, cl_iadd(p.b, key_ptr, cl_iconst(p.b, CL_I64, esz * 3)), et), t_f64);
+			ClFuncRef fref = cb_import_proc(&p, hp);
+			ClValue args[5] = {cb_as_scalar(&p, xv), cb_as_scalar(&p, yv), cb_as_scalar(&p, zv), cb_as_scalar(&p, wv), seed};
+			cl_call(p.b, fref, args, 5, &result, 1);
 			handled = true;
 		}
 	}
