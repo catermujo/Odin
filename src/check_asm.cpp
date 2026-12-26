@@ -2930,8 +2930,10 @@ gb_internal bool check_mnemonic(AsmCtx *asm_ctx, CheckerContext *ctx, Entity *tm
 				i32 root_idx = asm_decl_resolve_root(ate->decls, view->total_index);
 				Entity *src_e = ate->decls[root_idx].entity;
 				i32 parent_w = check_asm_operand_bit_width(src_e->type);
+				AsmRegClass src_rc = check_asm_reg_class_from_type(src_e->type);
 				bool covers_parent = (view->view_bits == parent_w) ||
-				                     (view->view_bits == 32 && check_asm_reg_class_from_type(src_e->type) == AsmRegClass_Integer);
+				                     (view->view_bits == 32 && src_rc == AsmRegClass_Integer) ||
+				                     (build_context.metrics.arch == TargetArch_arm64 && (src_rc == AsmRegClass_Vector || src_rc == AsmRegClass_Float));
 				if (reads) {
 					asm_facts_add_read_param(facts, pe, narrow_hi2 ? 0x00FF : mask);
 				}

@@ -751,3 +751,20 @@ test_asm_arm64_neon_improvements :: proc(t: ^testing.T) {
 	asm_neon_ld1_st1_reg_list(&lsrc[0], &ldst[0])
 	for i in 0..<48 { testing.expect_value(t, ldst[i], lsrc[i]) }
 }
+
+// AArch64 non-lane writes to a 64-bit FP/SIMD view architecturally zero the upper 64 bits,
+// so the full 128-bit parent vector is defined.
+asm_neon_view_write_zero_extends :: asm(src: #simd[4]i16) -> (out: #simd[8]i16) [
+	rr: #simd[8]i16,
+	rr_lo: #simd[4]i16 = rr,
+] {
+	rev64 rr_lo, src
+	mov out, rr
+}
+
+@(test)
+test_asm_arm64_neon_view_write_zero_extends :: proc(t: ^testing.T) {
+	in4 := [4]i16{1, 2, 3, 4}
+	got := transmute([8]i16)asm_neon_view_write_zero_extends(transmute(#simd[4]i16)in4)
+	testing.expect_value(t, got, [8]i16{4, 3, 2, 1, 0, 0, 0, 0})
+}
