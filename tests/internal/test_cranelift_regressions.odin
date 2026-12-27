@@ -279,3 +279,57 @@ test_cranelift_fused_mul_add_scalar_and_simd :: proc(t: ^testing.T) {
 	)
 	testing.expect_value(t, d4, [4]f64{f64_want, 4, 8, 12})
 }
+
+@(test)
+test_cranelift_simd_unary_neg_and_bnot :: proc(t: ^testing.T) {
+	// Scalar f16 negation.
+	h_s: f16 = 3.5
+	testing.expect_value(t, -h_s, f16(-3.5))
+	testing.expect_value(t, transmute(u16)(-f16(0.0)), u16(0x8000))
+
+	// Native 128-bit vectors.
+	testing.expect_value(t, transmute([4]f32)(-#simd[4]f32{1, -2, 3.5, -0.25}), [4]f32{-1, 2, -3.5, 0.25})
+	testing.expect_value(t, transmute([8]f16)(-#simd[8]f16{1, -2, 3, -4, 5, -6, 7, -8}), [8]f16{-1, 2, -3, 4, -5, 6, -7, 8})
+	testing.expect_value(t, transmute([4]i32)(~#simd[4]i32{0, -1, 0x12345678, 0x0F0F0F0F}), [4]i32{-1, 0, ~i32(0x12345678), ~i32(0x0F0F0F0F)})
+
+	// Non-128-bit vectors (the miscompiled path).
+	testing.expect_value(
+		t,
+		transmute([8]f32)(-#simd[8]f32{1, 2, 3, 4, 5, 6, 7, 8}),
+		[8]f32{-1, -2, -3, -4, -5, -6, -7, -8},
+	)
+	testing.expect_value(
+		t,
+		transmute([4]f64)(-#simd[4]f64{1.25, -2.5, 3.75, -4.0}),
+		[4]f64{-1.25, 2.5, -3.75, 4.0},
+	)
+	testing.expect_value(
+		t,
+		transmute([4]f16)(-#simd[4]f16{1.0, -2.0, 3.5, -4.5}),
+		[4]f16{-1.0, 2.0, -3.5, 4.5},
+	)
+	testing.expect_value(
+		t,
+		transmute([8]i32)(-#simd[8]i32{1, 2, 3, 4, 5, 6, 7, 8}),
+		[8]i32{-1, -2, -3, -4, -5, -6, -7, -8},
+	)
+	testing.expect_value(
+		t,
+		transmute([4]i8)(-#simd[4]i8{1, -2, 127, -128}),
+		[4]i8{-1, 2, -127, -128},
+	)
+	testing.expect_value(
+		t,
+		transmute([8]i32)(~#simd[8]i32{0, 1, -1, 0x55AA, 0x1234, -42, 7, 99}),
+		[8]i32{-1, -2, 0, ~i32(0x55AA), ~i32(0x1234), 41, -8, -100},
+	)
+	{
+		a := #simd[32]u8{0 = 0x00, 1 = 0xFF, 15 = 0x55, 16 = 0xAA, 31 = 0x0F}
+		got := transmute([32]u8)(~a)
+		testing.expect_value(t, got[0], u8(0xFF))
+		testing.expect_value(t, got[1], u8(0x00))
+		testing.expect_value(t, got[15], u8(0xAA))
+		testing.expect_value(t, got[16], u8(0x55))
+		testing.expect_value(t, got[31], u8(0xF0))
+	}
+}

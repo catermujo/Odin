@@ -8722,7 +8722,37 @@ gb_internal cbValue cb_emit_expr_inner(cbProcedure *p, Ast *expr, Type *type_hin
 				}
 				return cb_emit_binary_op(p, Token_Sub, cb_zero_value(p, operand.type), operand, t);
 			}
+			if (operand.type && base_type(operand.type)->kind == Type_SimdVector) {
+				Type *vt = base_type(operand.type);
+				Type *et = vt->SimdVector.elem;
+				i64 lanes = vt->SimdVector.count;
+				u32 vcl = cb_scalar_cl_type(vt);
+				bool is_flt = cb_is_float_type(et);
+				bool is_f16 = is_flt && type_size_of(et) == 2;
+				if (vcl != CL_VOID) {
+					ClValue v = cb_as_scalar(p, operand);
+					if (is_f16) {
+						return cb_scalar_value(cl_bxor(p->b, v, cl_splat(p->b, CL_I16X8, cl_iconst(p->b, CL_I16, cast(i64)0x8000))), t);
+					}
+					return cb_scalar_value(is_flt ? cl_fneg(p->b, v) : cl_ineg(p->b, v), t);
+				}
+				i64 esz = gb_max(1, type_size_of(et));
+				u32 ecl = cb_scalar_cl_type(et);
+				ClValue sptr = cb_value_to_ptr(p, operand);
+				ClValue dptr = cb_alloc_temp_ptr(p, gb_max(1, type_size_of(t)), gb_max(1, type_align_of(t)));
+				ClValue sign_f16 = is_f16 ? cl_iconst(p->b, CL_I16, cast(i64)0x8000) : 0;
+				for (i64 i = 0; i < lanes; i++) {
+					i32 off = cast(i32)(i * esz);
+					ClValue la = cl_load(p->b, ecl, sptr, off, CL_MEM_NORMAL);
+					ClValue lr = is_f16 ? cl_bxor(p->b, la, sign_f16) : (is_flt ? cl_fneg(p->b, la) : cl_ineg(p->b, la));
+					cl_store(p->b, lr, dptr, off, CL_MEM_NORMAL);
+				}
+				return cb_load_from_ptr(p, dptr, t);
+			}
 			ClValue v = cb_as_scalar(p, operand);
+			if (operand.type && cb_is_float_type(operand.type) && type_size_of(operand.type) == 2) {
+				return cb_scalar_value(cl_bxor(p->b, v, cl_iconst(p->b, CL_I16, cast(i64)0x8000)), t);
+			}
 			u32 vcl = cl_value_type(p->b, v);
 			bool is_flt = (vcl == CL_F32 || vcl == CL_F64 || vcl == CL_F32X4 || vcl == CL_F64X2);
 			return cb_scalar_value(is_flt ? cl_fneg(p->b, v) : cl_ineg(p->b, v), t);
@@ -8786,6 +8816,21 @@ gb_internal cbValue cb_emit_expr_inner(cbProcedure *p, Ast *expr, Type *type_hin
 					cb_store_to_ptr(p, k == 0 ? dptr : cl_iadd(p->b, dptr, cl_iconst(p->b, CL_I64, k * esz)), cb_scalar_value(cl_bnot(p->b, cb_as_scalar(p, ev)), et), et);
 				}
 				return cbValue{cbVal_Addr, t, {dptr}};
+			}
+			if (operand.type && base_type(operand.type)->kind == Type_SimdVector && cb_scalar_cl_type(operand.type) == CL_VOID) {
+				Type *vt = base_type(operand.type);
+				Type *et = vt->SimdVector.elem;
+				i64 lanes = vt->SimdVector.count;
+				i64 esz = gb_max(1, type_size_of(et));
+				u32 ecl = cb_scalar_cl_type(et);
+				ClValue sptr = cb_value_to_ptr(p, operand);
+				ClValue dptr = cb_alloc_temp_ptr(p, gb_max(1, type_size_of(t)), gb_max(1, type_align_of(t)));
+				for (i64 i = 0; i < lanes; i++) {
+					i32 off = cast(i32)(i * esz);
+					ClValue la = cl_load(p->b, ecl, sptr, off, CL_MEM_NORMAL);
+					cl_store(p->b, cl_bnot(p->b, la), dptr, off, CL_MEM_NORMAL);
+				}
+				return cb_load_from_ptr(p, dptr, t);
 			}
 			return cb_scalar_value(cl_bnot(p->b, cb_as_scalar(p, operand)), t);
 		}
