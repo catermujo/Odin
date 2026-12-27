@@ -467,7 +467,11 @@ Segment or zero if it is orphaned.
 `heap` points to the `Heap` which owns this Segment or is nil if is orphaned.
 
 `remote_operations` tracks remote frees that may still access `heap` while its
-owning thread exits.
+owning thread exits or `segment` metadata while it is being released.
+
+`slab_remote_free_pushes`, `orphan_target_pushes`, and `merged_remote_frees`
+reconcile remote frees pushed directly to slab lists while the Segment is
+orphaned so a fully freed orphan is reclaimed without waiting for adoption.
 
 `size` is the exact size of the Segment allocation, used when returning the
 memory to the operating system.
@@ -477,14 +481,17 @@ memory to the operating system.
 lists, whether on a thread's heap or in the orphanage.
 
 NOTE: `next_segment` is accessed with atomics only when engaging with the
-orphanage, as that is the only time it should change in a parallel situation.
-For all other cases, the thread which owns the Segment is the only one to read
-this field.
+empty orphanage, as that is the only time it changes without holding a lock.
+For all other cases, the thread which owns the Segment or holds
+`heap_orphanage.in_use_lock` is the only one to read or write these links.
 
 
 `may_return` is a flag that is set to true after all Slabs have been used
-at least once, used as a heuristic to prevent the allocator from freeing the
-Segment too early to improve performance.
+at least once (or after adoption), used as a heuristic to prevent the allocator
+from freeing a freshly allocated Segment too early to improve performance.
+
+`in_orphanage` tracks whether this Segment is currently linked in
+`heap_orphanage.in_use_head` (protected by `heap_orphanage.in_use_lock`).
 
 
 `slab_size_class` is the size class of each and every Slab, used for tracking
@@ -509,12 +516,16 @@ Heap_Segment :: struct {
 	owner: int,  // atomic
 	heap: ^Heap, // atomic
 	remote_operations: int, // atomic
+	slab_remote_free_pushes: u64, // atomic
+	orphan_target_pushes: u64, // atomic
+	merged_remote_frees: u64,
 	size: int,
 
 	prev_segment: ^Heap_Segment,
 	next_segment: ^Heap_Segment,
 
 	may_return: bool,
+	in_orphanage: bool,
 
 	slab_size_class: Heap_Slab_Class,
 	slab_shift: uint,
@@ -1033,11 +1044,14 @@ heap_take_free_list :: proc "contextless" (list: ^Tagged_Pointer) -> ^uintptr {
 
 // If `list` is open, `ptr` will be pushed onto it. Otherwise, `ptr` will be
 // pushed to the remote free list that is on the heap that owns `segment`.
+// Returns true when this push completed the final remote free of an orphaned
+// segment and unlinked it for reclamation by the caller.
 @(private="file", no_sanitize_address)
-push_onto_remote_free_list :: proc "contextless" (segment: ^Heap_Segment, list: ^Tagged_Pointer, ptr: rawptr) {
+push_onto_remote_free_list :: proc "contextless" (segment: ^Heap_Segment, list: ^Tagged_Pointer, ptr: rawptr) -> (reclaim_segment: bool) {
 	// The owner may merge `ptr` and release `segment` as soon as `ptr` is
-	// published. `heap_free_segment` waits for this count to reach zero, so
-	// the decrement below never touches released memory.
+	// published. `heap_free_segment` and `heap_reclaim_orphaned_segment` wait
+	// for this count to reach zero, so neither the counter updates below nor
+	// the decrement on return can touch released memory.
 	//
 	// Sequential consistency pairs this increment and the `segment.heap` load
 	// with the store and load in `heap_local_cleanup`. Either the exiting
@@ -1052,7 +1066,7 @@ push_onto_remote_free_list :: proc "contextless" (segment: ^Heap_Segment, list: 
 			target_heap := intrinsics.atomic_load_explicit(&segment.heap, .Seq_Cst)
 			if target_heap != nil {
 				atomic_pop_push_pointer(&target_heap.remote_free_list, ptr, cast(^uintptr)ptr)
-				return
+				return false
 			}
 			old_head = transmute(Tagged_Pointer)intrinsics.atomic_load_explicit(cast(^u64)list, .Acquire)
 			continue
@@ -1071,20 +1085,36 @@ push_onto_remote_free_list :: proc "contextless" (segment: ^Heap_Segment, list: 
 
 		old_head_, swapped := intrinsics.atomic_compare_exchange_weak_explicit(cast(^u64)list, transmute(u64)old_head, transmute(u64)new_head, .Acq_Rel, .Relaxed)
 		if swapped {
-			return
+			// Sequential consistency pairs this increment and target load with
+			// the target store and push load in `heap_orphan_segment`.
+			pushes := intrinsics.atomic_add_explicit(&segment.slab_remote_free_pushes, 1, .Seq_Cst) + 1
+			target := intrinsics.atomic_load_explicit(&segment.orphan_target_pushes, .Seq_Cst)
+			if target != 0 && pushes == target {
+				heap_orphanage_lock(&heap_orphanage.in_use_lock)
+				if segment.in_orphanage &&
+				   segment.orphan_target_pushes != 0 &&
+				   intrinsics.atomic_load_explicit(&segment.slab_remote_free_pushes, .Acquire) == segment.orphan_target_pushes {
+					_unlink_in_use_orphan_locked(segment)
+					reclaim_segment = true
+				}
+				intrinsics.atomic_store_explicit(&heap_orphanage.in_use_lock, 0, .Release)
+			}
+			return reclaim_segment
 		}
 		old_head = transmute(Tagged_Pointer)old_head_
 	}
 }
 
 @(private="file", no_sanitize_address)
-merge_slab_remote_free_list :: proc "contextless" (segment: ^Heap_Segment, slab: ^Heap_Slab) {
+merge_slab_remote_free_list :: proc "contextless" (segment: ^Heap_Segment, slab: ^Heap_Slab) -> (merged: u64) {
 	assert_contextless(slab.bin_size > 0, "The heap allocator tried to merge the remote frees of a slab which is not in use.")
 	for ptr := heap_take_free_list(&slab.remote_free_list); ptr != nil; /**/ {
 		next := ptr^
 		heap_free_bin(segment, slab, ptr)
+		merged += 1
 		ptr = cast(^uintptr)next
 	}
+	return
 }
 
 /*
@@ -1123,6 +1153,11 @@ heap_free_segment :: proc "contextless" (segment: ^Heap_Segment) {
 	}
 
 	heap_remove_segment(segment)
+
+	segment.merged_remote_frees = 0
+	intrinsics.atomic_store_explicit(&segment.slab_remote_free_pushes, 0, .Relaxed)
+	intrinsics.atomic_store_explicit(&segment.orphan_target_pushes, 0, .Relaxed)
+	segment.in_orphanage = false
 
 	// Huge allocations are simply given back to the operating system when done.
 	// The other segments will be placed into the orphanage if there is room.
@@ -1172,7 +1207,8 @@ heap_free_bin :: proc "contextless" (segment: ^Heap_Segment, slab: ^Heap_Slab, p
 		// The slab has free bins again, which means we can place it back
 		// into its appropriate ranked list.
 		heap_add_ranked_slab(slab)
-	} else if slab.free_bins == slab.max_bins && slab.used_bins == slab.max_bins {
+	}
+	if slab.free_bins == slab.max_bins && (slab.used_bins == slab.max_bins || slab.prev_slab != nil || slab.next_slab != nil) {
 		heap_free_slab(segment, slab)
 	}
 }
@@ -1241,6 +1277,59 @@ heap_orphan_empty_segment :: proc "contextless" (segment: ^Heap_Segment) -> (acc
 	return
 }
 
+@(private="file", no_sanitize_address)
+_unlink_in_use_orphan_locked :: proc "contextless" (segment: ^Heap_Segment) {
+	assert_contextless(segment.in_orphanage, "The heap allocator tried to unlink an orphaned segment that is not in the orphanage.")
+	if segment == heap_orphanage.in_use_head {
+		heap_orphanage.in_use_head = segment.next_segment
+	}
+	if segment.prev_segment != nil {
+		segment.prev_segment.next_segment = segment.next_segment
+	}
+	if segment.next_segment != nil {
+		segment.next_segment.prev_segment = segment.prev_segment
+	}
+	segment.prev_segment = nil
+	segment.next_segment = nil
+	segment.in_orphanage = false
+	intrinsics.atomic_store_explicit(&segment.orphan_target_pushes, 0, .Seq_Cst)
+}
+
+@(private="file", no_sanitize_address)
+heap_reclaim_orphaned_segment :: proc "contextless" (segment: ^Heap_Segment) {
+	// Wait for any remote free that already published its bin to finish
+	// touching segment metadata before resetting or unmapping the segment.
+	for intrinsics.atomic_load_explicit(&segment.remote_operations, .Acquire) != 0 {
+		intrinsics.cpu_relax()
+	}
+
+	segment.prev_segment = nil
+	segment.next_segment = nil
+	segment.may_return = true
+	segment.free_slabs = len(segment.slabs)
+	segment.merged_remote_frees = 0
+	intrinsics.atomic_store_explicit(&segment.slab_remote_free_pushes, 0, .Relaxed)
+	intrinsics.atomic_store_explicit(&segment.orphan_target_pushes, 0, .Relaxed)
+	segment.in_orphanage = false
+
+	for &slab in segment.slabs {
+		slab.prev_slab = nil
+		slab.next_slab = nil
+		if slab.bin_size > 0 {
+			// Drain remote frees and mark the slab free while preserving
+			// `used_bins > 0` so `heap_make_slab` zeroes it before reuse.
+			_ = heap_take_free_list(&slab.remote_free_list)
+			slab.bin_size = 0
+			slab.free_list = nil
+			sanitizer.address_poison_rawptr(rawptr(slab.data), slab.capacity)
+		}
+	}
+
+	if segment.slab_size_class == .Huge || !heap_orphan_empty_segment(segment) {
+		free_virtual_memory(segment, segment.size)
+	}
+}
+
 /*
 Push a non-empty Segment into the global orphanage.
 */
@@ -1248,21 +1337,39 @@ Push a non-empty Segment into the global orphanage.
 heap_orphan_segment :: proc "contextless" (segment: ^Heap_Segment) {
 	intrinsics.atomic_store_explicit(&segment.owner, 0, .Release)
 	intrinsics.atomic_store_explicit(&segment.heap, nil, .Release)
-	old_head := transmute(Tagged_Pointer)intrinsics.atomic_load_explicit(cast(^u64)&heap_orphanage.in_use, .Relaxed)
-	for {
-		// Set the next pointer in the list to the current head.
-		intrinsics.atomic_store_explicit(&segment.next_segment, cast(^Heap_Segment)uintptr(old_head.pointer), .Release)
 
-		new_head := Tagged_Pointer{
-			pointer = i64(uintptr(segment)),
-			version = old_head.version + 1,
+	live: u64
+	for &slab in segment.slabs {
+		if slab.bin_size > 0 {
+			live += u64(slab.max_bins - slab.free_bins)
 		}
+	}
+	if live == 0 {
+		heap_reclaim_orphaned_segment(segment)
+		return
+	}
 
-		old_head_, swapped := intrinsics.atomic_compare_exchange_weak_explicit(cast(^u64)&heap_orphanage.in_use, transmute(u64)old_head, transmute(u64)new_head, .Acq_Rel, .Relaxed)
-		if swapped {
-			break
-		}
-		old_head = transmute(Tagged_Pointer)old_head_
+	target := segment.merged_remote_frees + live
+	reclaim_now := false
+
+	heap_orphanage_lock(&heap_orphanage.in_use_lock)
+	segment.prev_segment = nil
+	segment.next_segment = heap_orphanage.in_use_head
+	if heap_orphanage.in_use_head != nil {
+		heap_orphanage.in_use_head.prev_segment = segment
+	}
+	heap_orphanage.in_use_head = segment
+	segment.in_orphanage = true
+	intrinsics.atomic_store_explicit(&segment.orphan_target_pushes, target, .Seq_Cst)
+
+	if intrinsics.atomic_load_explicit(&segment.slab_remote_free_pushes, .Seq_Cst) == target {
+		_unlink_in_use_orphan_locked(segment)
+		reclaim_now = true
+	}
+	intrinsics.atomic_store_explicit(&heap_orphanage.in_use_lock, 0, .Release)
+
+	if reclaim_now {
+		heap_reclaim_orphaned_segment(segment)
 	}
 }
 
@@ -1320,69 +1427,59 @@ If the first one available happens to be an in-use segment, the request for
 @(require_results, no_sanitize_address)
 heap_adopt_orphan :: proc "contextless" (bin_size: int, class: Heap_Slab_Class) -> (segment: ^Heap_Segment) {
 	// First try to get an in-use segment.
-	{
+	for {
 		{
-			heap_orphanage_lock(&heap_orphanage.in_use_pop_lock)
-			defer intrinsics.atomic_store_explicit(&heap_orphanage.in_use_pop_lock, 0, .Release)
-			old_head := transmute(Tagged_Pointer)intrinsics.atomic_load_explicit(cast(^u64)&heap_orphanage.in_use, .Relaxed)
-			for {
-				segment = cast(^Heap_Segment)uintptr(old_head.pointer)
-				if segment == nil {
-					break
-				}
-
-				next := intrinsics.atomic_load_explicit(&segment.next_segment, .Acquire)
-				new_head := Tagged_Pointer{
-					pointer = i64(uintptr(next)),
-					version = old_head.version + 1,
-				}
-
-				old_head_, swapped := intrinsics.atomic_compare_exchange_weak_explicit(cast(^u64)&heap_orphanage.in_use, transmute(u64)old_head, transmute(u64)new_head, .Acq_Rel, .Relaxed)
-				if swapped {
-					intrinsics.atomic_store_explicit(&segment.next_segment, nil, .Release)
-					break
-				}
-				old_head = transmute(Tagged_Pointer)old_head_
+			heap_orphanage_lock(&heap_orphanage.in_use_lock)
+			segment = heap_orphanage.in_use_head
+			if segment != nil {
+				_unlink_in_use_orphan_locked(segment)
 			}
+			intrinsics.atomic_store_explicit(&heap_orphanage.in_use_lock, 0, .Release)
 		}
-		if segment != nil {
-			heap_add_segment(segment)
+		if segment == nil {
+			break
+		}
 
-			// Get the free slab list in advance.
-			free_slabs_list := &local_heap.free_slabs[segment.slab_size_class]
+		heap_add_segment(segment)
 
-			// Block the segment from being freed while we iterate over it.
-			segment.may_return = false
+		// Get the free slab list in advance.
+		free_slabs_list := &local_heap.free_slabs[segment.slab_size_class]
 
-			// Add the slabs in reverse order to improve cache locality.
-			for i in 1..=len(segment.slabs) {
-				slab := &segment.slabs[len(segment.slabs)-i]
-				assert_contextless(slab.bin_size == 0 || !is_free_list_closed(transmute(Tagged_Pointer)intrinsics.atomic_load_explicit(cast(^u64)&slab.remote_free_list, .Acquire)),
-					"The heap allocator found a closed free list on a slab that was just adopted.")
-				if slab.bin_size == 0 {
-					_push_slab(free_slabs_list, slab)
-				} else {
-					close_free_list(&slab.remote_free_list)
-					if slab.free_bins > 0 {
-						heap_add_ranked_slab(slab)
-					}
-					// This segment may have remote frees from the time when it
-					// was orphaned.
-					merge_slab_remote_free_list(segment, slab)
+		// Block the segment from being freed while we iterate over it.
+		segment.may_return = false
+
+		// Add the slabs in reverse order to improve cache locality.
+		for i in 1..=len(segment.slabs) {
+			slab := &segment.slabs[len(segment.slabs)-i]
+			assert_contextless(slab.bin_size == 0 || !is_free_list_closed(transmute(Tagged_Pointer)intrinsics.atomic_load_explicit(cast(^u64)&slab.remote_free_list, .Acquire)),
+				"The heap allocator found a closed free list on a slab that was just adopted.")
+			if slab.bin_size == 0 {
+				_push_slab(free_slabs_list, slab)
+			} else {
+				close_free_list(&slab.remote_free_list)
+				if slab.free_bins > 0 {
+					heap_add_ranked_slab(slab)
 				}
-			}
-
-			segment.may_return = segment.free_slabs == len(segment.slabs)
-			if segment.slab_size_class == .Huge {
-				if segment.may_return {
-					heap_free_segment(segment)
-					segment = nil
-				} else {
-					// Huge slabs have request-specific capacities and must be returned on their final free.
-					segment.may_return = true
+				// This segment may have remote frees from the time when it
+				// was orphaned.
+				segment.merged_remote_frees += merge_slab_remote_free_list(segment, slab)
+				if slab.bin_size > 0 && slab.free_bins == slab.max_bins {
+					heap_free_slab(segment, slab)
 				}
 			}
 		}
+
+		// Adopted segments must always be eligible to return once empty so
+		// partially used orphans do not stay pinned on the adopting thread.
+		segment.may_return = true
+		if segment.free_slabs == len(segment.slabs) {
+			if segment.slab_size_class == .Huge || segment.slab_size_class != class {
+				heap_free_segment(segment)
+				segment = nil
+				continue
+			}
+		}
+		break
 	}
 	// Next try to get an empty segment if that failed.
 	if segment == nil && class != .Huge {
@@ -1502,21 +1599,21 @@ when VIRTUAL_MEMORY_SUPPORTED {
 
 /*
 This is the global heap orphanage where Segments which are no longer in use by
-a specific heap are pushed to. Pushes use tagged CAS; consumers serialize removal
-so an adopted segment cannot be unmapped while another consumer reads its link.
+a specific heap are placed.
 
-`in_use` contains Segments that are either partially or fully allocated
-and have been orphaned by their owning heaps.
+`in_use_head` is a doubly-linked list (protected by `in_use_lock`) of Segments
+that still have live allocations after their owning heap exited. When the final
+remote free of a Segment arrives while it is in this list, it is unlinked and
+reclaimed directly.
 
 `empty` contains Segments that have been entirely freed, kept on hand for quick
-adoption by threads needing memory. It is doubly-tagged in that it supports an
-embedded count to prevent acquiring too much unused memory from the operating
-system.
+adoption by threads needing memory. Pushes use tagged CAS with an embedded count
+to bound cached segments, and consumers serialize removal via `empty_pop_lock`.
 */
 heap_orphanage: struct {
-	in_use: Tagged_Pointer,
-	empty:  Tagged_Pointer,
-	in_use_pop_lock, empty_pop_lock: u32,
+	in_use_head: ^Heap_Segment,
+	empty:       Tagged_Pointer,
+	in_use_lock, empty_pop_lock: u32,
 }
 
 // This is the Heap for the current thread.
@@ -1582,7 +1679,9 @@ heap_free :: proc "contextless" (ptr: rawptr) {
 	if intrinsics.atomic_load_explicit(&segment.owner, .Acquire) == get_current_thread_id() {
 		heap_free_bin(segment, slab, ptr)
 	} else {
-		push_onto_remote_free_list(segment, &slab.remote_free_list, ptr)
+		if push_onto_remote_free_list(segment, &slab.remote_free_list, ptr) {
+			heap_reclaim_orphaned_segment(segment)
+		}
 	}
 }
 
