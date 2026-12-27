@@ -61,14 +61,6 @@ bad_when_out :: asm(x: u64, $F: bool) -> (r: u64) {
 	}
 }
 
-// Compound `$`-param expression passed to macro immediate operand
-imm_leaf :: asm(x: u64, $K: u64) -> (r: u64) {
-	add r, x, K
-}
-bad_compound_imm :: asm(x: u64, $M: u64) -> (r: u64) {
-	r = imm_leaf(x, M + 1)
-}
-
 // Pin mismatches on macro parameter
 pinned_in :: asm(a: u64) -> (r: u64) [a = %x9] {
 	mov r, a
@@ -87,6 +79,5 @@ main :: proc() {
 	_ = bad_tied_call(1)
 	_ = bad_when(1)
 	_ = bad_when_out(1, true)
-	_ = bad_compound_imm(1, 2)
 	_ = bad_pin_non_reg(1)
 }

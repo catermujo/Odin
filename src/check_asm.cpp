@@ -97,6 +97,45 @@ gb_internal void check_asm_redeclaration_error(Token name, Entity *found) {
 	      LIT(name.string), token_pos_to_string(found->token.pos));
 }
 
+gb_internal bool asm_expr_is_poly_const(Ast *expr, bool *out_has_poly=nullptr) {
+	if (expr == nullptr) {
+		return false;
+	}
+	if (expr->tav.mode == Addressing_Constant) {
+		return true;
+	}
+	switch (expr->kind) {
+	case Ast_ParenExpr:
+		return asm_expr_is_poly_const(expr->ParenExpr.expr, out_has_poly);
+	case Ast_BasicLit:
+		return true;
+	case Ast_Ident: {
+		Entity *e = entity_of_node(expr);
+		if (e == nullptr) {
+			return false;
+		}
+		if (e->kind == Entity_Constant) {
+			return true;
+		}
+		if (e->kind == Entity_Variable && (e->flags & EntityFlag_PolyConst) != 0) {
+			if (out_has_poly != nullptr) {
+				*out_has_poly = true;
+			}
+			return true;
+		}
+		return false;
+	}
+	case Ast_UnaryExpr:
+		return asm_expr_is_poly_const(expr->UnaryExpr.expr, out_has_poly);
+	case Ast_BinaryExpr:
+		return asm_expr_is_poly_const(expr->BinaryExpr.left, out_has_poly) &&
+		       asm_expr_is_poly_const(expr->BinaryExpr.right, out_has_poly);
+	case Ast_SelectorExpr:
+		return expr->tav.mode == Addressing_Constant;
+	}
+	return false;
+}
+
 gb_internal AsmOperandKind determine_asm_operand_kind(Operand const *operand) {
 	if (operand->mode == Addressing_Constant) {
 		return AsmOperand_Immediate;
@@ -139,7 +178,24 @@ gb_internal AsmOperandKind determine_asm_operand_kind(Operand const *operand) {
 		return AsmOperand_Lane;
 	case_end;
 
+	case_ast_node(ue, UnaryExpr, expr);
+		if (asm_expr_is_poly_const(expr)) {
+			return AsmOperand_Immediate;
+		}
+		return AsmOperand_Invalid;
+	case_end;
+
+	case_ast_node(pe, ParenExpr, expr);
+		if (asm_expr_is_poly_const(expr)) {
+			return AsmOperand_Immediate;
+		}
+		return AsmOperand_Invalid;
+	case_end;
+
 	case_ast_node(be, BinaryExpr, expr);
+		if (asm_expr_is_poly_const(expr)) {
+			return AsmOperand_Immediate;
+		}
 		return AsmOperand_RegisterShift;
 	case_end;
 
@@ -1202,16 +1258,20 @@ gb_internal Ast *asm_rewrite_poly_type_ast(Ast *node) {
 		}
 		return node;
 	case Ast_PointerType:
+		node->tav = {};
 		node->PointerType.type = asm_rewrite_poly_type_ast(node->PointerType.type);
 		return node;
 	case Ast_MultiPointerType:
+		node->tav = {};
 		node->MultiPointerType.type = asm_rewrite_poly_type_ast(node->MultiPointerType.type);
 		return node;
 	case Ast_ArrayType:
+		node->tav = {};
 		node->ArrayType.count = asm_rewrite_poly_type_ast(node->ArrayType.count);
 		node->ArrayType.elem  = asm_rewrite_poly_type_ast(node->ArrayType.elem);
 		return node;
 	case Ast_ParenExpr:
+		node->tav = {};
 		node->ParenExpr.expr = asm_rewrite_poly_type_ast(node->ParenExpr.expr);
 		return node;
 	}
@@ -3570,6 +3630,10 @@ gb_internal AsmTermCategory check_asm_mem_term_category(Operand *o, Array<AsmTem
 			return AsmTermCategory_Register;
 		}
 	}
+	bool has_poly = false;
+	if (asm_expr_is_poly_const(o->expr, &has_poly) && has_poly) {
+		return AsmTermCategory_Immediate;
+	}
 	return AsmTermCategory_Other;
 }
 
@@ -3732,6 +3796,15 @@ gb_internal void check_asm_mem_displacement(Operand *disp, bool has_register, Ar
 			return;
 		}
 	}
+	bool has_poly = false;
+	if (asm_expr_is_poly_const(expr, &has_poly) && has_poly) {
+		if (!is_type_integer(disp->type)) {
+			gbString t = type_to_string(disp->type);
+			error(expr, "A displacement immediate expression must be an integer, got %s", t);
+			gb_string_free(t);
+		}
+		return;
+	}
 
 	gbString s = expr_to_string(expr);
 	error(expr, "A displacement must be a constant integer or immediate, got %s", s);
@@ -3752,15 +3825,27 @@ gb_internal void check_asm_instruction_operand(AsmCtx *asm_ctx, CheckerContext *
 
 	switch (expr->kind) {
 	case_ast_node(ue, UnaryExpr, expr);
+		Scope *prev_scope = ctx->scope;
+		ctx->scope = param_scope;
 		check_expr(ctx, operand, expr);
-		if (operand->mode != Addressing_Constant) {
+		ctx->scope = prev_scope;
+		bool has_poly = false;
+		if (operand->mode != Addressing_Constant &&
+		    !(asm_expr_is_poly_const(expr, &has_poly) && has_poly)) {
 			error(expr, "Asm operands within unary operands (+ - ~) can only compile time constants");
 		}
 		return;
 	case_end;
 	case_ast_node(pe, ParenExpr, expr);
+		Scope *prev_scope = ctx->scope;
+		ctx->scope = param_scope;
 		check_expr(ctx, operand, expr);
+		ctx->scope = prev_scope;
+		bool has_poly = false;
 		if (operand->mode != Addressing_Constant) {
+			if (asm_expr_is_poly_const(expr, &has_poly) && has_poly) {
+				return;
+			}
 			error(expr, "Asm operands within parentheses must be compile time constants");
 			return;
 		}
@@ -4270,6 +4355,19 @@ gb_internal void check_asm_instruction_operand(AsmCtx *asm_ctx, CheckerContext *
 	case_end;
 
 	case_ast_node(be, BinaryExpr, expr);
+		{
+			Scope *prev_scope = ctx->scope;
+			ctx->scope = param_scope;
+			Operand poly_op = {};
+			check_expr(ctx, &poly_op, expr);
+			ctx->scope = prev_scope;
+			bool has_poly = false;
+			if (poly_op.mode != Addressing_Invalid &&
+			    (poly_op.mode == Addressing_Constant || (asm_expr_is_poly_const(expr, &has_poly) && has_poly))) {
+				*operand = poly_op;
+				return;
+			}
+		}
 		switch (be->op.kind) {
 		case Token_Shl:
 		case Token_Shr:
@@ -5814,14 +5912,8 @@ gb_internal void asm_expand_macro_call(
 				b.const_val = op.value;
 				array_add(&bindings, b);
 			} else if (asm_expr_only_uses_const_or_poly(sub_arg, state->caller_ate->decls)) {
-				Ast *unwrapped_arg = unparen_expr(sub_arg);
-				if (unwrapped_arg == nullptr || unwrapped_arg->kind != Ast_Ident) {
-					error(raw_arg, "Asm macro '%.*s' immediate argument '%.*s' cannot be a compound expression involving '$' parameters; pass a constant expression or a bare '$' parameter",
-					      LIT(macro->token.string), LIT(pi.name));
-					state->ok = false;
-					continue;
-				}
-				if (!are_types_identical(core_type(pi.type), core_type(op.type))) {
+				if (!asm_macro_types_compatible(pi.type, op.type) &&
+				    !(is_type_integer(pi.type) && is_type_integer(op.type) && core_type(pi.type) == core_type(op.type))) {
 					gbString ws = type_to_string(pi.type);
 					gbString gs = type_to_string(op.type);
 					error(raw_arg, "Asm macro '%.*s' immediate parameter '%.*s' expects type '%s', got '%s'",
@@ -5831,10 +5923,17 @@ gb_internal void asm_expand_macro_call(
 					state->ok = false;
 					continue;
 				}
+				Ast *bound_ast = sub_arg;
+				if (bound_ast != nullptr && bound_ast->kind == Ast_ParenExpr) {
+					Ast *inner = unparen_expr(bound_ast);
+					if (inner != nullptr && inner->kind == Ast_Ident) {
+						bound_ast = inner;
+					}
+				}
 				AsmMacroBinding b = {};
 				b.name = pi.name;
-				b.ast = unwrapped_arg;
-				b.entity = entity_of_node(unwrapped_arg);
+				b.ast = bound_ast;
+				b.entity = (bound_ast != nullptr && bound_ast->kind == Ast_Ident) ? entity_of_node(bound_ast) : nullptr;
 				b.type = pi.type;
 				b.is_imm = true;
 				array_add(&bindings, b);
@@ -6935,8 +7034,11 @@ gb_internal void asm_when_state_destroy(AsmWhenPathState *state) {
 	array_free(&state->bounds);
 }
 
-gb_internal void asm_enumerate_when_paths_impl(Slice<Ast *> const &list, isize idx, Array<Ast *> *cur_path, Array<Slice<Ast *>> *out_paths, isize max_paths, AsmWhenPathState const *state) {
+gb_internal void asm_enumerate_when_paths_impl(Slice<Ast *> const &list, isize idx, Array<Ast *> *cur_path, Array<Slice<Ast *>> *out_paths, isize max_paths, AsmWhenPathState const *state, bool *out_truncated) {
 	if (out_paths->count >= max_paths) {
+		if (out_truncated != nullptr) {
+			*out_truncated = true;
+		}
 		return;
 	}
 	for (isize i = idx; i < list.count; i++) {
@@ -6954,7 +7056,7 @@ gb_internal void asm_enumerate_when_paths_impl(Slice<Ast *> const &list, isize i
 				auto merged = array_make<Ast *>(heap_allocator());
 				for (Ast *s : ws->body->BlockStmt.stmts) array_add(&merged, s);
 				for (isize j = i + 1; j < list.count; j++) array_add(&merged, list[j]);
-				asm_enumerate_when_paths_impl(slice_from_array(merged), 0, cur_path, out_paths, max_paths, &true_state);
+				asm_enumerate_when_paths_impl(slice_from_array(merged), 0, cur_path, out_paths, max_paths, &true_state, out_truncated);
 				array_free(&merged);
 			}
 			asm_when_state_destroy(&true_state);
@@ -6971,10 +7073,10 @@ gb_internal void asm_enumerate_when_paths_impl(Slice<Ast *> const &list, isize i
 						array_add(&merged, ws->else_stmt);
 					}
 					for (isize j = i + 1; j < list.count; j++) array_add(&merged, list[j]);
-					asm_enumerate_when_paths_impl(slice_from_array(merged), 0, cur_path, out_paths, max_paths, &false_state);
+					asm_enumerate_when_paths_impl(slice_from_array(merged), 0, cur_path, out_paths, max_paths, &false_state, out_truncated);
 					array_free(&merged);
 				} else {
-					asm_enumerate_when_paths_impl(list, i + 1, cur_path, out_paths, max_paths, &false_state);
+					asm_enumerate_when_paths_impl(list, i + 1, cur_path, out_paths, max_paths, &false_state, out_truncated);
 				}
 			}
 			asm_when_state_destroy(&false_state);
@@ -6983,6 +7085,12 @@ gb_internal void asm_enumerate_when_paths_impl(Slice<Ast *> const &list, isize i
 		}
 		array_add(cur_path, node);
 	}
+	if (out_paths->count >= max_paths) {
+		if (out_truncated != nullptr) {
+			*out_truncated = true;
+		}
+		return;
+	}
 	Slice<Ast *> copy = slice_make<Ast *>(heap_allocator(), cur_path->count);
 	for_array(k, *cur_path) {
 		copy[k] = (*cur_path)[k];
@@ -6990,11 +7098,11 @@ gb_internal void asm_enumerate_when_paths_impl(Slice<Ast *> const &list, isize i
 	array_add(out_paths, copy);
 }
 
-gb_internal void asm_enumerate_when_paths(Slice<Ast *> const &list, isize idx, Array<Ast *> *cur_path, Array<Slice<Ast *>> *out_paths, isize max_paths) {
+gb_internal void asm_enumerate_when_paths(Slice<Ast *> const &list, isize idx, Array<Ast *> *cur_path, Array<Slice<Ast *>> *out_paths, isize max_paths, bool *out_truncated=nullptr) {
 	AsmWhenPathState state = {};
 	state.facts.allocator = heap_allocator();
 	state.bounds.allocator = heap_allocator();
-	asm_enumerate_when_paths_impl(list, idx, cur_path, out_paths, max_paths, &state);
+	asm_enumerate_when_paths_impl(list, idx, cur_path, out_paths, max_paths, &state, out_truncated);
 	asm_when_state_destroy(&state);
 }
 
@@ -7333,7 +7441,14 @@ gb_internal void check_asm_template_body(AsmCtx *asm_ctx, CheckerContext *ctx, E
 			}
 			array_free(&paths);
 		});
-		asm_enumerate_when_paths(at->expanded_instructions, 0, &cur_path, &paths, 64);
+		bool paths_truncated = false;
+		asm_enumerate_when_paths(at->expanded_instructions, 0, &cur_path, &paths, 64, &paths_truncated);
+
+		auto merged_interfere    = slice_make<AsmParamMask>(heap_allocator(), ASM_CFG_MAX_DECLS); defer (slice_free(&merged_interfere,    heap_allocator()));
+		auto merged_needs_lo_vec = slice_make<bool>(heap_allocator(), ASM_CFG_MAX_DECLS);         defer (slice_free(&merged_needs_lo_vec, heap_allocator()));
+		AsmParamMask merged_touched = asm_pm_zero();
+		i32 merged_bit_to_decl[ASM_CFG_MAX_DECLS] = {};
+		i32 merged_non_view_count = 0;
 
 		bool merged_can_be_pure = true;
 		bool merged_calls_out = false;
@@ -7376,6 +7491,13 @@ gb_internal void check_asm_template_body(AsmCtx *asm_ctx, CheckerContext *ctx, E
 			}
 			if (all_instructions_good) {
 				check_asm_cfg_liveness(asm_ctx, &path_cfg, entity);
+				if (!paths_truncated && path_cfg.blocks.count > 0 && path_cfg.non_view_count <= ASM_CFG_MAX_DECLS) {
+					if (merged_non_view_count == 0) {
+						merged_non_view_count = path_cfg.non_view_count;
+						gb_memmove(merged_bit_to_decl, path_cfg.bit_to_decl.data, cast(isize)(path_cfg.non_view_count * gb_size_of(i32)));
+					}
+					check_asm_cfg_collect_interference(asm_ctx, &path_cfg, entity, merged_interfere.data, merged_needs_lo_vec.data, &merged_touched);
+				}
 			}
 			merged_can_be_pure &= path_cfg.can_be_pure;
 			merged_calls_out   |= path_cfg.calls_out;
@@ -7388,6 +7510,9 @@ gb_internal void check_asm_template_body(AsmCtx *asm_ctx, CheckerContext *ctx, E
 				merged_impure_reason_node = path_cfg.impure_reason_node;
 			}
 			asm_cfg_destroy(&path_cfg);
+		}
+		if (all_instructions_good && !paths_truncated && merged_non_view_count > 1) {
+			check_asm_cfg_apply_coalesce(entity, merged_bit_to_decl, merged_non_view_count, merged_interfere.data, merged_needs_lo_vec.data, merged_touched);
 		}
 		cfg.can_be_pure = merged_can_be_pure;
 		cfg.calls_out = merged_calls_out;

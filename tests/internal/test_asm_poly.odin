@@ -188,3 +188,37 @@ test_asm_poly_macro_expansion :: proc(t: ^testing.T) {
 test_asm_80_scratches :: proc(t: ^testing.T) {
 	testing.expect_value(t, asm_80_scratches(100), u64(180))
 }
+
+// `#simd[4]$T` element-polymorphic vectors (direct call, macro, scratch, `when T == i16`)
+asm_poly_simd4_elem :: asm(a, b: #simd[4]$T) -> (r: #simd[4]T) [
+	tmp: #simd[4]T,
+] {
+	when T == i16 {
+		sqadd tmp, a, b
+		mov r, tmp
+	} else {
+		uqadd tmp, a, b
+		mov r, tmp
+	}
+}
+
+asm_poly_simd4_outer_i16 :: asm(a, b: #simd[4]i16) -> (r: #simd[4]i16) {
+	r = asm_poly_simd4_elem(a, b)
+}
+
+asm_poly_simd4_outer_u16 :: asm(a, b: #simd[4]u16) -> (r: #simd[4]u16) {
+	r = asm_poly_simd4_elem(a, b)
+}
+
+@(test)
+test_asm_poly_simd_elem :: proc(t: ^testing.T) {
+	si: #simd[4]i16 = {30000, -30000, 10, -5}
+	bi: #simd[4]i16 = {10000, -10000, 20, -6}
+	testing.expect_value(t, transmute([4]i16)asm_poly_simd4_elem(si, bi),      [4]i16{32767, -32768, 30, -11})
+	testing.expect_value(t, transmute([4]i16)asm_poly_simd4_outer_i16(si, bi), [4]i16{32767, -32768, 30, -11})
+
+	su: #simd[4]u16 = {60000, 10, 0, 65535}
+	bu: #simd[4]u16 = {10000, 20, 5, 1}
+	testing.expect_value(t, transmute([4]u16)asm_poly_simd4_elem(su, bu),      [4]u16{65535, 30, 5, 65535})
+	testing.expect_value(t, transmute([4]u16)asm_poly_simd4_outer_u16(su, bu), [4]u16{65535, 30, 5, 65535})
+}

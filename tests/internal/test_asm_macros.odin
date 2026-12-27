@@ -298,3 +298,86 @@ test_asm_macro_composition :: proc(t: ^testing.T) {
 	// min(i64) constant passed to signed `$` immediate macro parameter
 	testing.expect_value(t, asm_macro_min_i64_caller(), min(i64))
 }
+
+// 4. Scratch coalescing inside a template with dynamic `when`
+asm_dyn_when_vec_step :: asm(a: #simd[8]i16, $ADD_VAL: u32) -> (r: #simd[8]i16) [
+	s0, s1, s2, s3: #simd[8]i16,
+] {
+	movi s0, ADD_VAL
+	add s1, a, s0
+	add s2, s1, s0
+	add s3, s2, s0
+	add r, s3, s0
+}
+
+// 10 calls x 4 local scratches = 40 vector scratches inside a dynamic `when`.
+// Fails LLVM register allocation unless dynamic-when coalescing merges them.
+asm_dyn_when_coalesce :: asm(a: #simd[8]i16, $EXTRA: bool) -> (r: #simd[8]i16) [
+	t: #simd[8]i16,
+] {
+	t = asm_dyn_when_vec_step(a, 1)
+	t = asm_dyn_when_vec_step(t, 1)
+	t = asm_dyn_when_vec_step(t, 1)
+	t = asm_dyn_when_vec_step(t, 1)
+	t = asm_dyn_when_vec_step(t, 1)
+	when EXTRA {
+		t = asm_dyn_when_vec_step(t, 2)
+		t = asm_dyn_when_vec_step(t, 2)
+		t = asm_dyn_when_vec_step(t, 2)
+		t = asm_dyn_when_vec_step(t, 2)
+		t = asm_dyn_when_vec_step(t, 2)
+	}
+	mov r, t
+}
+
+// 5. Compound `$` immediate expressions in macro calls, instructions, and memory disp
+asm_comp_add :: asm(x: u64, $K: u64) -> (r: u64) {
+	add r, x, K
+}
+asm_comp_add_caller :: asm(x: u64, $M: u64) -> (r: u64) {
+	r = asm_comp_add(x, M + 1)
+}
+
+asm_comp_srshr :: asm(a: #simd[8]i16, $S: uint) -> (r: #simd[8]i16) {
+	srshr r, a, S
+}
+asm_comp_srshr_caller :: asm(a: #simd[8]i16, $S: uint) -> (r: #simd[8]i16) {
+	r = asm_comp_srshr(a, S - 1)
+}
+
+asm_comp_bool :: asm(x: u64, $F: bool) -> (r: u64) {
+	when F {
+		add r, x, 10
+	} else {
+		add r, x, 1
+	}
+}
+asm_comp_bool_caller :: asm(x: u64, $A, $B: bool) -> (r: u64) {
+	r = asm_comp_bool(x, A || B)
+}
+
+asm_comp_mem_load :: asm(p: [^]u32, $OFF: int) -> (r: u32) [#reads p] {
+	ldr r, [p + (OFF * 2 + 8)]
+}
+
+@(test)
+test_asm_dyn_when_coalesce_and_compound_imm :: proc(t: ^testing.T) {
+	v: #simd[8]i16 = {0, 1, 2, 3, -4, -3, -2, -1}
+	got_t := transmute([8]i16)asm_dyn_when_coalesce(v, true)
+	got_f := transmute([8]i16)asm_dyn_when_coalesce(v, false)
+	testing.expect_value(t, got_t, [8]i16{60, 61, 62, 63, 56, 57, 58, 59})
+	testing.expect_value(t, got_f, [8]i16{20, 21, 22, 23, 16, 17, 18, 19})
+
+	testing.expect_value(t, asm_comp_add_caller(10, 4), u64(15))
+
+	sv: #simd[8]i16 = {4, 5, 7, 8, -4, -5, -7, -8}
+	testing.expect_value(t, transmute([8]i16)asm_comp_srshr_caller(sv, 3), [8]i16{1, 1, 2, 2, -1, -1, -2, -2})
+
+	testing.expect_value(t, asm_comp_bool_caller(5, false, false), u64(6))
+	testing.expect_value(t, asm_comp_bool_caller(5, false, true),  u64(15))
+	testing.expect_value(t, asm_comp_bool_caller(5, true,  false), u64(15))
+
+	buf := [8]u32{10, 20, 30, 40, 50, 60, 70, 80}
+	testing.expect_value(t, asm_comp_mem_load(raw_data(buf[:]), 4), u32(50)) // 4*2 + 8 = 16 bytes -> idx 4
+	testing.expect_value(t, asm_comp_mem_load(raw_data(buf[:]), 8), u32(70)) // 8*2 + 8 = 24 bytes -> idx 6
+}

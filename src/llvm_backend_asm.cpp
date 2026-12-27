@@ -136,14 +136,24 @@ struct lbAsmGenerate {
 			if (term->kind != Ast_AsmMemoryTerm || term->AsmMemoryTerm.scale != nullptr) {
 				continue;
 			}
-			Entity *e = entity_of_node(term->AsmMemoryTerm.operand);
-			if (e == nullptr || e->kind != Entity_Variable || entity_op(e)->kind != AsmTemplateEntityDecl_Immediate) {
+			Ast *op_node = term->AsmMemoryTerm.operand;
+			Entity *e = entity_of_node(op_node);
+			if (e != nullptr && e->kind == Entity_Variable && entity_op(e)->kind == AsmTemplateEntityDecl_Immediate) {
+				LLVMValueRef v = (*this->curr_args)[entity_op(e)->param_index].value;
+				GB_ASSERT_MSG(LLVMIsAConstantInt(v), "asm: displacement immediate '%.*s' is not a constant", LIT(e->token.string));
+				i64 value = LLVMConstIntGetSExtValue(v);
+				disp += term->AsmMemoryTerm.op.kind == Token_Sub ? -value : value;
 				continue;
 			}
-			LLVMValueRef v = (*this->curr_args)[entity_op(e)->param_index].value;
-			GB_ASSERT_MSG(LLVMIsAConstantInt(v), "asm: displacement immediate '%.*s' is not a constant", LIT(e->token.string));
-			i64 value = LLVMConstIntGetSExtValue(v);
-			disp += term->AsmMemoryTerm.op.kind == Token_Sub ? -value : value;
+			if (op_node != nullptr && (op_node->kind == Ast_BinaryExpr || op_node->kind == Ast_UnaryExpr || op_node->kind == Ast_ParenExpr)) {
+				ExactValue ev = {};
+				if (op_node->tav.mode != Addressing_Constant && this->lb_eval_asm_when_value(op_node, &ev)) {
+					ev = exact_value_to_integer(ev);
+					GB_ASSERT_MSG(ev.kind == ExactValue_Integer, "asm: displacement immediate expression is not an integer");
+					i64 value = exact_value_to_i64(ev);
+					disp += term->AsmMemoryTerm.op.kind == Token_Sub ? -value : value;
+				}
+			}
 		}
 		return disp;
 	}
@@ -1146,11 +1156,8 @@ struct lbAsmGenerate_amd64 : lbAsmGenerate {
 		}
 	}
 
-	void write_constant_operand(Ast *op, u32 flags) override {
-		GB_ASSERT(op->tav.mode == Addressing_Constant);
-
-		op->tav.set_value(exact_value_to_integer(op->tav.value()));
-		ExactValue ev = op->tav.value();
+	void write_constant_value(Ast *op, ExactValue ev, u32 flags) {
+		ev = exact_value_to_integer(ev);
 		GB_ASSERT(ev.kind != ExactValue_Invalid);
 		switch (ev.kind) {
 		case ExactValue_Integer: {
@@ -1191,6 +1198,12 @@ struct lbAsmGenerate_amd64 : lbAsmGenerate {
 			GB_PANIC("Unsupported asm immediate literal %s", expr_to_string(op));
 			break;
 		}
+	}
+
+	void write_constant_operand(Ast *op, u32 flags) override {
+		GB_ASSERT(op->tav.mode == Addressing_Constant);
+		op->tav.set_value(exact_value_to_integer(op->tav.value()));
+		this->write_constant_value(op, op->tav.value(), flags);
 	}
 
 	void write_memory_operand(Slice<i32> const &op_number, AstAsmMemoryOperand *mem_op, u32 flags) override {
@@ -1280,6 +1293,13 @@ struct lbAsmGenerate_amd64 : lbAsmGenerate {
 		if (op->tav.mode == Addressing_Constant) {
 			this->write_constant_operand(op, flags);
 			return;
+		}
+		if (op->kind == Ast_BinaryExpr || op->kind == Ast_UnaryExpr || op->kind == Ast_ParenExpr) {
+			ExactValue ev = {};
+			if (this->lb_eval_asm_when_value(op, &ev)) {
+				this->write_constant_value(op, ev, flags);
+				return;
+			}
 		}
 		if (this->write_procedure_operand(op)) {
 			return;
@@ -1677,10 +1697,8 @@ struct lbAsmGenerate_riscv64 : lbAsmGenerate {
 	}
 
 	// RISC-V immediates are bare integers (no '$' prefix); no scale/log2 forms exist.
-	void write_constant_operand(Ast *op, u32 flags) override {
-		GB_ASSERT(op->tav.mode == Addressing_Constant);
-		op->tav.set_value(exact_value_to_integer(op->tav.value()));
-		ExactValue ev = op->tav.value();
+	void write_constant_value(Ast *op, ExactValue ev, u32 flags) {
+		ev = exact_value_to_integer(ev);
 		GB_ASSERT(ev.kind != ExactValue_Invalid);
 		switch (ev.kind) {
 		case ExactValue_Integer: {
@@ -1701,11 +1719,24 @@ struct lbAsmGenerate_riscv64 : lbAsmGenerate {
 		}
 	}
 
+	void write_constant_operand(Ast *op, u32 flags) override {
+		GB_ASSERT(op->tav.mode == Addressing_Constant);
+		op->tav.set_value(exact_value_to_integer(op->tav.value()));
+		this->write_constant_value(op, op->tav.value(), flags);
+	}
+
 	// Bare registers, bare immediates, no sub-register width modifiers.
 	void write_operand(Slice<i32> const &op_number, Ast *op, u32 flags) override {
 		if (op->tav.mode == Addressing_Constant) {
 			this->write_constant_operand(op, flags);
 			return;
+		}
+		if (op->kind == Ast_BinaryExpr || op->kind == Ast_UnaryExpr || op->kind == Ast_ParenExpr) {
+			ExactValue ev = {};
+			if (this->lb_eval_asm_when_value(op, &ev)) {
+				this->write_constant_value(op, ev, flags);
+				return;
+			}
 		}
 		if (this->write_procedure_operand(op)) {
 			return;
@@ -2109,10 +2140,8 @@ struct lbAsmGenerate_arm64 : lbAsmGenerate {
 	}
 
 	// ARM64 immediates are written '#<value>'; no scale/log2 addressing forms.
-	void write_constant_operand(Ast *op, u32 flags) override {
-		GB_ASSERT(op->tav.mode == Addressing_Constant);
-		op->tav.set_value(exact_value_to_integer(op->tav.value()));
-		ExactValue ev = op->tav.value();
+	void write_constant_value(Ast *op, ExactValue ev, u32 flags) {
+		ev = exact_value_to_integer(ev);
 		GB_ASSERT(ev.kind != ExactValue_Invalid);
 		switch (ev.kind) {
 		case ExactValue_Integer: {
@@ -2132,6 +2161,12 @@ struct lbAsmGenerate_arm64 : lbAsmGenerate {
 			GB_PANIC("Unsupported asm immediate literal %s", expr_to_string(op));
 			break;
 		}
+	}
+
+	void write_constant_operand(Ast *op, u32 flags) override {
+		GB_ASSERT(op->tav.mode == Addressing_Constant);
+		op->tav.set_value(exact_value_to_integer(op->tav.value()));
+		this->write_constant_value(op, op->tav.value(), flags);
 	}
 
 	// ARM64 lane element qualifier for `vN.<T>[i]`, from the operand's element type.
@@ -2176,6 +2211,28 @@ struct lbAsmGenerate_arm64 : lbAsmGenerate {
 			}
 			this->write_constant_operand(op, flags);
 			return;
+		}
+		if (op->kind == Ast_BinaryExpr || op->kind == Ast_UnaryExpr || op->kind == Ast_ParenExpr) {
+			ExactValue ev = {};
+			if (this->lb_eval_asm_when_value(op, &ev)) {
+				if (instr != nullptr && this->arm64_is_cond_slot(instr, opi)) {
+					i64 e = exact_value_to_i64(exact_value_to_integer(ev));
+					char const *cc = arm64_cond_name(e);
+					GB_ASSERT_MSG(cc != nullptr, "asm: bad ARM64 condition encoding %lld", cast(long long)e);
+					write_cstr(cc);
+					return;
+				}
+				if (instr != nullptr && this->arm64_is_hw_shift_slot(instr, opi)) {
+					i64 hw = exact_value_to_i64(exact_value_to_integer(ev));
+					if (flags & WriteOperandFlag_Negate) {
+						hw = -hw;
+					}
+					this->arm64_write_hw_shift(instr, op, hw);
+					return;
+				}
+				this->write_constant_value(op, ev, flags);
+				return;
+			}
 		}
 		if (this->write_procedure_operand(op)) {
 			return;

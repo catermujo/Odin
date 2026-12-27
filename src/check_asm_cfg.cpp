@@ -1017,9 +1017,17 @@ gb_internal void asm_cfg_param_masks(AsmCfg *cfg, AsmInstructionFacts *f, AsmPar
 	*full_kill_m_ = full_kill_m;
 }
 
-// Coalesce unpinned register scratch declarations whose parameter live ranges do not interfere.
+// Run backward liveness on `cfg` and OR interference edges, `needs_lo_vec`, and `touched`
+// into caller-provided buffers (size `ASM_CFG_MAX_DECLS`).
 template <typename AsmCtx>
-gb_internal void check_asm_cfg_coalesce_scratch(AsmCtx *asm_ctx, AsmCfg *cfg, Entity *entity) {
+gb_internal void check_asm_cfg_collect_interference(
+	AsmCtx *asm_ctx,
+	AsmCfg *cfg,
+	Entity *entity,
+	AsmParamMask *interfere,
+	bool *needs_lo_vec,
+	AsmParamMask *touched
+) {
 	isize const n = cfg->blocks.count;
 	if (n == 0 || cfg->non_view_count <= 1 || cfg->non_view_count > ASM_CFG_MAX_DECLS) {
 		return;
@@ -1075,10 +1083,6 @@ gb_internal void check_asm_cfg_coalesce_scratch(AsmCtx *asm_ctx, AsmCfg *cfg, En
 		}
 	}
 
-	auto interfere    = slice_make<AsmParamMask>(heap_allocator(), ASM_CFG_MAX_DECLS); defer (slice_free(&interfere,    heap_allocator()));
-	auto needs_lo_vec = slice_make<bool>(heap_allocator(), ASM_CFG_MAX_DECLS);         defer (slice_free(&needs_lo_vec, heap_allocator()));
-	AsmParamMask touched = asm_pm_zero();
-
 	for_array(bi, cfg->blocks) {
 		AsmBlock const &b = cfg->blocks[bi];
 		if (!b.reachable) {
@@ -1091,14 +1095,14 @@ gb_internal void check_asm_cfg_coalesce_scratch(AsmCtx *asm_ctx, AsmCfg *cfg, En
 			if (f == nullptr) {
 				continue;
 			}
-			asm_instr_marks_lo_vec_decls(asm_ctx, cfg, instr, needs_lo_vec.data);
+			asm_instr_marks_lo_vec_decls(asm_ctx, cfg, instr, needs_lo_vec);
 
 			AsmParamMask read_m = asm_pm_zero();
 			AsmParamMask write_any_m = asm_pm_zero();
 			AsmParamMask full_kill_m = asm_pm_zero();
 			asm_cfg_param_masks(cfg, f, &read_m, &write_any_m, &full_kill_m);
-			asm_pm_or_eq(&touched, read_m);
-			asm_pm_or_eq(&touched, write_any_m);
+			asm_pm_or_eq(touched, read_m);
+			asm_pm_or_eq(touched, write_any_m);
 
 			AsmParamMask active = asm_pm_or(asm_pm_or(live, read_m), write_any_m);
 			for (i32 wi = 0; wi < 4; wi++) {
@@ -1136,12 +1140,26 @@ gb_internal void check_asm_cfg_coalesce_scratch(AsmCtx *asm_ctx, AsmCfg *cfg, En
 			}
 		}
 	}
+}
+
+gb_internal void check_asm_cfg_apply_coalesce(
+	Entity *entity,
+	i32 const *bit_to_decl,
+	i32 non_view_count,
+	AsmParamMask *interfere,
+	bool const *needs_lo_vec,
+	AsmParamMask touched
+) {
+	if (non_view_count <= 1 || non_view_count > ASM_CFG_MAX_DECLS) {
+		return;
+	}
+	auto &decls = entity->AsmTemplate->decls;
 
 	auto is_coalesce_eligible = [&](i32 b) -> bool {
 		if (!asm_pm_test(touched, b)) {
 			return false;
 		}
-		auto const &ed = decls[cfg->bit_to_decl[b]];
+		auto const &ed = decls[bit_to_decl[b]];
 		return ed.param_group == AsmTemplateEntityDeclParamGroup_Scratch &&
 		       ed.view_of < 0 &&
 		       ed.kind == AsmTemplateEntityDecl_Register &&
@@ -1149,18 +1167,18 @@ gb_internal void check_asm_cfg_coalesce_scratch(AsmCtx *asm_ctx, AsmCfg *cfg, En
 		       ed.tie < 0;
 	};
 
-	for (i32 b = 0; b < cfg->non_view_count; b++) {
+	for (i32 b = 0; b < non_view_count; b++) {
 		if (!is_coalesce_eligible(b)) {
 			continue;
 		}
-		i32 di = cfg->bit_to_decl[b];
+		i32 di = bit_to_decl[b];
 		auto &ed = decls[di];
 		i64 ed_sz = type_size_of(ed.entity->type);
 		for (i32 c = 0; c < b; c++) {
 			if (!is_coalesce_eligible(c)) {
 				continue;
 			}
-			i32 ci = cfg->bit_to_decl[c];
+			i32 ci = bit_to_decl[c];
 			auto const &cand = decls[ci];
 			if (cand.coalesce_with >= 0) {
 				continue;
@@ -1185,4 +1203,18 @@ gb_internal void check_asm_cfg_coalesce_scratch(AsmCtx *asm_ctx, AsmCfg *cfg, En
 			break;
 		}
 	}
+}
+
+// Coalesce unpinned register scratch declarations whose parameter live ranges do not interfere.
+template <typename AsmCtx>
+gb_internal void check_asm_cfg_coalesce_scratch(AsmCtx *asm_ctx, AsmCfg *cfg, Entity *entity) {
+	if (cfg->blocks.count == 0 || cfg->non_view_count <= 1 || cfg->non_view_count > ASM_CFG_MAX_DECLS) {
+		return;
+	}
+	auto interfere    = slice_make<AsmParamMask>(heap_allocator(), ASM_CFG_MAX_DECLS); defer (slice_free(&interfere,    heap_allocator()));
+	auto needs_lo_vec = slice_make<bool>(heap_allocator(), ASM_CFG_MAX_DECLS);         defer (slice_free(&needs_lo_vec, heap_allocator()));
+	AsmParamMask touched = asm_pm_zero();
+
+	check_asm_cfg_collect_interference(asm_ctx, cfg, entity, interfere.data, needs_lo_vec.data, &touched);
+	check_asm_cfg_apply_coalesce(entity, cfg->bit_to_decl.data, cfg->non_view_count, interfere.data, needs_lo_vec.data, touched);
 }
