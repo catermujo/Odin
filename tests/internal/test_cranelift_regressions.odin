@@ -333,3 +333,54 @@ test_cranelift_simd_unary_neg_and_bnot :: proc(t: ^testing.T) {
 		testing.expect_value(t, got[31], u8(0xF0))
 	}
 }
+
+@(test)
+test_cranelift_simd_bitops_and_sqrt :: proc(t: ^testing.T) {
+	// byte_swap across native and non-128-bit integer vectors.
+	testing.expect_value(
+		t,
+		transmute([4]u32)intrinsics.byte_swap(#simd[4]u32{0x01020304, 0x05060708, 0x090A0B0C, 0x0D0E0F10}),
+		[4]u32{0x04030201, 0x08070605, 0x0C0B0A09, 0x100F0E0D},
+	)
+	testing.expect_value(
+		t,
+		transmute([8]u32)intrinsics.byte_swap(#simd[8]u32{0x01020304, 0xAABBCCDD, 1, 2, 3, 4, 0x11223344, 0xFF0000EE}),
+		[8]u32{0x04030201, 0xDDCCBBAA, 0x01000000, 0x02000000, 0x03000000, 0x04000000, 0x44332211, 0xEE0000FF},
+	)
+	testing.expect_value(
+		t,
+		transmute([8]u16)intrinsics.byte_swap(#simd[8]u16{0x0102, 0x0304, 0xAABB, 0x00FF, 0x1234, 0x5678, 0x0001, 0x8000}),
+		[8]u16{0x0201, 0x0403, 0xBBAA, 0xFF00, 0x3412, 0x7856, 0x0100, 0x0080},
+	)
+	testing.expect_value(
+		t,
+		transmute([2]u64)intrinsics.byte_swap(#simd[2]u64{0x0102030405060708, 0x1122334455667788}),
+		[2]u64{0x0807060504030201, 0x8877665544332211},
+	)
+
+	// Bit-count / reverse_bits scalar + native & wide vectors.
+	testing.expect_value(t, intrinsics.count_zeros(u32(0x0000FFFF)), u32(16))
+	testing.expect_value(t, intrinsics.count_zeros(u8(0x0F)), u8(4))
+	v4 := #simd[4]u32{0, 1, 0x80000000, 0x0000000F}
+	testing.expect_value(t, transmute([4]u32)intrinsics.count_ones(v4), [4]u32{0, 1, 1, 4})
+	testing.expect_value(t, transmute([4]u32)intrinsics.count_zeros(v4), [4]u32{32, 31, 31, 28})
+	testing.expect_value(t, transmute([4]u32)intrinsics.count_leading_zeros(v4), [4]u32{32, 31, 0, 28})
+	testing.expect_value(t, transmute([4]u32)intrinsics.count_trailing_zeros(v4), [4]u32{32, 0, 31, 0})
+	testing.expect_value(t, transmute([4]u32)intrinsics.reverse_bits(v4), [4]u32{0, 0x80000000, 1, 0xF0000000})
+
+	v8 := #simd[8]u32{0, 1, 2, 4, 8, 0xF, 0xFFFFFFFF, 0x80000001}
+	testing.expect_value(t, transmute([8]u32)intrinsics.count_ones(v8), [8]u32{0, 1, 1, 1, 1, 4, 32, 2})
+	testing.expect_value(t, transmute([8]u32)intrinsics.count_zeros(v8), [8]u32{32, 31, 31, 31, 31, 28, 0, 30})
+	testing.expect_value(t, transmute([8]u32)intrinsics.count_leading_zeros(v8), [8]u32{32, 31, 30, 29, 28, 28, 0, 0})
+	testing.expect_value(t, transmute([8]u32)intrinsics.count_trailing_zeros(v8), [8]u32{32, 0, 1, 2, 3, 0, 0, 0})
+	testing.expect_value(t, transmute([8]u32)intrinsics.reverse_bits(v8), [8]u32{0, 0x80000000, 0x40000000, 0x20000000, 0x10000000, 0xF0000000, 0xFFFFFFFF, 0x80000001})
+
+	// sqrt scalar (including f16) and native / wide / f16 vectors.
+	testing.expect_value(t, intrinsics.sqrt(f16(16.0)), f16(4.0))
+	testing.expect_value(t, intrinsics.sqrt(f32(25.0)), f32(5.0))
+	testing.expect_value(t, intrinsics.sqrt(f64(81.0)), f64(9.0))
+	testing.expect_value(t, transmute([4]f32)intrinsics.sqrt(#simd[4]f32{0, 1, 4, 9}), [4]f32{0, 1, 2, 3})
+	testing.expect_value(t, transmute([8]f32)intrinsics.sqrt(#simd[8]f32{0, 1, 4, 9, 16, 25, 36, 49}), [8]f32{0, 1, 2, 3, 4, 5, 6, 7})
+	testing.expect_value(t, transmute([8]f16)intrinsics.sqrt(#simd[8]f16{0, 1, 4, 9, 16, 25, 36, 49}), [8]f16{0, 1, 2, 3, 4, 5, 6, 7})
+	testing.expect_value(t, transmute([4]f64)intrinsics.sqrt(#simd[4]f64{1, 4, 9, 16}), [4]f64{1, 2, 3, 4})
+}
