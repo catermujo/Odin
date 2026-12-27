@@ -138,3 +138,144 @@ test_cranelift_bool_conversion_and_simd_bool_broadcast :: proc(t: ^testing.T) {
 	testing.expect_value(t, dirty_bool == true, true)
 	testing.expect_value(t, dirty_bool != false, true)
 }
+
+@(test)
+test_cranelift_saturating_and_simd_saturating :: proc(t: ^testing.T) {
+	// Scalar signed boundaries (unsigned tested via existing paths too).
+	testing.expect_value(t, intrinsics.saturating_add(i8(120), i8(20)), i8(127))
+	testing.expect_value(t, intrinsics.saturating_add(i8(-120), i8(-20)), i8(-128))
+	testing.expect_value(t, intrinsics.saturating_sub(i8(0), i8(-128)), i8(127))
+	testing.expect_value(t, intrinsics.saturating_sub(i8(-128), i8(1)), i8(-128))
+	testing.expect_value(t, intrinsics.saturating_sub(i8(127), i8(-128)), i8(127))
+	testing.expect_value(t, intrinsics.saturating_add(i32(max(i32) - 5), i32(10)), max(i32))
+	testing.expect_value(t, intrinsics.saturating_sub(i32(min(i32) + 5), i32(10)), min(i32))
+	testing.expect_value(t, intrinsics.saturating_add(i64(max(i64) - 1), i64(5)), max(i64))
+	testing.expect_value(t, intrinsics.saturating_sub(i64(min(i64) + 1), i64(5)), min(i64))
+	testing.expect_value(t, intrinsics.saturating_add(u8(255), u8(1)), u8(255))
+	testing.expect_value(t, intrinsics.saturating_sub(u8(0), u8(1)), u8(0))
+
+	// Native 128-bit SIMD vectors.
+	{
+		a := #simd[16]u8{255, 200, 0, 10, 128, 254, 1, 0, 50, 255, 100, 0, 127, 128, 255, 1}
+		b := #simd[16]u8{1, 100, 1, 5, 128, 1, 255, 0, 200, 255, 155, 255, 128, 127, 0, 255}
+		add_got := transmute([16]u8)intrinsics.simd_saturating_add(a, b)
+		sub_got := transmute([16]u8)intrinsics.simd_saturating_sub(a, b)
+		add_want := [16]u8{255, 255, 1, 15, 255, 255, 255, 0, 250, 255, 255, 255, 255, 255, 255, 255}
+		sub_want := [16]u8{254, 100, 0, 5, 0, 253, 0, 0, 0, 0, 0, 0, 0, 1, 255, 0}
+		testing.expect_value(t, add_got, add_want)
+		testing.expect_value(t, sub_got, sub_want)
+	}
+	{
+		a := #simd[16]i8{127, -128, -128, 0, 127, -128, 100, -100, 50, -50, 127, -128, 10, -10, 0, -1}
+		b := #simd[16]i8{1, -1, -128, -128, -128, 1, 50, -50, 60, -60, 127, 127, -5, 5, 127, -128}
+		add_got := transmute([16]i8)intrinsics.simd_saturating_add(a, b)
+		sub_got := transmute([16]i8)intrinsics.simd_saturating_sub(a, b)
+		add_want := [16]i8{127, -128, -128, -128, -1, -127, 127, -128, 110, -110, 127, -1, 5, -5, 127, -128}
+		sub_want := [16]i8{126, -127, 0, 127, 127, -128, 50, -50, -10, 10, 0, -128, 15, -15, -127, 127}
+		testing.expect_value(t, add_got, add_want)
+		testing.expect_value(t, sub_got, sub_want)
+	}
+	{
+		a := #simd[8]i16{max(i16), min(i16), 0, max(i16), 30000, -30000, 10, -10}
+		b := #simd[8]i16{1, -1, min(i16), min(i16), 10000, -10000, 5, 20}
+		testing.expect_value(t, transmute([8]i16)intrinsics.simd_saturating_add(a, b), [8]i16{max(i16), min(i16), min(i16), -1, max(i16), min(i16), 15, 10})
+		testing.expect_value(t, transmute([8]i16)intrinsics.simd_saturating_sub(a, b), [8]i16{max(i16) - 1, min(i16) + 1, max(i16), max(i16), 20000, -20000, 5, -30})
+	}
+	{
+		a := #simd[4]i32{max(i32), min(i32), 0, 100}
+		b := #simd[4]i32{10, -10, min(i32), -200}
+		testing.expect_value(t, transmute([4]i32)intrinsics.simd_saturating_add(a, b), [4]i32{max(i32), min(i32), min(i32), -100})
+		testing.expect_value(t, transmute([4]i32)intrinsics.simd_saturating_sub(a, b), [4]i32{max(i32) - 10, min(i32) + 10, max(i32), 300})
+	}
+	{
+		a := #simd[2]i64{max(i64), min(i64)}
+		b := #simd[2]i64{5, -5}
+		testing.expect_value(t, transmute([2]i64)intrinsics.simd_saturating_add(a, b), [2]i64{max(i64), min(i64)})
+		testing.expect_value(t, transmute([2]i64)intrinsics.simd_saturating_sub(a, b), [2]i64{max(i64) - 5, min(i64) + 5})
+	}
+	{
+		a := #simd[2]u64{max(u64), 0}
+		b := #simd[2]u64{5, 5}
+		testing.expect_value(t, transmute([2]u64)intrinsics.simd_saturating_add(a, b), [2]u64{max(u64), 5})
+		testing.expect_value(t, transmute([2]u64)intrinsics.simd_saturating_sub(a, b), [2]u64{max(u64) - 5, 0})
+	}
+
+	// Non-128-bit SIMD vectors (per-lane fallback path).
+	{
+		a := #simd[4]i8{127, -128, 0, -128}
+		b := #simd[4]i8{1, -1, -128, 1}
+		testing.expect_value(t, transmute([4]i8)intrinsics.simd_saturating_add(a, b), [4]i8{127, -128, -128, -127})
+		testing.expect_value(t, transmute([4]i8)intrinsics.simd_saturating_sub(a, b), [4]i8{126, -127, 127, -128})
+	}
+	{
+		a := #simd[8]u8{255, 0, 200, 10, 128, 254, 1, 0}
+		b := #simd[8]u8{1, 1, 100, 20, 128, 2, 255, 0}
+		testing.expect_value(t, transmute([8]u8)intrinsics.simd_saturating_add(a, b), [8]u8{255, 1, 255, 30, 255, 255, 255, 0})
+		testing.expect_value(t, transmute([8]u8)intrinsics.simd_saturating_sub(a, b), [8]u8{254, 0, 100, 0, 0, 252, 0, 0})
+	}
+	{
+		a := #simd[32]u8{0 = 255, 1 = 0, 15 = 200, 16 = 250, 31 = 3}
+		b := #simd[32]u8{0 = 10, 1 = 5, 15 = 100, 16 = 20, 31 = 9}
+		ag := transmute([32]u8)intrinsics.simd_saturating_add(a, b)
+		sg := transmute([32]u8)intrinsics.simd_saturating_sub(a, b)
+		testing.expect_value(t, ag[0], u8(255))
+		testing.expect_value(t, ag[1], u8(5))
+		testing.expect_value(t, ag[15], u8(255))
+		testing.expect_value(t, ag[16], u8(255))
+		testing.expect_value(t, ag[31], u8(12))
+		testing.expect_value(t, sg[0], u8(245))
+		testing.expect_value(t, sg[1], u8(0))
+		testing.expect_value(t, sg[15], u8(100))
+		testing.expect_value(t, sg[16], u8(230))
+		testing.expect_value(t, sg[31], u8(0))
+	}
+}
+
+@(test)
+test_cranelift_fused_mul_add_scalar_and_simd :: proc(t: ^testing.T) {
+	// Proves single-rounding FMA: (1 + 2^-23)*(1 - 2^-23) - 1 == -2^-46 (not 0.0).
+	f32_p: f32 = 1.0 + 1.0 / f32(1 << 23)
+	f32_m: f32 = 1.0 - 1.0 / f32(1 << 23)
+	f32_want: f32 = -1.0 / f32(1 << 23) / f32(1 << 23)
+	testing.expect_value(t, intrinsics.fused_mul_add(f32_p, f32_m, f32(-1.0)), f32_want)
+
+	f64_p: f64 = 1.0 + 1.0 / f64(u64(1) << 52)
+	f64_m: f64 = 1.0 - 1.0 / f64(u64(1) << 52)
+	f64_want: f64 = -1.0 / f64(u64(1) << 52) / f64(u64(1) << 52)
+	testing.expect_value(t, intrinsics.fused_mul_add(f64_p, f64_m, f64(-1.0)), f64_want)
+
+	// f16 scalar and vector.
+	testing.expect_value(t, intrinsics.fused_mul_add(f16(2.0), f16(3.0), f16(4.0)), f16(10.0))
+	h8 := transmute([8]f16)intrinsics.fused_mul_add(#simd[8]f16{1, 2, 3, 4, 5, 6, 7, 8}, (#simd[8]f16)(2.0), (#simd[8]f16)(1.0))
+	testing.expect_value(t, h8, [8]f16{3, 5, 7, 9, 11, 13, 15, 17})
+
+	// Native 128-bit #simd[4]f32 & #simd[2]f64.
+	v4 := transmute([4]f32)intrinsics.fused_mul_add(
+		#simd[4]f32{f32_p, 2, -3, 0.5},
+		#simd[4]f32{f32_m, 4, 5, 8},
+		#simd[4]f32{-1.0, 1, 2, -1},
+	)
+	testing.expect_value(t, v4, [4]f32{f32_want, 9, -13, 3})
+
+	d2 := transmute([2]f64)intrinsics.fused_mul_add(
+		#simd[2]f64{f64_p, 3.0},
+		#simd[2]f64{f64_m, 7.0},
+		#simd[2]f64{-1.0, 4.0},
+	)
+	testing.expect_value(t, d2, [2]f64{f64_want, 25.0})
+
+	// Non-128-bit #simd[8]f32 & #simd[4]f64 (per-lane path).
+	v8 := transmute([8]f32)intrinsics.fused_mul_add(
+		#simd[8]f32{f32_p, 1, 2, 3, 4, 5, 6, 7},
+		#simd[8]f32{f32_m, 2, 2, 2, 2, 2, 2, 2},
+		#simd[8]f32{-1.0, 10, 10, 10, 10, 10, 10, 10},
+	)
+	testing.expect_value(t, v8, [8]f32{f32_want, 12, 14, 16, 18, 20, 22, 24})
+
+	d4 := transmute([4]f64)intrinsics.fused_mul_add(
+		#simd[4]f64{f64_p, 1, 2, 3},
+		#simd[4]f64{f64_m, 3, 3, 3},
+		#simd[4]f64{-1.0, 1, 2, 3},
+	)
+	testing.expect_value(t, d4, [4]f64{f64_want, 4, 8, 12})
+}
