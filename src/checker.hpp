@@ -1169,4 +1169,5 @@ gb_internal GenTypesData *ensure_polymorphic_record_entity_has_gen_types(Checker
 gb_internal void init_map_internal_types(Type *type);
 
 gb_internal void check_asm_template_from_entity(CheckerContext *c, Entity *e, DeclInfo *d);
+gb_internal Entity *asm_specialize_type_poly_template(CheckerContext *c, Entity *base_entity, Array<Operand> *ordered_operands, Ast *call, bool show_error);
 gb_internal void check_asm_template_body_from_entity(CheckerContext *c, Entity *e);

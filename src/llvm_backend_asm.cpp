@@ -188,6 +188,13 @@ struct lbAsmGenerate {
 		if (expr == nullptr) {
 			return false;
 		}
+		if (expr->tav.mode == Addressing_Constant) {
+			ExactValue tv = expr->tav.value();
+			if (tv.kind != ExactValue_Invalid) {
+				*out = tv;
+				return true;
+			}
+		}
 		switch (expr->kind) {
 		case Ast_ParenExpr:
 			return this->lb_eval_asm_when_value(expr->ParenExpr.expr, out);

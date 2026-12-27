@@ -1143,7 +1143,92 @@ gb_internal bool check_asm_addr_register(Operand const *operand, AsmAddrRole rol
 }
 
 
-gb_internal Type *check_asm_template_signature_params(CheckerContext *ctx, Scope *scope, Ast *_params, bool input_parameters, Array<AsmTemplateEntityDecl> *asm_template_entity_decls) {
+gb_internal void asm_collect_poly_type_names(Type *t, Array<String> *names) {
+	if (t == nullptr || names == nullptr) {
+		return;
+	}
+	switch (t->kind) {
+	case Type_Generic: {
+		String nm = t->Generic.name;
+		if (nm.len == 0 && t->Generic.entity != nullptr) {
+			nm = t->Generic.entity->token.string;
+		}
+		if (nm.len != 0) {
+			bool exists = false;
+			for (String const &s : *names) {
+				if (s == nm) {
+					exists = true;
+					break;
+				}
+			}
+			if (!exists) {
+				array_add(names, nm);
+			}
+		}
+		if (t->Generic.specialized != nullptr) {
+			asm_collect_poly_type_names(t->Generic.specialized, names);
+		}
+		return;
+	}
+	case Type_Pointer:
+		asm_collect_poly_type_names(t->Pointer.elem, names);
+		return;
+	case Type_MultiPointer:
+		asm_collect_poly_type_names(t->MultiPointer.elem, names);
+		return;
+	case Type_Array:
+		asm_collect_poly_type_names(t->Array.elem, names);
+		return;
+	case Type_SimdVector:
+		asm_collect_poly_type_names(t->SimdVector.elem, names);
+		return;
+	case Type_Slice:
+		asm_collect_poly_type_names(t->Slice.elem, names);
+		return;
+	}
+}
+
+gb_internal Ast *asm_rewrite_poly_type_ast(Ast *node) {
+	if (node == nullptr) {
+		return nullptr;
+	}
+	switch (node->kind) {
+	case Ast_PolyType:
+		if (node->PolyType.type != nullptr && node->PolyType.type->kind == Ast_Ident) {
+			Ast *id = clone_ast(node->PolyType.type, nullptr);
+			id->tav = {};
+			id->Ident.entity = nullptr;
+			return id;
+		}
+		return node;
+	case Ast_PointerType:
+		node->PointerType.type = asm_rewrite_poly_type_ast(node->PointerType.type);
+		return node;
+	case Ast_MultiPointerType:
+		node->MultiPointerType.type = asm_rewrite_poly_type_ast(node->MultiPointerType.type);
+		return node;
+	case Ast_ArrayType:
+		node->ArrayType.count = asm_rewrite_poly_type_ast(node->ArrayType.count);
+		node->ArrayType.elem  = asm_rewrite_poly_type_ast(node->ArrayType.elem);
+		return node;
+	case Ast_ParenExpr:
+		node->ParenExpr.expr = asm_rewrite_poly_type_ast(node->ParenExpr.expr);
+		return node;
+	}
+	return node;
+}
+
+gb_internal Type *check_asm_template_signature_params(
+	CheckerContext *ctx,
+	Scope *scope,
+	Ast *_params,
+	bool input_parameters,
+	Array<AsmTemplateEntityDecl> *asm_template_entity_decls,
+	bool allow_type_poly,
+	bool is_specialization,
+	bool *out_is_type_poly,
+	Array<String> *out_poly_type_names
+) {
 	Type *tuple = alloc_type_tuple();
 	if (_params == nullptr) {
 		return tuple;
@@ -1158,12 +1243,77 @@ gb_internal Type *check_asm_template_signature_params(CheckerContext *ctx, Scope
 	for (Ast *param : params) {
 		ast_node(field, Field, param);
 
-		bool prev = ctx->allow_polymorphic_types;
-		ctx->allow_polymorphic_types = false;
-		Type *type = check_type(ctx, field->type);
-		ctx->allow_polymorphic_types = prev;
+		bool is_typeid_field = input_parameters && field->type != nullptr && field->type->kind == Ast_TypeidType;
+		if (is_typeid_field) {
+			if (!is_specialization && out_is_type_poly != nullptr) {
+				*out_is_type_poly = true;
+			}
+			for_array(j, field->names) {
+				Ast *name = field->names[j];
+				if (name->kind != Ast_PolyType || name->PolyType.specialization != nullptr) {
+					error(name, "Typeid parameters in an asm template must use '$Name: typeid'");
+					continue;
+				}
+				name = name->PolyType.type;
+				if (!ast_node_expect(name, Ast_Ident)) {
+					continue;
+				}
+				if (is_blank_ident(name)) {
+					error(name, "All parameters must have a name in an asm template");
+					continue;
+				}
+				Token name_token = name->Ident.token;
+				if (is_specialization) {
+					Entity *bound = asm_scope_lookup_current(scope, name_token.string);
+					Type *bt = (bound != nullptr && bound->kind == Entity_TypeName) ? bound->type : t_invalid;
+					Entity *te = alloc_entity_type_name(scope, name_token, bt);
+					te->TypeName.is_type_alias = true;
+					te->state = EntityState_Resolved;
+					array_add(&variables, te);
+					param_index += 1;
+				} else {
+					Type *gt = alloc_type_generic(scope, 0, name->Ident.interned, nullptr);
+					Entity *entity = alloc_entity_type_name(scope, name_token, gt);
+					gt->Generic.entity = entity;
+					entity->TypeName.is_type_alias = true;
+					entity->state = EntityState_Resolved;
+					Entity *found = scope_insert(scope, entity);
+					if (found != nullptr) {
+						check_asm_redeclaration_error(name_token, found);
+						continue;
+					}
+					if (out_poly_type_names != nullptr) {
+						asm_collect_poly_type_names(gt, out_poly_type_names);
+					}
+					array_add(&variables, entity);
+					param_index += 1;
+				}
+			}
+			continue;
+		}
 
-		if (!check_asm_parameter_type(field->type, type)) {
+		Scope *prev_scope = ctx->scope;
+		bool prev_allow = ctx->allow_polymorphic_types;
+		Scope *prev_poly_scope = ctx->polymorphic_scope;
+		bool prev_disallow_ret = ctx->disallow_polymorphic_return_types;
+		ctx->scope = scope;
+		ctx->allow_polymorphic_types = allow_type_poly && !is_specialization;
+		ctx->polymorphic_scope = scope;
+		ctx->disallow_polymorphic_return_types = !input_parameters;
+		Type *type = check_type(ctx, field->type);
+		ctx->scope = prev_scope;
+		ctx->allow_polymorphic_types = prev_allow;
+		ctx->polymorphic_scope = prev_poly_scope;
+		ctx->disallow_polymorphic_return_types = prev_disallow_ret;
+
+		if (is_type_polymorphic(type)) {
+			if (!is_specialization && out_is_type_poly != nullptr) {
+				*out_is_type_poly = true;
+			}
+			if (!is_specialization && out_poly_type_names != nullptr) {
+				asm_collect_poly_type_names(type, out_poly_type_names);
+			}
+		} else if (!check_asm_parameter_type(field->type, type)) {
 			continue;
 		}
 
@@ -1195,7 +1345,7 @@ gb_internal Type *check_asm_template_signature_params(CheckerContext *ctx, Scope
 			Entity *entity = alloc_entity_param(scope, name_token, type, false, /*is_value*/true);
 			if (is_poly_name) {
 				entity->flags |= EntityFlag_PolyConst;
-				if (is_type_internally_pointer_like(type)) {
+				if (!is_type_polymorphic(type) && is_type_internally_pointer_like(type)) {
 					error(name, "Parameters with a pointer-like type cannot be used as $ immediates");
 				}
 			}
@@ -1348,7 +1498,10 @@ gb_internal void check_asm_specs(AsmCtx *asm_ctx, CheckerContext *ctx, Scope *sc
 
 		if (spec->tied_name == nullptr) {
 			if (spec->type != nullptr) {
+				Scope *prev_spec_scope = ctx->scope;
+				ctx->scope = scope;
 				Type *type = check_type(ctx, spec->type);
+				ctx->scope = prev_spec_scope;
 				if (!check_asm_parameter_type(spec->type, type)) {
 					continue;
 				}
@@ -4306,19 +4459,44 @@ gb_internal bool check_asm_template_signature(CheckerContext *ctx, Entity *entit
 	}
 	AstProcType *pt = &at->signature->ProcType;
 
-	ate->param_scope = create_scope(ctx->info, ctx->scope);
-	ate->label_scope = create_scope(ctx->info, ctx->scope);
+	if (ate->param_scope == nullptr) {
+		ate->param_scope = create_scope(ctx->info, ctx->scope);
+	}
+	if (ate->label_scope == nullptr) {
+		ate->label_scope = create_scope(ctx->info, ctx->scope);
+	}
 
 	ate->decls.allocator = heap_allocator();
+	if (!ate->is_specialization) {
+		ate->poly_type_names.allocator = heap_allocator();
+		ate->poly_specs.allocator = heap_allocator();
+	}
 
-	Type *params  = check_asm_template_signature_params(ctx, ate->param_scope, pt->params,  true,  &ate->decls);
-	Type *results = check_asm_template_signature_params(ctx, ate->param_scope, pt->results, false, &ate->decls);
+	Type *params  = check_asm_template_signature_params(
+		ctx, ate->param_scope, pt->params, true, &ate->decls,
+		!ate->is_specialization, ate->is_specialization,
+		&ate->is_type_poly, &ate->poly_type_names);
+	Type *results = check_asm_template_signature_params(
+		ctx, ate->param_scope, pt->results, false, &ate->decls,
+		false, ate->is_specialization,
+		&ate->is_type_poly, &ate->poly_type_names);
 
 	Type *type = alloc_type_proc(ate->param_scope, params, params->Tuple.variables.count, results, results->Tuple.variables.count, false, pt->calling_convention);
 	type->Proc.diverging = pt->diverging;
 	if (!type->Proc.diverging && results->Tuple.variables.count != 0) {
 		// always require the results of `asm` templates
 		type->Proc.require_results = true;
+	}
+	if (ate->is_type_poly) {
+		type->Proc.is_polymorphic = true;
+	} else if (ate->is_specialization) {
+		for (Entity *ve : params->Tuple.variables) {
+			if (ve != nullptr && ve->kind == Entity_TypeName) {
+				type->Proc.is_polymorphic = true;
+				type->Proc.is_poly_specialized = true;
+				break;
+			}
+		}
 	}
 	entity->type   = type;
 	ate->proc_type = type;
@@ -4535,13 +4713,168 @@ gb_internal bool asm_eval_const_expr(Ast *expr, Array<AsmConstBinding> const *co
 	return false;
 }
 
+struct AsmTypeBinding {
+	String name;
+	Type * type;
+};
+
+gb_internal Type *asm_lookup_type_binding(Array<AsmTypeBinding> const *bindings, String name) {
+	if (bindings == nullptr) {
+		return nullptr;
+	}
+	for (AsmTypeBinding const &b : *bindings) {
+		if (b.name == name) {
+			return b.type;
+		}
+	}
+	return nullptr;
+}
+
+gb_internal bool asm_bind_type_param(
+	Array<AsmTypeBinding> *bindings,
+	String name,
+	Type *concrete,
+	Ast *err_node,
+	Entity *tmpl,
+	bool show_error
+) {
+	concrete = default_type(concrete);
+	if (concrete == nullptr || concrete == t_invalid || is_type_untyped(concrete) || is_type_polymorphic(concrete)) {
+		if (show_error && err_node != nullptr) {
+			error(err_node, "Cannot infer concrete type for polymorphic asm parameter '$%.*s' in '%.*s'",
+			      LIT(name), LIT(tmpl->token.string));
+		}
+		return false;
+	}
+	Type *prev = asm_lookup_type_binding(bindings, name);
+	if (prev != nullptr) {
+		if (!are_types_identical(prev, concrete)) {
+			if (show_error && err_node != nullptr) {
+				gbString sp = type_to_string(prev);
+				gbString sg = type_to_string(concrete);
+				error(err_node, "Conflicting type inference for polymorphic asm parameter '$%.*s' in '%.*s': got '%s' and '%s'",
+				      LIT(name), LIT(tmpl->token.string), sp, sg);
+				gb_string_free(sp);
+				gb_string_free(sg);
+			}
+			return false;
+		}
+		return true;
+	}
+	AsmTypeBinding tb = {};
+	tb.name = name;
+	tb.type = concrete;
+	array_add(bindings, tb);
+	return true;
+}
+
+gb_internal bool asm_infer_type_bindings_from_pattern(
+	Type *pattern,
+	Type *got,
+	Array<AsmTypeBinding> *bindings,
+	Ast *err_node,
+	Entity *tmpl,
+	bool show_error
+) {
+	if (pattern == nullptr || got == nullptr || got == t_invalid) {
+		return false;
+	}
+	if (!is_type_polymorphic(pattern)) {
+		return true;
+	}
+	Type *pg = pattern;
+	Type *gg = got;
+	switch (pg->kind) {
+	case Type_Generic: {
+		String nm = pg->Generic.name;
+		if (nm.len == 0 && pg->Generic.entity != nullptr) {
+			nm = pg->Generic.entity->token.string;
+		}
+		if (pg->Generic.specialized != nullptr) {
+			if (!asm_infer_type_bindings_from_pattern(pg->Generic.specialized, gg, bindings, err_node, tmpl, show_error)) {
+				return false;
+			}
+		}
+		return asm_bind_type_param(bindings, nm, gg, err_node, tmpl, show_error);
+	}
+	case Type_MultiPointer: {
+		Type *cg = core_type(gg);
+		if (cg->kind == Type_MultiPointer) {
+			return asm_infer_type_bindings_from_pattern(pg->MultiPointer.elem, cg->MultiPointer.elem, bindings, err_node, tmpl, show_error);
+		}
+		if (cg->kind == Type_Pointer) {
+			return asm_infer_type_bindings_from_pattern(pg->MultiPointer.elem, cg->Pointer.elem, bindings, err_node, tmpl, show_error);
+		}
+		if (show_error && err_node != nullptr) {
+			gbString sp = type_to_string(pattern);
+			gbString sg = type_to_string(got);
+			error(err_node, "Cannot match operand of type '%s' against asm template parameter pattern '%s' in '%.*s'",
+			      sg, sp, LIT(tmpl->token.string));
+			gb_string_free(sp);
+			gb_string_free(sg);
+		}
+		return false;
+	}
+	case Type_Pointer: {
+		Type *cg = core_type(gg);
+		if (cg->kind == Type_Pointer) {
+			return asm_infer_type_bindings_from_pattern(pg->Pointer.elem, cg->Pointer.elem, bindings, err_node, tmpl, show_error);
+		}
+		if (cg->kind == Type_MultiPointer) {
+			return asm_infer_type_bindings_from_pattern(pg->Pointer.elem, cg->MultiPointer.elem, bindings, err_node, tmpl, show_error);
+		}
+		if (show_error && err_node != nullptr) {
+			gbString sp = type_to_string(pattern);
+			gbString sg = type_to_string(got);
+			error(err_node, "Cannot match operand of type '%s' against asm template parameter pattern '%s' in '%.*s'",
+			      sg, sp, LIT(tmpl->token.string));
+			gb_string_free(sp);
+			gb_string_free(sg);
+		}
+		return false;
+	}
+	case Type_SimdVector: {
+		Type *cg = core_type(gg);
+		if (cg->kind != Type_SimdVector || (pg->SimdVector.generic_count == nullptr && pg->SimdVector.count != cg->SimdVector.count)) {
+			if (show_error && err_node != nullptr) {
+				gbString sp = type_to_string(pattern);
+				gbString sg = type_to_string(got);
+				error(err_node, "Cannot match operand of type '%s' against asm template parameter pattern '%s' in '%.*s'",
+				      sg, sp, LIT(tmpl->token.string));
+				gb_string_free(sp);
+				gb_string_free(sg);
+			}
+			return false;
+		}
+		return asm_infer_type_bindings_from_pattern(pg->SimdVector.elem, cg->SimdVector.elem, bindings, err_node, tmpl, show_error);
+	}
+	case Type_Array: {
+		Type *cg = core_type(gg);
+		if (cg->kind != Type_Array || (pg->Array.generic_count == nullptr && pg->Array.count != cg->Array.count)) {
+			if (show_error && err_node != nullptr) {
+				gbString sp = type_to_string(pattern);
+				gbString sg = type_to_string(got);
+				error(err_node, "Cannot match operand of type '%s' against asm template parameter pattern '%s' in '%.*s'",
+				      sg, sp, LIT(tmpl->token.string));
+				gb_string_free(sp);
+				gb_string_free(sg);
+			}
+			return false;
+		}
+		return asm_infer_type_bindings_from_pattern(pg->Array.elem, cg->Array.elem, bindings, err_node, tmpl, show_error);
+	}
+	}
+	return true;
+}
+
 struct AsmMacroBinding {
 	String     name;
 	Ast *      ast;       // cloned template AST node to substitute (Ident, AsmRegister, BasicLit, etc.)
-	Entity *   entity;    // resolved caller Entity* if register/param/scratch/view/polyconst
+	Entity *   entity;    // resolved caller Entity* if register/param/scratch/view/polyconst/type
 	i32        decl_idx;  // caller decl index if entity is in caller decls, else -1
 	Type *     type;
 	bool       is_imm;
+	bool       is_type;
 	bool       has_const;
 	ExactValue const_val;
 };
@@ -4549,7 +4882,9 @@ struct AsmMacroBinding {
 struct AsmMacroParamInfo {
 	String name;
 	Type * type;
+	Ast *  type_ast;
 	bool   is_imm;
+	bool   is_type_param;
 	String pin;
 	String pin_flag;
 };
@@ -4740,7 +5075,9 @@ gb_internal Ast *asm_macro_subst_expr(
 			if (rep->kind == Ast_Ident && b->entity != nullptr) {
 				rep->Ident.entity = b->entity;
 			}
-			if (!b->has_const) {
+			if (b->is_type) {
+				rep->tav = {};
+			} else if (!b->has_const) {
 				rep->tav = {};
 			} else if (b->ast != nullptr && b->ast->tav.mode == Addressing_Constant) {
 				rep->tav = b->ast->tav;
@@ -4850,8 +5187,64 @@ gb_internal Ast *asm_macro_subst_expr(
 		}
 		return cloned;
 	}
+	case Ast_CallExpr: {
+		Ast *cloned = clone_ast(node, nullptr);
+		cloned->CallExpr.proc = asm_macro_subst_expr(node->CallExpr.proc, bindings, label_map, macro_outer_scope, call_pos);
+		for_array(ai, cloned->CallExpr.args) {
+			cloned->CallExpr.args[ai] = asm_macro_subst_expr(node->CallExpr.args[ai], bindings, label_map, macro_outer_scope, call_pos);
+		}
+		cloned->tav = {};
+		return cloned;
+	}
+	case Ast_ArrayType: {
+		Ast *cloned = clone_ast(node, nullptr);
+		cloned->ArrayType.count = asm_macro_subst_expr(node->ArrayType.count, bindings, label_map, macro_outer_scope, call_pos);
+		cloned->ArrayType.elem  = asm_macro_subst_expr(node->ArrayType.elem,  bindings, label_map, macro_outer_scope, call_pos);
+		cloned->tav = {};
+		return cloned;
+	}
+	case Ast_PointerType: {
+		Ast *cloned = clone_ast(node, nullptr);
+		cloned->PointerType.type = asm_macro_subst_expr(node->PointerType.type, bindings, label_map, macro_outer_scope, call_pos);
+		cloned->tav = {};
+		return cloned;
+	}
+	case Ast_MultiPointerType: {
+		Ast *cloned = clone_ast(node, nullptr);
+		cloned->MultiPointerType.type = asm_macro_subst_expr(node->MultiPointerType.type, bindings, label_map, macro_outer_scope, call_pos);
+		cloned->tav = {};
+		return cloned;
+	}
 	}
 	return clone_ast(node, nullptr);
+}
+
+gb_internal bool asm_cond_has_unbound_imm(Ast *expr, Array<AsmMacroBinding> const *bindings) {
+	if (expr == nullptr) {
+		return false;
+	}
+	switch (expr->kind) {
+	case Ast_Ident:
+		if (AsmMacroBinding const *b = asm_macro_find_binding(bindings, expr->Ident.token.string)) {
+			return b->is_imm && !b->has_const;
+		}
+		return false;
+	case Ast_ParenExpr:
+		return asm_cond_has_unbound_imm(expr->ParenExpr.expr, bindings);
+	case Ast_UnaryExpr:
+		return asm_cond_has_unbound_imm(expr->UnaryExpr.expr, bindings);
+	case Ast_BinaryExpr:
+		return asm_cond_has_unbound_imm(expr->BinaryExpr.left, bindings) ||
+		       asm_cond_has_unbound_imm(expr->BinaryExpr.right, bindings);
+	case Ast_CallExpr:
+		for (Ast *arg : expr->CallExpr.args) {
+			if (asm_cond_has_unbound_imm(arg, bindings)) {
+				return true;
+			}
+		}
+		return false;
+	}
+	return false;
 }
 
 gb_internal void asm_macro_collect_used_idents(Ast *node, StringSet *used) {
@@ -4940,10 +5333,16 @@ gb_internal void asm_macro_collect_params_from_field_list(
 	isize t_idx = 0;
 	for (Ast *param : fl->list) {
 		ast_node(field, Field, param);
+		bool is_typeid = field->type != nullptr && field->type->kind == Ast_TypeidType;
 		for (Ast *name_node : field->names) {
 			bool is_imm = false;
+			bool is_type_param = false;
 			if (name_node->kind == Ast_PolyType) {
-				is_imm = true;
+				if (is_typeid) {
+					is_type_param = true;
+				} else {
+					is_imm = true;
+				}
 				name_node = name_node->PolyType.type;
 			}
 			if (name_node == nullptr || name_node->kind != Ast_Ident) {
@@ -4957,7 +5356,9 @@ gb_internal void asm_macro_collect_params_from_field_list(
 			AsmMacroParamInfo info = {};
 			info.name = name_node->Ident.token.string;
 			info.type = pt;
+			info.type_ast = field->type;
 			info.is_imm = is_imm;
+			info.is_type_param = is_type_param;
 			array_add(out_params, info);
 		}
 	}
@@ -5087,6 +5488,10 @@ gb_internal void asm_expand_macro_call(
 	macro_type_ctx.scope = macro_decl_scope;
 	macro_type_ctx.decl = md;
 
+	// Save raw spec ASTs for type-poly scratch resolution after $V inference
+	auto scratch_type_asts = array_make<Ast *>(heap_allocator());
+	defer (array_free(&scratch_type_asts));
+
 	for (Ast *spec_ : mat->specs) {
 		if (spec_ == nullptr || spec_->kind != Ast_AsmSpec) {
 			continue;
@@ -5111,8 +5516,11 @@ gb_internal void asm_expand_macro_call(
 			ti.pin = pin;
 			array_add(&ties, ti);
 		} else if (spec->type != nullptr) {
-			Ast *cloned_type = clone_ast(spec->type, nullptr);
-			Type *st = check_type(&macro_type_ctx, cloned_type);
+			Type *st = t_invalid;
+			if (!mate->is_type_poly) {
+				Ast *cloned_type = clone_ast(spec->type, nullptr);
+				st = check_type(&macro_type_ctx, cloned_type);
+			}
 			AsmMacroScratchInfo si = {};
 			si.name = sname;
 			si.type = st;
@@ -5120,6 +5528,7 @@ gb_internal void asm_expand_macro_call(
 			si.pin_flag = pin_flag;
 			si.view_of = view_of;
 			array_add(&scratches, si);
+			array_add(&scratch_type_asts, spec->type);
 		} else if (pin.len != 0) {
 			if (pin_flag.len != 0) {
 				error(call_node, "Asm macro '%.*s' parameter '%.*s' uses flag pin '%%%.*s.%.*s' which cannot be expanded inline",
@@ -5139,9 +5548,159 @@ gb_internal void asm_expand_macro_call(
 	auto bindings = array_make<AsmMacroBinding>(heap_allocator());
 	defer (array_free(&bindings));
 
+	auto type_bindings = array_make<AsmTypeBinding>(heap_allocator());
+	defer (array_free(&type_bindings));
+
+	auto sub_args = array_make<Ast *>(heap_allocator(), 0, in_params.count);
+	auto arg_ops  = array_make<Operand>(heap_allocator(), 0, in_params.count);
+	auto sub_lhs  = array_make<Ast *>(heap_allocator(), 0, out_params.count);
+	auto lhs_ops  = array_make<Operand>(heap_allocator(), 0, out_params.count);
+	defer (array_free(&sub_args));
+	defer (array_free(&arg_ops));
+	defer (array_free(&sub_lhs));
+	defer (array_free(&lhs_ops));
+
 	CheckerContext caller_param_ctx = *ctx;
 	caller_param_ctx.scope = state->caller_ate->param_scope;
 	TokenPos call_pos = (outer_call_pos.file_id != 0) ? outer_call_pos : ast_token(call_node).pos;
+
+	Scope *macro_eval_scope = nullptr;
+
+	// If the macro is type-polymorphic, evaluate caller operands first, infer $V across all args/outputs,
+	// build macro_eval_scope with bound Entity_TypeName entries, and resolve param/output/scratch types.
+	if (mate->is_type_poly) {
+		bool infer_ok = true;
+		for_array(i, in_params) {
+			AsmMacroParamInfo const &pi = in_params[i];
+			Ast *raw_arg = mc->args[i];
+			Ast *s_arg = outer_bindings
+				? asm_macro_subst_expr(raw_arg, outer_bindings, outer_label_map, outer_macro_scope, call_pos)
+				: clone_ast(raw_arg, nullptr);
+			if (s_arg != nullptr && s_arg->kind != Ast_AsmRegister) {
+				s_arg->tav = {};
+			}
+			array_add(&sub_args, s_arg);
+
+			Operand op = {};
+			if (pi.is_type_param) {
+				check_expr_or_type(&caller_param_ctx, &op, s_arg);
+				if (op.mode != Addressing_Type) {
+					error(raw_arg, "Asm macro '%.*s' type parameter '$%.*s' expects a type",
+					      LIT(macro->token.string), LIT(pi.name));
+					infer_ok = false;
+				} else if (!asm_bind_type_param(&type_bindings, pi.name, op.type, raw_arg, macro, true)) {
+					infer_ok = false;
+				}
+			} else if (pi.is_imm) {
+				ExactValue ev = {};
+				if (asm_eval_const_expr(s_arg, nullptr, state->caller_ate->param_scope, &ev)) {
+					op.mode = Addressing_Constant;
+					op.type = (ev.kind == ExactValue_Bool ? t_untyped_bool :
+					          (ev.kind == ExactValue_Integer ? t_untyped_integer :
+					          (ev.kind == ExactValue_Float ? t_untyped_float : t_invalid)));
+					op.value = ev;
+					op.expr = s_arg;
+				} else {
+					check_expr(&caller_param_ctx, &op, s_arg);
+				}
+				if (op.mode != Addressing_Invalid && is_type_polymorphic(pi.type)) {
+					if (!asm_infer_type_bindings_from_pattern(pi.type, op.type, &type_bindings, raw_arg, macro, true)) {
+						infer_ok = false;
+					}
+				}
+			} else {
+				check_asm_instruction_operand(asm_ctx, &caller_param_ctx, state->caller_entity, &op, s_arg, false);
+				if (op.mode == Addressing_Invalid || op.type == nullptr || op.type == t_invalid) {
+					infer_ok = false;
+				} else if (op.mode != Addressing_Constant && is_type_polymorphic(pi.type)) {
+					if (!asm_infer_type_bindings_from_pattern(pi.type, op.type, &type_bindings, raw_arg, macro, true)) {
+						infer_ok = false;
+					}
+				}
+			}
+			array_add(&arg_ops, op);
+		}
+		for_array(i, out_params) {
+			AsmMacroParamInfo const &po = out_params[i];
+			Ast *raw_dst = mc->lhs[i];
+			Ast *s_dst = outer_bindings
+				? asm_macro_subst_expr(raw_dst, outer_bindings, outer_label_map, outer_macro_scope, call_pos)
+				: clone_ast(raw_dst, nullptr);
+			if (s_dst != nullptr && s_dst->kind != Ast_AsmRegister) {
+				s_dst->tav = {};
+			}
+			array_add(&sub_lhs, s_dst);
+
+			Operand op = {};
+			check_asm_instruction_operand(asm_ctx, &caller_param_ctx, state->caller_entity, &op, s_dst, false);
+			if (op.mode == Addressing_Invalid || op.type == nullptr || op.type == t_invalid) {
+				infer_ok = false;
+			} else if (op.mode != Addressing_Constant && is_type_polymorphic(po.type)) {
+				if (!asm_infer_type_bindings_from_pattern(po.type, op.type, &type_bindings, raw_dst, macro, true)) {
+					infer_ok = false;
+				}
+			}
+			array_add(&lhs_ops, op);
+		}
+
+		for (String const &pname : mate->poly_type_names) {
+			if (asm_lookup_type_binding(&type_bindings, pname) == nullptr) {
+				error(call_node, "Could not infer polymorphic type parameter '$%.*s' for asm macro '%.*s'",
+				      LIT(pname), LIT(macro->token.string));
+				infer_ok = false;
+			}
+		}
+		if (!infer_ok) {
+			state->ok = false;
+			return;
+		}
+
+		macro_eval_scope = create_scope(ctx->info, macro_decl_scope);
+		for (AsmTypeBinding const &tb : type_bindings) {
+			Token ttok = make_token_ident(tb.name);
+			ttok.pos = call_pos;
+			Entity *te = alloc_entity_type_name(macro_eval_scope, ttok, tb.type);
+			te->TypeName.is_type_alias = true;
+			te->state = EntityState_Resolved;
+			scope_insert(macro_eval_scope, te);
+		}
+		macro_type_ctx.scope = macro_eval_scope;
+		macro_type_ctx.allow_polymorphic_types = false;
+
+		for (AsmMacroParamInfo &pi : in_params) {
+			if (pi.is_type_param) {
+				pi.type = asm_lookup_type_binding(&type_bindings, pi.name);
+			} else if (pi.type_ast != nullptr && is_type_polymorphic(pi.type)) {
+				Ast *rt = asm_rewrite_poly_type_ast(clone_ast(pi.type_ast, nullptr));
+				pi.type = check_type(&macro_type_ctx, rt);
+				if (!pi.is_imm && !check_asm_parameter_type(call_node, pi.type)) {
+					state->ok = false;
+					return;
+				}
+			}
+		}
+		for (AsmMacroParamInfo &po : out_params) {
+			if (po.type_ast != nullptr && is_type_polymorphic(po.type)) {
+				Ast *rt = asm_rewrite_poly_type_ast(clone_ast(po.type_ast, nullptr));
+				po.type = check_type(&macro_type_ctx, rt);
+				if (!check_asm_parameter_type(call_node, po.type)) {
+					state->ok = false;
+					return;
+				}
+			}
+		}
+		for_array(i, scratches) {
+			Ast *rt = asm_rewrite_poly_type_ast(clone_ast(scratch_type_asts[i], nullptr));
+			scratches[i].type = check_type(&macro_type_ctx, rt);
+		}
+	} else {
+		for_array(i, scratches) {
+			if (scratches[i].type == nullptr) {
+				Ast *cloned_type = clone_ast(scratch_type_asts[i], nullptr);
+				scratches[i].type = check_type(&macro_type_ctx, cloned_type);
+			}
+		}
+	}
 
 	auto check_pin_match = [&](String param_name, String want_pin, Ast *arg_ast, Entity *arg_entity, i32 arg_di) -> bool {
 		if (want_pin.len == 0) {
@@ -5175,16 +5734,41 @@ gb_internal void asm_expand_macro_call(
 	for_array(i, in_params) {
 		AsmMacroParamInfo const &pi = in_params[i];
 		Ast *raw_arg = mc->args[i];
-		Ast *sub_arg = outer_bindings
-			? asm_macro_subst_expr(raw_arg, outer_bindings, outer_label_map, outer_macro_scope, call_pos)
-			: clone_ast(raw_arg, nullptr);
-		if (sub_arg != nullptr && sub_arg->kind != Ast_AsmRegister) {
+		Ast *sub_arg = mate->is_type_poly
+			? sub_args[i]
+			: (outer_bindings
+				? asm_macro_subst_expr(raw_arg, outer_bindings, outer_label_map, outer_macro_scope, call_pos)
+				: clone_ast(raw_arg, nullptr));
+		if (!mate->is_type_poly && sub_arg != nullptr && sub_arg->kind != Ast_AsmRegister) {
 			sub_arg->tav = {};
+		}
+
+		if (pi.is_type_param) {
+			continue;
 		}
 
 		if (pi.is_imm) {
 			ExactValue ev = {};
-			if (asm_eval_const_expr(sub_arg, nullptr, state->caller_ate->param_scope, &ev)) {
+			if (mate->is_type_poly) {
+				Operand op = arg_ops[i];
+				if (op.mode == Addressing_Constant) {
+					check_assignment(&caller_param_ctx, &op, pi.type, str_lit("asm macro immediate argument"));
+					if (op.mode == Addressing_Invalid) {
+						state->ok = false;
+						continue;
+					}
+					Ast *const_ast = asm_macro_synth_const_ast(op.value, call_pos, sub_arg);
+					AsmMacroBinding b = {};
+					b.name = pi.name;
+					b.ast = const_ast;
+					b.type = pi.type;
+					b.is_imm = true;
+					b.has_const = true;
+					b.const_val = op.value;
+					array_add(&bindings, b);
+					continue;
+				}
+			} else if (asm_eval_const_expr(sub_arg, nullptr, state->caller_ate->param_scope, &ev)) {
 				Operand imm_op = {};
 				imm_op.mode = Addressing_Constant;
 				imm_op.type = is_type_boolean(pi.type) ? t_untyped_bool :
@@ -5209,7 +5793,11 @@ gb_internal void asm_expand_macro_call(
 				continue;
 			}
 			Operand op = {};
-			check_expr(&caller_param_ctx, &op, sub_arg);
+			if (mate->is_type_poly) {
+				op = arg_ops[i];
+			} else {
+				check_expr(&caller_param_ctx, &op, sub_arg);
+			}
 			if (op.mode == Addressing_Constant) {
 				check_assignment(&caller_param_ctx, &op, pi.type, str_lit("asm macro immediate argument"));
 				if (op.mode == Addressing_Invalid) {
@@ -5260,7 +5848,11 @@ gb_internal void asm_expand_macro_call(
 
 		// Register or pointer operand
 		Operand op = {};
-		check_asm_instruction_operand(asm_ctx, &caller_param_ctx, state->caller_entity, &op, sub_arg, false);
+		if (mate->is_type_poly) {
+			op = arg_ops[i];
+		} else {
+			check_asm_instruction_operand(asm_ctx, &caller_param_ctx, state->caller_entity, &op, sub_arg, false);
+		}
 		if (op.mode == Addressing_Invalid || op.type == nullptr || op.type == t_invalid) {
 			state->ok = false;
 			continue;
@@ -5305,14 +5897,20 @@ gb_internal void asm_expand_macro_call(
 	for_array(i, out_params) {
 		AsmMacroParamInfo const &po = out_params[i];
 		Ast *raw_dst = mc->lhs[i];
-		Ast *sub_dst = outer_bindings
-			? asm_macro_subst_expr(raw_dst, outer_bindings, outer_label_map, outer_macro_scope, call_pos)
-			: clone_ast(raw_dst, nullptr);
-		if (sub_dst != nullptr && sub_dst->kind != Ast_AsmRegister) {
+		Ast *sub_dst = mate->is_type_poly
+			? sub_lhs[i]
+			: (outer_bindings
+				? asm_macro_subst_expr(raw_dst, outer_bindings, outer_label_map, outer_macro_scope, call_pos)
+				: clone_ast(raw_dst, nullptr));
+		if (!mate->is_type_poly && sub_dst != nullptr && sub_dst->kind != Ast_AsmRegister) {
 			sub_dst->tav = {};
 		}
 		Operand op = {};
-		check_asm_instruction_operand(asm_ctx, &caller_param_ctx, state->caller_entity, &op, sub_dst, false);
+		if (mate->is_type_poly) {
+			op = lhs_ops[i];
+		} else {
+			check_asm_instruction_operand(asm_ctx, &caller_param_ctx, state->caller_entity, &op, sub_dst, false);
+		}
 		if (op.mode == Addressing_Invalid || op.type == nullptr || op.type == t_invalid) {
 			state->ok = false;
 			continue;
@@ -5417,6 +6015,27 @@ gb_internal void asm_expand_macro_call(
 		}
 	}
 
+	// Populate macro_eval_scope with bound type params, const immediates, and value params
+	// so `when` conditions referencing V, size_of(V), type_of(a), etc. fold cleanly.
+	if (macro_eval_scope != nullptr) {
+		for (AsmMacroBinding const &b : bindings) {
+			if (asm_scope_lookup_current(macro_eval_scope, b.name) != nullptr) {
+				continue;
+			}
+			Token btok = make_token_ident(b.name);
+			btok.pos = call_pos;
+			if (b.is_imm && b.has_const && b.type != nullptr && b.type != t_invalid) {
+				Entity *ce = alloc_entity_constant(macro_eval_scope, btok, b.type, b.const_val);
+				ce->state = EntityState_Resolved;
+				scope_insert(macro_eval_scope, ce);
+			} else if (!b.is_imm && !b.is_type && b.type != nullptr && b.type != t_invalid) {
+				Entity *ve = alloc_entity_param(macro_eval_scope, btok, b.type, false, true);
+				ve->state = EntityState_Resolved;
+				scope_insert(macro_eval_scope, ve);
+			}
+		}
+	}
+
 	// Helper lambda to filter dead `when` branches without expanding nested macros yet
 	auto filter_when_lambda = [&](auto &&self, Slice<Ast *> const &list, Array<Ast *> *out) -> void {
 		for (Ast *node : list) {
@@ -5426,7 +6045,22 @@ gb_internal void asm_expand_macro_call(
 			if (node->kind == Ast_WhenStmt) {
 				AstWhenStmt *ws = &node->WhenStmt;
 				ExactValue cv = {};
-				if (asm_eval_const_expr(ws->cond, &const_bindings, macro_decl_scope, &cv) && cv.kind == ExactValue_Bool) {
+				bool have_cv = asm_eval_const_expr(ws->cond, &const_bindings, macro_decl_scope, &cv) && cv.kind == ExactValue_Bool;
+				if (!have_cv && macro_eval_scope != nullptr && !asm_cond_has_unbound_imm(ws->cond, &bindings)) {
+					CheckerContext eval_ctx = *ctx;
+					eval_ctx.scope = macro_eval_scope;
+					eval_ctx.decl = md;
+					eval_ctx.allow_polymorphic_types = false;
+					Ast *cond_clone = clone_ast(ws->cond, nullptr);
+					cond_clone->tav = {};
+					Operand op = {};
+					check_expr(&eval_ctx, &op, cond_clone);
+					if (op.mode == Addressing_Constant && op.value.kind == ExactValue_Bool) {
+						cv = op.value;
+						have_cv = true;
+					}
+				}
+				if (have_cv) {
 					if (cv.value_bool) {
 						if (ws->body != nullptr && ws->body->kind == Ast_BlockStmt) {
 							self(self, ws->body->BlockStmt.stmts, out);
@@ -5446,6 +6080,31 @@ gb_internal void asm_expand_macro_call(
 		}
 	};
 	filter_when_lambda(filter_when_lambda, mat->instructions, &active_raw);
+
+	// Add bound type parameters as freshened `__asm_t<id>_<name>` aliases in caller's param_scope
+	// so preserved dynamic `when` conditions referencing V (e.g. `size_of(V) == 8 && ROUND`) resolve
+	// cleanly in the caller's scope without name collisions.
+	if (macro_eval_scope != nullptr) {
+		for (AsmTypeBinding const &tb : type_bindings) {
+			String fresh_tname = asm_synth_name("__asm_t", macro_id, tb.name);
+			Token ttok = make_token_ident(fresh_tname);
+			ttok.pos = call_pos;
+			Entity *te = alloc_entity_type_name(state->caller_ate->param_scope, ttok, tb.type);
+			te->TypeName.is_type_alias = true;
+			te->state = EntityState_Resolved;
+			te->flags |= EntityFlag_Used;
+			scope_insert(state->caller_ate->param_scope, te);
+
+			AsmMacroBinding b = {};
+			b.name = tb.name;
+			b.ast = asm_macro_synth_ident(te, call_pos, fresh_tname);
+			b.entity = te;
+			b.decl_idx = -1;
+			b.type = tb.type;
+			b.is_type = true;
+			array_add(&bindings, b);
+		}
+	}
 
 	StringSet used_idents = {};
 	string_set_init(&used_idents);
@@ -6896,6 +7555,10 @@ gb_internal void check_asm_template_from_entity(CheckerContext *c, Entity *e, De
 	if (!check_asm_template_signature(c, e, d)) {
 		return;
 	}
+	if (e->AsmTemplate->is_type_poly) {
+		// Body is checked per concrete specialization or inline macro expansion.
+		return;
+	}
 	switch (build_context.metrics.arch) {
 	case TargetArch_amd64:
 	case TargetArch_i386:
@@ -6936,4 +7599,185 @@ gb_internal void check_asm_template_body_from_entity(CheckerContext *c, Entity *
 
 	add_deps_from_child_to_parent(d);
 	e->flags |= EntityFlag_ProcBodyChecked;
+}
+
+gb_internal Entity *asm_specialize_type_poly_template(
+	CheckerContext *c,
+	Entity *base_entity,
+	Array<Operand> *ordered_operands,
+	Ast *call,
+	bool show_error
+) {
+	GB_ASSERT(base_entity != nullptr && base_entity->kind == Entity_AsmTemplate);
+	EntityAsmTemplate *base_ate = base_entity->AsmTemplate;
+	GB_ASSERT(base_ate != nullptr && base_ate->is_type_poly);
+
+	DeclInfo *base_decl = decl_info_of_entity(base_entity);
+	if (base_ate->proc_type == nullptr || base_ate->proc_type->kind != Type_Proc) {
+		return nullptr;
+	}
+	TypeProc *base_pt = &base_ate->proc_type->Proc;
+	if (base_pt->params == nullptr || base_pt->params->kind != Type_Tuple) {
+		return nullptr;
+	}
+
+	auto type_bindings = array_make<AsmTypeBinding>(heap_allocator());
+	defer (array_free(&type_bindings));
+
+	auto &vars = base_pt->params->Tuple.variables;
+	for_array(i, vars) {
+		if (i >= ordered_operands->count) {
+			break;
+		}
+		Entity *param = vars[i];
+		Operand *o = &(*ordered_operands)[i];
+		if (param->kind == Entity_TypeName) {
+			if (o->mode != Addressing_Type) {
+				if (show_error) {
+					error(o->expr ? o->expr : call, "Expected a type for asm type parameter '$%.*s' in '%.*s'",
+					      LIT(param->token.string), LIT(base_entity->token.string));
+				}
+				return nullptr;
+			}
+			if (!asm_bind_type_param(&type_bindings, param->token.string, o->type, o->expr ? o->expr : call, base_entity, show_error)) {
+				return nullptr;
+			}
+			continue;
+		}
+		if (!is_type_polymorphic(param->type)) {
+			continue;
+		}
+		Type *infer_type = o->type;
+		if (o->deferred_untyped_arg) {
+			Operand tmp = {};
+			check_expr_with_type_hint(c, &tmp, o->expr, nullptr);
+			if (tmp.mode == Addressing_Invalid || tmp.type == nullptr || tmp.type == t_invalid) {
+				return nullptr;
+			}
+			infer_type = tmp.type;
+		} else if (o->mode == Addressing_Invalid || infer_type == nullptr || infer_type == t_invalid) {
+			return nullptr;
+		}
+		if (!asm_infer_type_bindings_from_pattern(param->type, infer_type, &type_bindings, o->expr ? o->expr : call, base_entity, show_error)) {
+			return nullptr;
+		}
+	}
+
+	auto key_types = array_make<Type *>(heap_allocator(), 0, base_ate->poly_type_names.count);
+	defer (array_free(&key_types));
+	for (String const &pname : base_ate->poly_type_names) {
+		Type *bt = asm_lookup_type_binding(&type_bindings, pname);
+		if (bt == nullptr) {
+			if (show_error) {
+				error(call, "Could not infer polymorphic type parameter '$%.*s' for asm template '%.*s'",
+				      LIT(pname), LIT(base_entity->token.string));
+			}
+			return nullptr;
+		}
+		array_add(&key_types, bt);
+	}
+
+	// Thread-safe lookup / reservation in base_ate->poly_specs
+	AsmPolySpecEntry *entry = nullptr;
+	bool need_build = false;
+	mutex_lock(&base_ate->spec_mutex);
+	for (AsmPolySpecEntry *existing : base_ate->poly_specs) {
+		if (existing->types.count != key_types.count) {
+			continue;
+		}
+		bool match = true;
+		for_array(k, key_types) {
+			if (!are_types_identical(existing->types[k], key_types[k])) {
+				match = false;
+				break;
+			}
+		}
+		if (match) {
+			entry = existing;
+			break;
+		}
+	}
+	if (entry == nullptr) {
+		entry = permanent_alloc_item<AsmPolySpecEntry>();
+		entry->types.allocator = heap_allocator();
+		for (Type *kt : key_types) {
+			array_add(&entry->types, kt);
+		}
+		array_add(&base_ate->poly_specs, entry);
+		need_build = true;
+	}
+	mutex_unlock(&base_ate->spec_mutex);
+
+	if (!need_build) {
+		wait_signal_until_available(&entry->ready);
+		return entry->entity;
+	}
+
+	Scope *base_decl_scope = (base_decl != nullptr && base_decl->scope != nullptr) ? base_decl->scope : base_entity->scope;
+	Ast *cloned_node = clone_ast(base_ate->node, nullptr);
+	AstAsmTemplate *cat = &cloned_node->AsmTemplate;
+	if (cat->signature != nullptr && cat->signature->kind == Ast_ProcType) {
+		AstProcType *cpt = &cat->signature->ProcType;
+		if (cpt->params != nullptr && cpt->params->kind == Ast_FieldList) {
+			for (Ast *fnode : cpt->params->FieldList.list) {
+				if (fnode != nullptr && fnode->kind == Ast_Field && fnode->Field.type != nullptr &&
+				    fnode->Field.type->kind != Ast_TypeidType) {
+					fnode->Field.type = asm_rewrite_poly_type_ast(fnode->Field.type);
+				}
+			}
+		}
+		if (cpt->results != nullptr && cpt->results->kind == Ast_FieldList) {
+			for (Ast *fnode : cpt->results->FieldList.list) {
+				if (fnode != nullptr && fnode->kind == Ast_Field && fnode->Field.type != nullptr) {
+					fnode->Field.type = asm_rewrite_poly_type_ast(fnode->Field.type);
+				}
+			}
+		}
+	}
+
+	DeclInfo *sd = make_decl_info(base_decl_scope, nullptr);
+	sd->init_expr = cloned_node;
+	sd->scope = base_decl_scope;
+	if (base_decl != nullptr) {
+		sd->attributes = base_decl->attributes;
+	}
+
+	Entity *spec = alloc_entity_asm_template(base_decl_scope, base_entity->token, nullptr, cloned_node);
+	spec->decl_info = sd;
+	spec->file = base_entity->file;
+	spec->pkg  = base_entity->pkg;
+	spec->AsmTemplate->is_specialization = true;
+	spec->AsmTemplate->param_scope = create_scope(c->info, base_decl_scope);
+	spec->AsmTemplate->label_scope = create_scope(c->info, base_decl_scope);
+
+	for (AsmTypeBinding const &tb : type_bindings) {
+		Token ttok = make_token_ident(tb.name);
+		ttok.pos = base_entity->token.pos;
+		Entity *te = alloc_entity_type_name(spec->AsmTemplate->param_scope, ttok, tb.type);
+		te->TypeName.is_type_alias = true;
+		te->state = EntityState_Resolved;
+		scope_insert(spec->AsmTemplate->param_scope, te);
+	}
+
+	CheckerContext sctx = *c;
+	sctx.scope = base_decl_scope;
+	sctx.decl  = sd;
+	sctx.file  = base_entity->file ? base_entity->file : c->file;
+	sctx.pkg   = sctx.file ? sctx.file->pkg : c->pkg;
+	sctx.no_polymorphic_errors = !show_error;
+	sctx.hide_polymorphic_errors = !show_error;
+	sctx.asm_templates_to_check = nullptr;
+	sctx.allow_polymorphic_types = false;
+
+	if (check_asm_template_signature(&sctx, spec, sd)) {
+		check_asm_template_body_from_entity(&sctx, spec);
+		spec->state.store(EntityState_Resolved);
+		entry->entity = spec;
+	} else {
+		spec->state.store(EntityState_Resolved);
+		entry->entity = nullptr;
+	}
+
+	wait_signal_set(&entry->ready);
+	return entry->entity;
 }

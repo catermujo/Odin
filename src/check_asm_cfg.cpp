@@ -1,8 +1,54 @@
 // check_asm_cfg.cpp
 
 enum {
-	ASM_WIDTH_REG_COUNT = 16
+	ASM_WIDTH_REG_COUNT = 16,
+	ASM_CFG_MAX_DECLS   = 256,
 };
+
+struct AsmParamMask {
+	u64 w[4];
+};
+
+gb_internal AsmParamMask asm_pm_zero(void) {
+	AsmParamMask m = {};
+	return m;
+}
+gb_internal bool asm_pm_equal(AsmParamMask const &a, AsmParamMask const &b) {
+	return a.w[0] == b.w[0] && a.w[1] == b.w[1] && a.w[2] == b.w[2] && a.w[3] == b.w[3];
+}
+gb_internal bool asm_pm_test(AsmParamMask const &m, i32 bit) {
+	u32 u = cast(u32)bit;
+	return ((m.w[u >> 6] >> (u & 63u)) & 1ull) != 0;
+}
+gb_internal void asm_pm_set(AsmParamMask *m, i32 bit) {
+	u32 u = cast(u32)bit;
+	m->w[u >> 6] |= 1ull << (u & 63u);
+}
+gb_internal AsmParamMask asm_pm_or(AsmParamMask const &a, AsmParamMask const &b) {
+	AsmParamMask r = {};
+	for (i32 i = 0; i < 4; i++) {
+		r.w[i] = a.w[i] | b.w[i];
+	}
+	return r;
+}
+gb_internal AsmParamMask asm_pm_andnot(AsmParamMask const &a, AsmParamMask const &b) {
+	AsmParamMask r = {};
+	for (i32 i = 0; i < 4; i++) {
+		r.w[i] = a.w[i] & ~b.w[i];
+	}
+	return r;
+}
+gb_internal void asm_pm_or_eq(AsmParamMask *a, AsmParamMask const &b) {
+	for (i32 i = 0; i < 4; i++) {
+		a->w[i] |= b.w[i];
+	}
+}
+gb_internal AsmParamMask asm_pm_without_bit(AsmParamMask const &a, i32 bit) {
+	AsmParamMask r = a;
+	u32 u = cast(u32)bit;
+	r.w[u >> 6] &= ~(1ull << (u & 63u));
+	return r;
+}
 
 // Sub-register width tracking
 // 0 means "this instruction does not read/write that named register"
@@ -147,7 +193,7 @@ struct AsmCfg {
 	Array<i32>            bit_to_decl;     // dense bit index -> decl total_index
 	Array<u16>            decl_pin_bit;    // indexed by decl total_index
 	i32                   non_view_count;
-	u64                   universe_pm;
+	AsmParamMask          universe_pm;
 };
 
 gb_internal void asm_cfg_init(AsmCfg *cfg) {
@@ -216,7 +262,7 @@ gb_internal u16 asm_decl_resolve_flag_bit(AsmCtx *asm_ctx, AsmTemplateEntityDecl
 template <typename AsmCtx>
 gb_internal void asm_cfg_populate_decls(AsmCtx *asm_ctx, AsmCfg *cfg, Entity *entity) {
 	auto const &decls = entity->AsmTemplate->decls;
-	cfg->universe_pm = 0;
+	cfg->universe_pm = asm_pm_zero();
 
 	i32 non_view_count = 0;
 	array_resize(&cfg->decl_pin_bit, decls.count);
@@ -227,7 +273,7 @@ gb_internal void asm_cfg_populate_decls(AsmCtx *asm_ctx, AsmCfg *cfg, Entity *en
 		}
 	}
 	cfg->non_view_count = non_view_count;
-	if (non_view_count > 64) {
+	if (non_view_count > ASM_CFG_MAX_DECLS) {
 		// NOTE(bill): check_asm_cfg_analyse will err on this since it exceeds the maximum number of non-view declarations
 		return;
 	}
@@ -247,7 +293,7 @@ gb_internal void asm_cfg_populate_decls(AsmCtx *asm_ctx, AsmCfg *cfg, Entity *en
 			decl_to_bit[i] = b;
 			cfg->bit_to_decl[b] = cast(i32)i;
 			map_set(&cfg->entity_to_index, ed.entity, b);
-			cfg->universe_pm |= cast(u64)1 << b;
+			asm_pm_set(&cfg->universe_pm, b);
 		}
 	}
 	for_array(i, decls) {
@@ -429,7 +475,7 @@ gb_internal void check_asm_cfg_report_undef_reg(AsmCtx *asm_ctx, AsmCfg *cfg, En
 struct AsmDefs {
 	u16     regs;
 	u16     flags;
-	u64     param_bytes[64];
+	u64     param_bytes[ASM_CFG_MAX_DECLS];
 	AsmRegW widths;
 };
 
@@ -443,7 +489,7 @@ gb_internal bool asm_defs_equal(AsmDefs const &a, AsmDefs const &b) {
 gb_internal void asm_defs_meet(AsmDefs *a, AsmDefs const &b) {
 	a->regs  &= b.regs;
 	a->flags &= b.flags;
-	for (i32 idx = 0; idx < 64; idx++) {
+	for (i32 idx = 0; idx < ASM_CFG_MAX_DECLS; idx++) {
 		a->param_bytes[idx] &= b.param_bytes[idx];
 	}
 	for (i32 idx = 0; idx < ASM_WIDTH_REG_COUNT; idx++) {
@@ -492,8 +538,8 @@ gb_internal void check_asm_cfg_analyse(AsmCtx *asm_ctx, AsmCfg *cfg, Entity *ent
 		return;
 	}
 
-	if (cfg->non_view_count > 64) {
-		error(entity->token, "'asm' templates cannot have more than 64 non-view parameter declarations, got %d", cfg->non_view_count);
+	if (cfg->non_view_count > ASM_CFG_MAX_DECLS) {
+		error(entity->token, "'asm' templates cannot have more than %d non-view parameter declarations, got %d", ASM_CFG_MAX_DECLS, cfg->non_view_count);
 		return;
 	}
 	u16 const REG_TOP = asm_ctx->CLOBBER_REGS_NAMED;
@@ -503,7 +549,7 @@ gb_internal void check_asm_cfg_analyse(AsmCtx *asm_ctx, AsmCfg *cfg, Entity *ent
 	AsmDefs top = {};
 	top.regs  = REG_TOP;
 	top.flags = cast(u16)~cast(u16)0;
-	for (i32 idx = 0; idx < 64; idx++) {
+	for (i32 idx = 0; idx < ASM_CFG_MAX_DECLS; idx++) {
 		top.param_bytes[idx] = ~0ull;
 	}
 	gb_memset(&top.widths, 0xff, gb_size_of(top.widths));
@@ -949,19 +995,20 @@ gb_internal i32 asm_ctz_u64(u64 x) {
 	return n;
 }
 
-gb_internal void asm_cfg_param_masks(AsmCfg *cfg, AsmInstructionFacts *f, u64 *read_m_, u64 *write_any_m_, u64 *full_kill_m_) {
-	u64 read_m = 0, write_any_m = 0, full_kill_m = 0;
+gb_internal void asm_cfg_param_masks(AsmCfg *cfg, AsmInstructionFacts *f, AsmParamMask *read_m_, AsmParamMask *write_any_m_, AsmParamMask *full_kill_m_) {
+	AsmParamMask read_m = asm_pm_zero();
+	AsmParamMask write_any_m = asm_pm_zero();
+	AsmParamMask full_kill_m = asm_pm_zero();
 	for (Entity *pe : f->read_params) {
 		if (i32 *ix = map_get(&cfg->entity_to_index, pe)) {
-			read_m |= cast(u64)1 << *ix;
+			asm_pm_set(&read_m, *ix);
 		}
 	}
 	for_array(k, f->gen_params) {
 		if (i32 *ix = map_get(&cfg->entity_to_index, f->gen_params[k])) {
-			u64 bit = cast(u64)1 << *ix;
-			write_any_m |= bit;
+			asm_pm_set(&write_any_m, *ix);
 			if (f->gen_param_full[k]) {
-				full_kill_m |= bit;
+				asm_pm_set(&full_kill_m, *ix);
 			}
 		}
 	}
@@ -974,23 +1021,23 @@ gb_internal void asm_cfg_param_masks(AsmCfg *cfg, AsmInstructionFacts *f, u64 *r
 template <typename AsmCtx>
 gb_internal void check_asm_cfg_coalesce_scratch(AsmCtx *asm_ctx, AsmCfg *cfg, Entity *entity) {
 	isize const n = cfg->blocks.count;
-	if (n == 0 || cfg->non_view_count <= 1 || cfg->non_view_count > 64) {
+	if (n == 0 || cfg->non_view_count <= 1 || cfg->non_view_count > ASM_CFG_MAX_DECLS) {
 		return;
 	}
 
 	auto &decls = entity->AsmTemplate->decls;
 
-	u64 exit_live = 0;
+	AsmParamMask exit_live = asm_pm_zero();
 	for (i32 b = 0; b < cfg->non_view_count; b++) {
 		i32 di = cfg->bit_to_decl[b];
 		auto const &ed = decls[di];
 		if (ed.param_group == AsmTemplateEntityDeclParamGroup_Output) {
-			exit_live |= cast(u64)1 << b;
+			asm_pm_set(&exit_live, b);
 		}
 	}
 
-	auto live_in  = slice_make<u64>(heap_allocator(), n); defer (slice_free(&live_in,  heap_allocator()));
-	auto live_out = slice_make<u64>(heap_allocator(), n); defer (slice_free(&live_out, heap_allocator()));
+	auto live_in  = slice_make<AsmParamMask>(heap_allocator(), n); defer (slice_free(&live_in,  heap_allocator()));
+	auto live_out = slice_make<AsmParamMask>(heap_allocator(), n); defer (slice_free(&live_out, heap_allocator()));
 
 	for (bool changed = true; changed; /**/) {
 		changed = false;
@@ -1000,25 +1047,27 @@ gb_internal void check_asm_cfg_coalesce_scratch(AsmCtx *asm_ctx, AsmCfg *cfg, En
 				continue;
 			}
 
-			u64 lo = check_asm_cfg_block_leaves(cfg, cast(i32)bi) ? exit_live : 0;
+			AsmParamMask lo = check_asm_cfg_block_leaves(cfg, cast(i32)bi) ? exit_live : asm_pm_zero();
 			for (i32 s : b.succs) {
-				lo |= live_in[s];
+				asm_pm_or_eq(&lo, live_in[s]);
 			}
 
-			u64 live = lo;
+			AsmParamMask live = lo;
 			for (i32 ii = b.last; ii >= b.first; ii--) {
 				if (AsmInstructionFacts *f = cfg->insts[ii]->facts) {
 					if (f->reads_every_register) {
 						live = cfg->universe_pm;
 					} else {
-						u64 read_m = 0, write_any_m = 0, full_kill_m = 0;
+						AsmParamMask read_m = asm_pm_zero();
+						AsmParamMask write_any_m = asm_pm_zero();
+						AsmParamMask full_kill_m = asm_pm_zero();
 						asm_cfg_param_masks(cfg, f, &read_m, &write_any_m, &full_kill_m);
-						live = (live & ~full_kill_m) | read_m;
+						live = asm_pm_or(asm_pm_andnot(live, full_kill_m), read_m);
 					}
 				}
 			}
 
-			if (lo != live_out[bi] || live != live_in[bi]) {
+			if (!asm_pm_equal(lo, live_out[bi]) || !asm_pm_equal(live, live_in[bi])) {
 				live_out[bi] = lo;
 				live_in[bi]  = live;
 				changed = true;
@@ -1026,59 +1075,70 @@ gb_internal void check_asm_cfg_coalesce_scratch(AsmCtx *asm_ctx, AsmCfg *cfg, En
 		}
 	}
 
-	u64  interfere[64]    = {};
-	bool needs_lo_vec[64] = {};
-	u64  touched          = 0;
+	auto interfere    = slice_make<AsmParamMask>(heap_allocator(), ASM_CFG_MAX_DECLS); defer (slice_free(&interfere,    heap_allocator()));
+	auto needs_lo_vec = slice_make<bool>(heap_allocator(), ASM_CFG_MAX_DECLS);         defer (slice_free(&needs_lo_vec, heap_allocator()));
+	AsmParamMask touched = asm_pm_zero();
 
 	for_array(bi, cfg->blocks) {
 		AsmBlock const &b = cfg->blocks[bi];
 		if (!b.reachable) {
 			continue;
 		}
-		u64 live = live_out[bi];
+		AsmParamMask live = live_out[bi];
 		for (i32 ii = b.last; ii >= b.first; ii--) {
 			AstAsmInstruction   *instr = cfg->insts[ii];
 			AsmInstructionFacts *f     = instr->facts;
 			if (f == nullptr) {
 				continue;
 			}
-			asm_instr_marks_lo_vec_decls(asm_ctx, cfg, instr, needs_lo_vec);
+			asm_instr_marks_lo_vec_decls(asm_ctx, cfg, instr, needs_lo_vec.data);
 
-			u64 read_m = 0, write_any_m = 0, full_kill_m = 0;
+			AsmParamMask read_m = asm_pm_zero();
+			AsmParamMask write_any_m = asm_pm_zero();
+			AsmParamMask full_kill_m = asm_pm_zero();
 			asm_cfg_param_masks(cfg, f, &read_m, &write_any_m, &full_kill_m);
-			touched |= read_m | write_any_m;
+			asm_pm_or_eq(&touched, read_m);
+			asm_pm_or_eq(&touched, write_any_m);
 
-			u64 active = live | read_m | write_any_m;
-			for (u64 wm = write_any_m; wm != 0; wm &= wm - 1) {
-				i32 w = cast(i32)asm_ctz_u64(wm);
-				u64 others = active & ~(cast(u64)1 << w);
-				interfere[w] |= others;
-				for (u64 om = others; om != 0; om &= om - 1) {
-					i32 u = cast(i32)asm_ctz_u64(om);
-					interfere[u] |= cast(u64)1 << w;
+			AsmParamMask active = asm_pm_or(asm_pm_or(live, read_m), write_any_m);
+			for (i32 wi = 0; wi < 4; wi++) {
+				for (u64 wm = write_any_m.w[wi]; wm != 0; wm &= wm - 1) {
+					i32 w = wi * 64 + asm_ctz_u64(wm);
+					AsmParamMask others = asm_pm_without_bit(active, w);
+					asm_pm_or_eq(&interfere[w], others);
+					for (i32 ui = 0; ui < 4; ui++) {
+						for (u64 om = others.w[ui]; om != 0; om &= om - 1) {
+							i32 u = ui * 64 + asm_ctz_u64(om);
+							asm_pm_set(&interfere[u], w);
+						}
+					}
 				}
 			}
-			u64 rd_active = read_m | live;
-			for (u64 rm = read_m; rm != 0; rm &= rm - 1) {
-				i32 r = cast(i32)asm_ctz_u64(rm);
-				u64 others = rd_active & ~(cast(u64)1 << r);
-				interfere[r] |= others;
-				for (u64 om = others; om != 0; om &= om - 1) {
-					i32 u = cast(i32)asm_ctz_u64(om);
-					interfere[u] |= cast(u64)1 << r;
+			AsmParamMask rd_active = asm_pm_or(read_m, live);
+			for (i32 wi = 0; wi < 4; wi++) {
+				for (u64 rm = read_m.w[wi]; rm != 0; rm &= rm - 1) {
+					i32 r = wi * 64 + asm_ctz_u64(rm);
+					AsmParamMask others = asm_pm_without_bit(rd_active, r);
+					asm_pm_or_eq(&interfere[r], others);
+					for (i32 ui = 0; ui < 4; ui++) {
+						for (u64 om = others.w[ui]; om != 0; om &= om - 1) {
+							i32 u = ui * 64 + asm_ctz_u64(om);
+							asm_pm_set(&interfere[u], r);
+						}
+					}
 				}
 			}
 
 			if (f->reads_every_register) {
 				live = cfg->universe_pm;
 			} else {
-				live = (live & ~full_kill_m) | read_m;
+				live = asm_pm_or(asm_pm_andnot(live, full_kill_m), read_m);
 			}
 		}
 	}
 
 	auto is_coalesce_eligible = [&](i32 b) -> bool {
-		if (((touched >> b) & 1) == 0) {
+		if (!asm_pm_test(touched, b)) {
 			return false;
 		}
 		auto const &ed = decls[cfg->bit_to_decl[b]];
@@ -1111,14 +1171,16 @@ gb_internal void check_asm_cfg_coalesce_scratch(AsmCtx *asm_ctx, AsmCfg *cfg, En
 			if (needs_lo_vec[b] != needs_lo_vec[c]) {
 				continue;
 			}
-			if ((interfere[c] & (cast(u64)1 << b)) != 0) {
+			if (asm_pm_test(interfere[c], b)) {
 				continue;
 			}
 			ed.coalesce_with = ci;
-			interfere[c] |= interfere[b];
-			for (u64 om = interfere[b]; om != 0; om &= om - 1) {
-				i32 u = cast(i32)asm_ctz_u64(om);
-				interfere[u] |= cast(u64)1 << c;
+			asm_pm_or_eq(&interfere[c], interfere[b]);
+			for (i32 ui = 0; ui < 4; ui++) {
+				for (u64 om = interfere[b].w[ui]; om != 0; om &= om - 1) {
+					i32 u = ui * 64 + asm_ctz_u64(om);
+					asm_pm_set(&interfere[u], c);
+				}
 			}
 			break;
 		}

@@ -8879,7 +8879,18 @@ gb_internal CallArgumentError check_call_arguments_internal(CheckerContext *c, A
 			}
 		}
 	} else {
-		if (pt->is_polymorphic && !pt->is_poly_specialized && err == CallArgumentError_None) {
+		if (entity != nullptr && entity->kind == Entity_AsmTemplate && entity->AsmTemplate->is_type_poly && err == CallArgumentError_None) {
+			Entity *spec = asm_specialize_type_poly_template(c, entity, &ordered_operands, call, show_error);
+			if (spec != nullptr) {
+				gen_entity = spec;
+				Type *gept = base_type(spec->type);
+				GB_ASSERT(is_type_proc(gept));
+				final_proc_type = spec->type;
+				pt = &gept->Proc;
+			} else {
+				err = CallArgumentError_WrongTypes;
+			}
+		} else if (pt->is_polymorphic && !pt->is_poly_specialized && err == CallArgumentError_None) {
 			PolyProcData poly_proc_data = {};
 			if (find_or_generate_polymorphic_procedure_from_parameters(c, entity, &ordered_operands, call, &poly_proc_data)) {
 				gen_entity = poly_proc_data.gen_entity;
@@ -9417,7 +9428,7 @@ gb_internal bool check_call_arguments_single(CheckerContext *c, Ast *call, Opera
 
 	// add_entity_use can queue the body immediately. Let the caller report a failed
 	// constraint first, before the body decides whether to emit the same diagnostic.
-	if (data->gen_entity != nullptr) {
+	if (data->gen_entity != nullptr && data->gen_entity->kind == Entity_Procedure) {
 		Entity *e = data->gen_entity;
 		DeclInfo *decl = data->gen_entity->decl_info;
 		GB_ASSERT(decl->proc_lit->kind == Ast_ProcLit);
@@ -9444,7 +9455,7 @@ gb_internal bool check_call_arguments_single(CheckerContext *c, Ast *call, Opera
 	if (!return_on_failure && entity_to_use != nullptr) {
 		// a specializing call's arguments include its constant parameters
 		Type *callee_type = entity_to_use->type;
-		if (data->gen_entity != nullptr) {
+		if (data->gen_entity != nullptr && data->gen_entity->kind == Entity_Procedure) {
 			callee_type = proc_entity_full_type(data->gen_entity);
 		} else if (proc_type->Proc.is_poly_specialized) {
 			callee_type = checked_type;

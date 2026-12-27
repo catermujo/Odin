@@ -262,6 +262,12 @@ struct EntityProcedureCold {
 	bool              synchronizes_shared; // see `@(synchronizes_shared=...)`
 };
 
+struct AsmPolySpecEntry {
+	Array<Type *> types;
+	Entity *      entity;
+	Wait_Signal   ready;
+};
+
 struct EntityAsmTemplate {
 	Ast *node;
 	Type *proc_type; // of its signature, as an asm group can make the entity's type invalid before its body is checked
@@ -286,6 +292,12 @@ struct EntityAsmTemplate {
 	bool      has_mem_read;          // inferred: body performs a real memory read
 	bool      has_mem_write;         // inferred: body performs a real memory write
 	bool      mem_clobber_fallback;  // barrier, implicit mem, untracked base, or external call
+
+	bool      is_type_poly;          // signature declares type parameter(s): $V, [^]$T, $V: typeid
+	bool      is_specialization;     // concrete specialization of a type-polymorphic template
+	BlockingMutex spec_mutex;
+	Array<String> poly_type_names;
+	Array<AsmPolySpecEntry *> poly_specs;
 };
 
 // An Entity is a named "thing" in the language
