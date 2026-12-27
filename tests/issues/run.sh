@@ -220,6 +220,14 @@ else
 	exit 1
 fi
 
+$ODIN check ../test_issue_when_lazy_body -no-entry-point $COMMON_NO_FILE -define:ODIN_TEST_WHEN_LAZY_BAD=false
+if $ODIN check ../test_issue_when_lazy_body -no-entry-point $COMMON_NO_FILE -define:ODIN_TEST_WHEN_LAZY_BAD=true 2>&1 >/dev/null | grep -q "Syntax Error:"; then
+	echo "SUCCESSFUL 1/1"
+else
+	echo "SUCCESSFUL 0/1"
+	exit 1
+fi
+
 $ODIN run ../test_issue_reference_range_alias.odin -file $COMMON -debug
 
 if [[ "$(uname -s)" == Darwin ]]; then

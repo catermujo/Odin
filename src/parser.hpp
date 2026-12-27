@@ -207,7 +207,6 @@ struct AstFile {
 	isize          error_count;
 	ParseFileError last_error;
 	f64            time_to_tokenize; // seconds
-	Array<String>  deferred_build_tags;
 	Array<struct WhenExpr *> deferred_when_exprs;
 
 	CommentGroup *lead_comment;     // Comment (block) before the decl
@@ -1152,7 +1151,7 @@ typedef BuildTagConditionValue WhenExprIdentResolverProc(void *user_data, TokenP
 gb_internal WhenExpr *parse_when_tag_expr(String s, TokenPos pos);
 gb_internal BuildTagConditionValue evaluate_when_tag_expr(WhenExpr *expr, WhenExprIdentResolverProc *resolver, void *user_data, ExactValue *value);
 
-gb_internal BuildTagConditionValue evaluate_build_tag_condition(Token token_for_pos, String s);
+gb_internal void parse_deferred_file_body(Parser *p, AstFile *f);
 
 gb_internal Ast *alloc_ast_node(AstFile *f, AstKind kind);
 

@@ -157,6 +157,29 @@ gb_internal void mpmc_destroy(MPMCQueue<T> *q) {
 
 
 template <typename T>
+gb_internal void mpmc_reset_empty_with_capacity(MPMCQueue<T> *q, isize min_capacity) {
+	GB_ASSERT(q->count.load(std::memory_order_acquire) == 0);
+	if (min_capacity < 8) {
+		min_capacity = 8;
+	}
+	GB_ASSERT(min_capacity < I32_MAX);
+	i32 needed = next_pow2(cast(i32)min_capacity);
+	i32 cap = q->mask + 1;
+	if (needed > cap) {
+		mpmc_destroy(q);
+		q->head_idx.store(0, std::memory_order_relaxed);
+		q->tail_idx.store(0, std::memory_order_relaxed);
+		q->count.store(0, std::memory_order_relaxed);
+		mpmc_init(q, needed);
+	} else {
+		q->head_idx.store(0, std::memory_order_relaxed);
+		q->tail_idx.store(0, std::memory_order_relaxed);
+		mpmc_internal_init_indices(q->indices, 0, cap);
+	}
+}
+
+
+template <typename T>
 gb_internal bool mpmc_internal_grow(MPMCQueue<T> *q) {
 	gbAllocator a = mpmc_allocator();
 	mutex_lock(&q->mutex);

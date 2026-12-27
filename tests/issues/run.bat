@@ -69,6 +69,9 @@ shared_runtime_host.exe "%CD%\shared_runtime.dll" || exit /b
 ..\..\..\odin check ..\test_issue_build_tag_define_order -no-entry-point %COMMON_NO_FILE% -define:ODIN_TEST_BUILD_TAG_DEFINE=false || exit /b
 ..\..\..\odin check ..\test_issue_build_tag_define_order -no-entry-point %COMMON_NO_FILE% -define:ODIN_TEST_BUILD_TAG_DEFINE=true 2>&1 | find /c "Error:" | findstr /x "1" || exit /b
 
+%ODIN% check ..\test_issue_when_lazy_body -no-entry-point %COMMON_NO_FILE% -define:ODIN_TEST_WHEN_LAZY_BAD=false || exit /b
+%ODIN% check ..\test_issue_when_lazy_body -no-entry-point %COMMON_NO_FILE% -define:ODIN_TEST_WHEN_LAZY_BAD=true 2>&1 | findstr /c:"Syntax Error:" >nul || exit /b
+
 %ODIN% run ..\test_issue_reference_range_alias.odin -file %COMMON% -debug || exit /b
 
 @rem #########################################################################################################

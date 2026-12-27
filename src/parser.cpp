@@ -7060,7 +7060,6 @@ gb_internal ParseFileError init_ast_file(AstFile *f, String const &fullpath) {
 	f->first_token = f->prev_token = f->curr_token = tokenize_next(f);
 	array_init(&f->comments, ast_allocator(f), 0, 0);
 	array_init(&f->imports, ast_allocator(f), 0, 0);
-	array_init(&f->deferred_build_tags, ast_allocator(f), 0, 0);
 	array_init(&f->deferred_when_exprs, ast_allocator(f), 0, 0);
 
 	f->curr_proc = nullptr;
@@ -7074,7 +7073,6 @@ gb_internal void destroy_ast_file(AstFile *f) {
 	array_free(&f->token_edits);
 	array_free(&f->comments);
 	array_free(&f->imports);
-	array_free(&f->deferred_build_tags);
 	array_free(&f->deferred_when_exprs);
 }
 
@@ -7759,28 +7757,28 @@ gb_internal void parse_setup_import_decl(Parser *p, AstFile *f, String const &ba
 	id->fullpath = package_path;
 }
 
-gb_internal void parse_setup_file_decls(Parser *p, AstFile *f, String const &base_dir, Slice<Ast *> &decls, bool resolve_imports);
+gb_internal void parse_setup_file_decls(Parser *p, AstFile *f, String const &base_dir, Slice<Ast *> &decls);
 
-gb_internal void parse_setup_file_when_stmt(Parser *p, AstFile *f, String const &base_dir, AstWhenStmt *ws, bool resolve_imports) {
+gb_internal void parse_setup_file_when_stmt(Parser *p, AstFile *f, String const &base_dir, AstWhenStmt *ws) {
 	if (ws->body != nullptr) {
 		auto stmts = ws->body->BlockStmt.stmts;
-		parse_setup_file_decls(p, f, base_dir, stmts, resolve_imports);
+		parse_setup_file_decls(p, f, base_dir, stmts);
 	}
 
 	if (ws->else_stmt != nullptr) {
 		switch (ws->else_stmt->kind) {
 		case Ast_BlockStmt: {
 			auto stmts = ws->else_stmt->BlockStmt.stmts;
-			parse_setup_file_decls(p, f, base_dir, stmts, resolve_imports);
+			parse_setup_file_decls(p, f, base_dir, stmts);
 		} break;
 		case Ast_WhenStmt:
-			parse_setup_file_when_stmt(p, f, base_dir, &ws->else_stmt->WhenStmt, resolve_imports);
+			parse_setup_file_when_stmt(p, f, base_dir, &ws->else_stmt->WhenStmt);
 			break;
 		}
 	}
 }
 
-gb_internal void parse_setup_file_decls(Parser *p, AstFile *f, String const &base_dir, Slice<Ast *> &decls, bool resolve_imports) {
+gb_internal void parse_setup_file_decls(Parser *p, AstFile *f, String const &base_dir, Slice<Ast *> &decls) {
 	for_array(i, decls) {
 		Ast *node = decls[i];
 		if (!is_ast_decl(node) &&
@@ -7793,9 +7791,7 @@ gb_internal void parse_setup_file_decls(Parser *p, AstFile *f, String const &bas
 				Ast *expr = node->ExprStmt.expr;
 				if (expr->kind == Ast_CallExpr &&
 				    expr->CallExpr.proc->kind == Ast_BasicDirective) {
-					if (!(resolve_imports && (f->flags & AstFile_HasDeferredBuildTags))) {
-						f->directive_count += 1;
-					}
+					f->directive_count += 1;
 					continue;
 				}
 			}
@@ -7803,9 +7799,6 @@ gb_internal void parse_setup_file_decls(Parser *p, AstFile *f, String const &bas
 				syntax_error(node, "Only declarations are allowed at file scope, got %.*s", LIT(ast_strings[node->kind]));
 		} else if (node->kind == Ast_ImportDecl) {
 			ast_node(id, ImportDecl, node);
-			if (!resolve_imports) {
-				continue;
-			}
 
 			String original_string = string_trim_whitespace(string_value_from_token(f, id->relpath));
 			if (is_import_path_absolute(original_string)) {
@@ -7833,9 +7826,6 @@ gb_internal void parse_setup_file_decls(Parser *p, AstFile *f, String const &bas
 			id->fullpath = import_path;
 		} else if (node->kind == Ast_ForeignImportDecl) {
 			ast_node(fl, ForeignImportDecl, node);
-			if (!resolve_imports) {
-				continue;
-			}
 
 			if (fl->filepaths.count == 0) {
 				syntax_error(decls[i], "No foreign paths found");
@@ -7869,20 +7859,11 @@ gb_internal void parse_setup_file_decls(Parser *p, AstFile *f, String const &bas
 
 		} else if (node->kind == Ast_WhenStmt) {
 			ast_node(ws, WhenStmt, node);
-			parse_setup_file_when_stmt(p, f, base_dir, ws, resolve_imports);
+			parse_setup_file_when_stmt(p, f, base_dir, ws);
 		}
 
 	end:;
 	}
-}
-
-gb_internal void parse_setup_deferred_file_imports(Parser *p, AstFile *f) {
-	if ((f->flags & AstFile_HasDeferredBuildTags) == 0) {
-		return;
-	}
-
-	String base_dir = f->directory;
-	parse_setup_file_decls(p, f, base_dir, f->decls, true);
 }
 
 //
@@ -8292,43 +8273,23 @@ gb_internal bool build_require_space_after(String s, String prefix) {
 	return false;
 }
 
-gb_internal BuildTagConditionValue build_tag_condition_and(BuildTagConditionValue lhs, BuildTagConditionValue rhs) {
-	if (lhs == BuildTagCondition_False || rhs == BuildTagCondition_False) {
-		return BuildTagCondition_False;
-	}
-	if (lhs == BuildTagCondition_Unknown || rhs == BuildTagCondition_Unknown) {
-		return BuildTagCondition_Unknown;
-	}
-	return BuildTagCondition_True;
-}
-
-gb_internal BuildTagConditionValue build_tag_condition_or(BuildTagConditionValue lhs, BuildTagConditionValue rhs) {
-	if (lhs == BuildTagCondition_True || rhs == BuildTagCondition_True) {
-		return BuildTagCondition_True;
-	}
-	if (lhs == BuildTagCondition_Unknown || rhs == BuildTagCondition_Unknown) {
-		return BuildTagCondition_Unknown;
-	}
-	return BuildTagCondition_False;
-}
-
-gb_internal BuildTagConditionValue evaluate_build_tag_condition(Token token_for_pos, String s) {
+gb_internal bool evaluate_build_tag_condition(Token token_for_pos, String s) {
 	String const prefix = str_lit("build");
 	GB_ASSERT(string_starts_with(s, prefix));
 	if (build_require_space_after(s, prefix)) {
 		syntax_error(token_for_pos, "Expected a space after #+%.*s", LIT(prefix));
-		return BuildTagCondition_False;
+		return false;
 	}
 	s = string_trim_whitespace(substring(s, prefix.len, s.len));
 
 	if (s.len == 0) {
-		return BuildTagCondition_True;
+		return true;
 	}
 
-	BuildTagConditionValue any_correct = BuildTagCondition_False;
+	bool any_correct = false;
 
 	while (s.len > 0) {
-		BuildTagConditionValue this_kind_correct = BuildTagCondition_True;
+		bool this_kind_correct = true;
 
 		bool this_kind_os_seen = false;
 		bool this_kind_arch_seen = false;
@@ -8352,13 +8313,13 @@ gb_internal BuildTagConditionValue evaluate_build_tag_condition(Token token_for_
 				continue;
 			}
 			if (p == "ignore") {
-				this_kind_correct = BuildTagCondition_False;
+				this_kind_correct = false;
 				continue;
 			}
 
 			if (p == "bedrock") {
-				BuildTagConditionValue bedrock_value = build_context.bedrock == !is_notted ? BuildTagCondition_True : BuildTagCondition_False;
-				this_kind_correct = build_tag_condition_and(this_kind_correct, bedrock_value);
+				bool bedrock_value = build_context.bedrock == !is_notted;
+				this_kind_correct = this_kind_correct && bedrock_value;
 				continue;
 			}
 
@@ -8400,17 +8361,17 @@ gb_internal BuildTagConditionValue evaluate_build_tag_condition(Token token_for_
 
 				GB_ASSERT(arch == TargetArch_Invalid);
 				if (is_notted) {
-					this_kind_correct = build_tag_condition_and(this_kind_correct, (os != build_context.metrics.os || !same_subtarget) ? BuildTagCondition_True : BuildTagCondition_False);
+					this_kind_correct = this_kind_correct && (os != build_context.metrics.os || !same_subtarget);
 				} else {
-					this_kind_correct = build_tag_condition_and(this_kind_correct, (os == build_context.metrics.os && same_subtarget) ? BuildTagCondition_True : BuildTagCondition_False);
+					this_kind_correct = this_kind_correct && (os == build_context.metrics.os && same_subtarget);
 				}
 			} else if (arch != TargetArch_Invalid) {
 				this_kind_arch_seen = true;
 
 				if (is_notted) {
-					this_kind_correct = build_tag_condition_and(this_kind_correct, (arch != build_context.metrics.arch) ? BuildTagCondition_True : BuildTagCondition_False);
+					this_kind_correct = this_kind_correct && (arch != build_context.metrics.arch);
 				} else {
-					this_kind_correct = build_tag_condition_and(this_kind_correct, (arch == build_context.metrics.arch) ? BuildTagCondition_True : BuildTagCondition_False);
+					this_kind_correct = this_kind_correct && (arch == build_context.metrics.arch);
 				}
 			}
 			if (os == TargetOs_Invalid && arch == TargetArch_Invalid) {
@@ -8419,7 +8380,7 @@ gb_internal BuildTagConditionValue evaluate_build_tag_condition(Token token_for_
 			}
 		} while (s.len > 0);
 
-		any_correct = build_tag_condition_or(any_correct, this_kind_correct);
+		any_correct = any_correct || this_kind_correct;
 	}
 
 	return any_correct;
@@ -8801,13 +8762,8 @@ gb_internal bool parse_file_tag(const String &lc, const Token &tok, AstFile *f) 
 			return false;
 		}
 	} else if (string_starts_with(lc, str_lit("build"))) {
-		BuildTagConditionValue result = evaluate_build_tag_condition(tok, lc);
-		if (result == BuildTagCondition_False) {
+		if (!evaluate_build_tag_condition(tok, lc)) {
 			return false;
-		}
-		if (result == BuildTagCondition_Unknown) {
-			array_add(&f->deferred_build_tags, lc);
-			f->flags |= AstFile_HasDeferredBuildTags;
 		}
 	} else if (string_starts_with(lc, str_lit("vet"))) {
 		f->vet_flags = parse_vet_tag(tok, lc, ast_file_vet_flags(f));
@@ -8886,6 +8842,77 @@ gb_internal bool parse_file_tag(const String &lc, const Token &tok, AstFile *f) 
 	return true;
 }
 
+gb_internal void parse_file_body(Parser *p, AstFile *f, u64 start, u64 cpu_start) {
+	u64 setup_start = 0;
+	u64 setup_cpu_start = 0;
+	u64 import_ticks = 0;
+	u64 import_cpu_ticks = 0;
+	String base_dir = dir_from_path(f->tokenizer.fullpath);
+
+	if (f->error_count == 0) {
+		auto decls = array_make<Ast *>(ast_allocator(f));
+
+		while (f->curr_token.kind != Token_EOF) {
+			Ast *stmt = parse_stmt(f);
+			if (stmt && stmt->kind != Ast_EmptyStmt) {
+				array_add(&decls, stmt);
+				if (stmt->kind == Ast_ExprStmt &&
+				    stmt->ExprStmt.expr != nullptr &&
+				    stmt->ExprStmt.expr->kind == Ast_ProcLit) {
+					syntax_error(stmt, "Procedure literal evaluated but not used");
+				}
+
+				f->total_file_decl_count += calc_decl_count(stmt);
+				if (stmt->kind == Ast_WhenStmt || stmt->kind == Ast_ExprStmt || stmt->kind == Ast_ImportDecl || stmt->kind == Ast_ForeignBlockDecl) {
+					f->delayed_decl_count += 1;
+				}
+				if (stmt->kind == Ast_ImportDecl) {
+					u64 import_start     = time_stamp_time_now();
+					u64 import_cpu_start = parse_thread_cpu_time_now();
+					parse_setup_import_decl(p, f, base_dir, &decls[decls.count-1]);
+					import_ticks     += time_stamp_time_now()-import_start;
+					import_cpu_ticks += parse_thread_cpu_time_now()-import_cpu_start;
+				}
+			}
+		}
+
+		f->decls = slice_from_array(decls);
+
+		setup_start     = time_stamp_time_now();
+		setup_cpu_start = parse_thread_cpu_time_now();
+		parse_setup_file_decls(p, f, base_dir, f->decls);
+	}
+
+	u64 end     = time_stamp_time_now();
+	u64 cpu_end = parse_thread_cpu_time_now();
+	u64 setup_ticks     = (setup_start     != 0 ? end-setup_start         : 0) + import_ticks;
+	u64 setup_cpu_ticks = (setup_cpu_start != 0 ? cpu_end-setup_cpu_start : 0) + import_cpu_ticks;
+	f->time_to_parse           += cast(f64)(end-start-setup_ticks)/cast(f64)time_stamp__freq();
+	f->time_to_setup_decls     += cast(f64)setup_ticks/cast(f64)time_stamp__freq();
+	f->cpu_time_to_parse       += cpu_end-cpu_start-setup_cpu_ticks;
+	f->cpu_time_to_setup_decls += setup_cpu_ticks;
+
+	for (int i = 0; i < AstDelayQueue_COUNT; i++) {
+		array_init(f->delayed_decls_queues+i, ast_allocator(f), 0, f->delayed_decl_count);
+	}
+}
+
+gb_internal void parse_deferred_file_body(Parser *p, AstFile *f) {
+	if ((f->flags & AstFile_HasDeferredBuildTags) == 0) {
+		return;
+	}
+
+	u64 start     = time_stamp_time_now();
+	u64 cpu_start = parse_thread_cpu_time_now();
+	parse_file_body(p, f, start, cpu_start);
+	if (f->invalid_token_pos.line != 0) {
+		end_error_mute();
+	}
+	p->total_line_count.fetch_add(f->tokenizer.line_count);
+	p->total_token_count.fetch_add(f->token_count);
+	p->total_seen_load_directive_count.fetch_add(f->seen_load_directive_count.load(std::memory_order_relaxed));
+}
+
 gb_internal bool parse_file(Parser *p, AstFile *f) {
 	if (f->first_token.kind == Token_EOF) {
 		return f->invalid_token_pos.line == 0;
@@ -8893,13 +8920,6 @@ gb_internal bool parse_file(Parser *p, AstFile *f) {
 
 	u64 start = time_stamp_time_now();
 	u64 cpu_start = parse_thread_cpu_time_now();
-	u64 setup_start = 0;
-	u64 setup_cpu_start = 0;
-	u64 import_ticks = 0;
-	u64 import_cpu_ticks = 0;
-
-	String filepath = f->tokenizer.fullpath;
-	String base_dir = dir_from_path(filepath);
 
 	Array<Token> tags = array_make<Token>(temporary_allocator());
 	bool first_invalid_token_set = false;
@@ -8978,55 +8998,15 @@ gb_internal bool parse_file(Parser *p, AstFile *f) {
 	expect_semicolon(f);
 	f->pkg_decl = pd;
 
-	if (f->error_count == 0) {
-		auto decls = array_make<Ast *>(ast_allocator(f));
-
-		while (f->curr_token.kind != Token_EOF) {
-			Ast *stmt = parse_stmt(f);
-			if (stmt && stmt->kind != Ast_EmptyStmt) {
-				array_add(&decls, stmt);
-				if (stmt->kind == Ast_ExprStmt &&
-				    stmt->ExprStmt.expr != nullptr &&
-				    stmt->ExprStmt.expr->kind == Ast_ProcLit) {
-					syntax_error(stmt, "Procedure literal evaluated but not used");
-				}
-
-				f->total_file_decl_count += calc_decl_count(stmt);
-				if (stmt->kind == Ast_WhenStmt || stmt->kind == Ast_ExprStmt || stmt->kind == Ast_ImportDecl || stmt->kind == Ast_ForeignBlockDecl) {
-					f->delayed_decl_count += 1;
-				}
-				if (stmt->kind == Ast_ImportDecl && (f->flags & AstFile_HasDeferredBuildTags) == 0) {
-					u64 import_start     = time_stamp_time_now();
-					u64 import_cpu_start = parse_thread_cpu_time_now();
-					parse_setup_import_decl(p, f, base_dir, &decls[decls.count-1]);
-					import_ticks     += time_stamp_time_now()-import_start;
-					import_cpu_ticks += parse_thread_cpu_time_now()-import_cpu_start;
-				}
-			}
-		}
-
-		f->decls = slice_from_array(decls);
-
-		setup_start     = time_stamp_time_now();
-		setup_cpu_start = parse_thread_cpu_time_now();
-		bool resolve_imports = (f->flags & AstFile_HasDeferredBuildTags) == 0;
-		parse_setup_file_decls(p, f, base_dir, f->decls, resolve_imports);
+	if ((f->flags & AstFile_HasDeferredBuildTags) != 0) {
+		u64 end     = time_stamp_time_now();
+		u64 cpu_end = parse_thread_cpu_time_now();
+		f->time_to_parse     = cast(f64)(end-start)/cast(f64)time_stamp__freq();
+		f->cpu_time_to_parse = cpu_end-cpu_start;
+		return f->error_count == 0;
 	}
 
-	u64 end     = time_stamp_time_now();
-	u64 cpu_end = parse_thread_cpu_time_now();
-	u64 setup_ticks     = (setup_start     != 0 ? end-setup_start         : 0) + import_ticks;
-	u64 setup_cpu_ticks = (setup_cpu_start != 0 ? cpu_end-setup_cpu_start : 0) + import_cpu_ticks;
-	f->time_to_parse           = cast(f64)(end-start-setup_ticks)/cast(f64)time_stamp__freq();
-	f->time_to_setup_decls     = cast(f64)setup_ticks/cast(f64)time_stamp__freq();
-	f->cpu_time_to_parse       = cpu_end-cpu_start-setup_cpu_ticks;
-	f->cpu_time_to_setup_decls = setup_cpu_ticks;
-
-	for (int i = 0; i < AstDelayQueue_COUNT; i++) {
-		array_init(f->delayed_decls_queues+i, ast_allocator(f), 0, f->delayed_decl_count);
-	}
-
-
+	parse_file_body(p, f, start, cpu_start);
 	return f->error_count == 0;
 }
 
@@ -9120,8 +9100,10 @@ gb_internal ParseFileError process_imported_file(Parser *p, ImportedFile importe
 		}
 		mutex_unlock(&pkg->name_mutex);
 
-		p->total_line_count.fetch_add(file->tokenizer.line_count);
-		p->total_token_count.fetch_add(file->token_count);
+		if ((file->flags & AstFile_HasDeferredBuildTags) == 0) {
+			p->total_line_count.fetch_add(file->tokenizer.line_count);
+			p->total_token_count.fetch_add(file->token_count);
+		}
 	}
 
 	return ParseFile_None;

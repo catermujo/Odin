@@ -8169,47 +8169,56 @@ gb_internal BuildTagConditionValue check_evaluate_deferred_build_tags(Checker *c
 	data.missing_is_false = missing_is_false;
 
 	BuildTagConditionValue result = BuildTagCondition_True;
-	for (String tag : f->deferred_build_tags) {
-		BuildTagConditionValue tag_result = evaluate_build_tag_condition(ast_token(f->pkg_decl), tag);
-		if (result == BuildTagCondition_False || tag_result == BuildTagCondition_False) {
-			result = BuildTagCondition_False;
-		} else if (result == BuildTagCondition_Unknown || tag_result == BuildTagCondition_Unknown) {
+	for (WhenExpr *expr : f->deferred_when_exprs) {
+		ExactValue when_val = {};
+		BuildTagConditionValue expr_result = evaluate_when_tag_expr(expr, checker_when_expr_resolver, &data, &when_val);
+		if (expr_result == BuildTagCondition_True) {
+			if (when_val.kind == ExactValue_Bool && !when_val.value_bool) {
+				result = BuildTagCondition_False;
+			}
+		} else if (expr_result == BuildTagCondition_Unknown) {
 			result = BuildTagCondition_Unknown;
 		} else {
-			result = BuildTagCondition_True;
+			result = BuildTagCondition_False;
 		}
 		if (result == BuildTagCondition_False) {
 			break;
 		}
 	}
-	if (result != BuildTagCondition_False) {
-		for (WhenExpr *expr : f->deferred_when_exprs) {
-			ExactValue when_val = {};
-			BuildTagConditionValue expr_result = evaluate_when_tag_expr(expr, checker_when_expr_resolver, &data, &when_val);
-			if (expr_result == BuildTagCondition_True) {
-				if (when_val.kind == ExactValue_Bool && !when_val.value_bool) {
-					result = BuildTagCondition_False;
-				}
-			} else if (expr_result == BuildTagCondition_Unknown) {
-				result = BuildTagCondition_Unknown;
-			} else {
-				result = BuildTagCondition_False;
-			}
-			if (result == BuildTagCondition_False) {
-				break;
-			}
-		}
-	}
 	return result;
+}
+
+struct ParseDeferredFileBodyTask {
+	Parser  *parser;
+	AstFile *file;
+};
+
+gb_internal WORKER_TASK_PROC(parse_deferred_file_body_worker_proc) {
+	auto *task = cast(ParseDeferredFileBodyTask *)data;
+	parse_deferred_file_body(task->parser, task->file);
+	return 0;
 }
 
 gb_internal void check_activate_deferred_files(Checker *c, Array<AstFile *> const &files,
                                                 isize first_package_index, CheckerContext *ctx,
                                                 UntypedExprInfoMap *untyped) {
-	for (AstFile *f : files) {
-		parse_setup_deferred_file_imports(c->parser, f);
+	g_parsing_done.store(false, std::memory_order_release);
+	auto tasks = array_make<ParseDeferredFileBodyTask>(temporary_allocator(), files.count);
+	for_array(i, files) {
+		tasks[i] = {c->parser, files[i]};
+		thread_pool_add_task(parse_deferred_file_body_worker_proc, &tasks[i]);
 	}
 	thread_pool_wait();
+	g_parsing_done.store(true, std::memory_order_release);
+
+	for (isize i = first_package_index; i < c->parser->packages.count; i++) {
+		for (AstFile *file : c->parser->packages[i]->files) {
+			if ((file->flags & AstFile_HasDeferredBuildTags) == 0) {
+				c->parser->total_seen_load_directive_count.fetch_add(file->seen_load_directive_count.load(std::memory_order_relaxed));
+			}
+		}
+	}
+
 	check_prepare_new_packages(c, first_package_index);
 	// Newly reached packages can use their own imports in constants that gate deferred files.
 	for (isize i = first_package_index; i < c->parser->packages.count; i++) {
@@ -8218,6 +8227,21 @@ gb_internal void check_activate_deferred_files(Checker *c, Array<AstFile *> cons
 				check_add_imports_worker_proc(f);
 			}
 		}
+	}
+
+	PtrMap<AstPackage *, isize> extra_decls = {};
+	map_init(&extra_decls, files.count);
+	defer (map_destroy(&extra_decls));
+	for (AstFile *f : files) {
+		isize *count = map_get(&extra_decls, f->pkg);
+		if (count != nullptr) {
+			*count += f->total_file_decl_count;
+		} else {
+			map_set(&extra_decls, f->pkg, f->total_file_decl_count);
+		}
+	}
+	for (auto const &entry : extra_decls) {
+		mpmc_reset_empty_with_capacity(&entry.key->exported_entity_queue, entry.value);
 	}
 
 	for (AstFile *f : files) {
