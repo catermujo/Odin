@@ -682,7 +682,7 @@ gb_internal cbValue cb_emit_const_value(cbProcedure *p, ExactValue const &ev_in,
 	case ExactValue_Compound:
 		if (ev.value_compound != nullptr && ev.value_compound->kind == Ast_CompoundLit) {
 			Type *lit_t = ev.value_compound->tav.type;
-			if (lit_t != nullptr && !are_types_identical(base_type(lit_t), base_type(t))) {
+			if (lit_t != nullptr && !are_types_identical(lit_t, t)) {
 				cbValue inner = cb_emit_comp_lit(p, ev.value_compound, lit_t);
 				return cb_emit_convert(p, inner, t);
 			}

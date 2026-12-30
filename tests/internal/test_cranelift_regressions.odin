@@ -479,3 +479,125 @@ test_cranelift_range_pointer_deref :: proc(t: ^testing.T) {
 		testing.expect(t, slice.equal(idxs[:], []int{2, 1, 0}))
 	}
 }
+
+@(private = "file")
+CR_Base_Move :: struct {
+	x, y: f32,
+}
+
+@(private = "file")
+CR_Distinct_Move :: distinct CR_Base_Move
+
+@(private = "file")
+CR_Move_Event :: union {
+	CR_Base_Move,
+	CR_Distinct_Move,
+}
+
+@(private = "file")
+CR_Grad_Stop :: struct {
+	pos:   f32,
+	color: [4]f32,
+}
+
+@(private = "file")
+CR_Grad_Style :: struct {
+	speed: f32,
+	stops: [dynamic; 8]CR_Grad_Stop,
+}
+
+@(private = "file")
+CR_Big_Sret :: struct {
+	data: [4096]u8,
+	tag:  int,
+}
+
+@(private = "file")
+cr_make_big_sret :: proc(tag: int) -> (out: CR_Big_Sret) {
+	out.tag = tag
+	out.data[0] = u8(tag & 0xff)
+	out.data[4095] = u8((tag * 3) & 0xff)
+	return
+}
+
+@(test)
+test_cranelift_unary_neg_complex_quat_matrix :: proc(t: ^testing.T) {
+	c64: complex64 = complex(f32(2.5), f32(-4.0))
+	nc64 := -c64
+	testing.expect_value(t, real(nc64), f32(-2.5))
+	testing.expect_value(t, imag(nc64), f32(4.0))
+
+	c128: complex128 = complex(f64(-1.25), f64(3.5))
+	nc128 := -c128
+	testing.expect_value(t, real(nc128), f64(1.25))
+	testing.expect_value(t, imag(nc128), f64(-3.5))
+	prod := (-c128) * complex(f64(2.0), f64(0.0))
+	testing.expect_value(t, real(prod), f64(2.5))
+	testing.expect_value(t, imag(prod), f64(-7.0))
+
+	q128: quaternion128 = quaternion(w = f32(1.0), x = f32(-2.0), y = f32(3.0), z = f32(-4.0))
+	nq128 := -q128
+	testing.expect_value(t, real(nq128), f32(-1.0))
+	testing.expect_value(t, imag(nq128), f32(2.0))
+	testing.expect_value(t, jmag(nq128), f32(-3.0))
+	testing.expect_value(t, kmag(nq128), f32(4.0))
+
+	m := matrix[2, 2]f32{
+		1, -2,
+		-3, 4,
+	}
+	nm := -m
+	testing.expect_value(t, nm[0, 0], f32(-1))
+	testing.expect_value(t, nm[0, 1], f32(2))
+	testing.expect_value(t, nm[1, 0], f32(3))
+	testing.expect_value(t, nm[1, 1], f32(-4))
+}
+
+@(test)
+test_cranelift_distinct_const_union_and_maybe_fixed_cap :: proc(t: ^testing.T) {
+	ev: CR_Move_Event = CR_Distinct_Move(CR_Base_Move{12.0, 34.0})
+	dm, is_distinct := ev.(CR_Distinct_Move)
+	testing.expect_value(t, is_distinct, true)
+	testing.expect_value(t, dm.x, f32(12.0))
+	testing.expect_value(t, dm.y, f32(34.0))
+
+	g := CR_Grad_Style{speed = 1.5}
+	append(&g.stops, CR_Grad_Stop{0.0, {1, 0, 0, 1}})
+	append(&g.stops, CR_Grad_Stop{1.0, {0, 0, 1, 1}})
+	mg: Maybe(CR_Grad_Style) = g
+	g2, ok := mg.?
+	testing.expect_value(t, ok, true)
+	testing.expect_value(t, g2.speed, f32(1.5))
+	testing.expect_value(t, len(g2.stops), 2)
+	if len(g2.stops) == 2 {
+		testing.expect_value(t, g2.stops[0].pos, f32(0.0))
+		testing.expect_value(t, g2.stops[1].pos, f32(1.0))
+	}
+}
+
+@(test)
+test_cranelift_multipointer_neg_u32_and_range_lit_and_sret :: proc(t: ^testing.T) {
+	buf := [16]u8{0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
+	p := raw_data(&buf)[10:]
+	dist: u32 = 5
+	q := p[-dist:]
+	testing.expect_value(t, q[0], u8(5))
+
+	ranged := [4]int{0 ..= 2 = 7, 3 = 9}
+	testing.expect_value(t, ranged, [4]int{7, 7, 7, 9})
+
+	a := cr_make_big_sret(19)
+	testing.expect_value(t, a.tag, 19)
+	testing.expect_value(t, a.data[0], u8(19))
+	testing.expect_value(t, a.data[4095], u8(57))
+
+	anon := proc(v: int) -> CR_Big_Sret {
+		r: CR_Big_Sret
+		r.tag = v
+		r.data[0] = u8(v)
+		return r
+	}
+	b := anon(42)
+	testing.expect_value(t, b.tag, 42)
+	testing.expect_value(t, b.data[0], u8(42))
+}

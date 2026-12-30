@@ -297,7 +297,11 @@ gb_internal bool cb_try_flatten_type_rec(Type *t, i64 base_off, cbFlatLeaf *leav
 
 gb_internal bool cb_try_flatten_type(Type *t, cbFlatLeaf *leaves, isize *count) {
 	*count = 0;
-	return cb_try_flatten_type_rec(t, 0, leaves, count, CB_MAX_SROA_LEAVES);
+	if (!cb_try_flatten_type_rec(t, 0, leaves, count, CB_MAX_SROA_LEAVES)) {
+		*count = 0;
+		return false;
+	}
+	return true;
 }
 
 gb_internal cbFlatType cb_flatten_type(Type *t) {
@@ -507,6 +511,7 @@ gb_internal void cb_store_to_ptr(cbProcedure *p, ClValue ptr, cbValue v, Type *d
 		}
 	}
 	if (v.kind == cbVal_Addr) {
+		if (v.addr == ptr) return;
 		i64 sz = type_size_of(t);
 		i64 al = gb_max(1, type_align_of(t));
 		cb_emit_memcpy(p, ptr, v.addr, sz, al, al);

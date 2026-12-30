@@ -60,6 +60,78 @@ gb_internal void cb_mark_addr_taken(cbProcedure *p, Ast *expr) {
 	}
 }
 
+gb_internal bool cb_ast_has_defer(Ast *node) {
+	if (node == nullptr) return false;
+	switch (node->kind) {
+	case Ast_DeferStmt:
+		return true;
+	case Ast_BlockStmt:
+		for (Ast *s : node->BlockStmt.stmts) {
+			if (cb_ast_has_defer(s)) return true;
+		}
+		return false;
+	case Ast_IfStmt:
+		return cb_ast_has_defer(node->IfStmt.init) ||
+		       cb_ast_has_defer(node->IfStmt.cond) ||
+		       cb_ast_has_defer(node->IfStmt.body) ||
+		       cb_ast_has_defer(node->IfStmt.else_stmt);
+	case Ast_WhenStmt:
+		return cb_ast_has_defer(node->WhenStmt.body) ||
+		       cb_ast_has_defer(node->WhenStmt.else_stmt);
+	case Ast_ForStmt:
+		return cb_ast_has_defer(node->ForStmt.init) ||
+		       cb_ast_has_defer(node->ForStmt.cond) ||
+		       cb_ast_has_defer(node->ForStmt.post) ||
+		       cb_ast_has_defer(node->ForStmt.body);
+	case Ast_RangeStmt:
+		return cb_ast_has_defer(node->RangeStmt.init) ||
+		       cb_ast_has_defer(node->RangeStmt.expr) ||
+		       cb_ast_has_defer(node->RangeStmt.body);
+	case Ast_SwitchStmt:
+		return cb_ast_has_defer(node->SwitchStmt.init) ||
+		       cb_ast_has_defer(node->SwitchStmt.tag) ||
+		       cb_ast_has_defer(node->SwitchStmt.body);
+	case Ast_TypeSwitchStmt:
+		return cb_ast_has_defer(node->TypeSwitchStmt.tag) ||
+		       cb_ast_has_defer(node->TypeSwitchStmt.body);
+	case Ast_CaseClause:
+		for (Ast *s : node->CaseClause.stmts) {
+			if (cb_ast_has_defer(s)) return true;
+		}
+		return false;
+	case Ast_ExprStmt:
+		return cb_ast_has_defer(node->ExprStmt.expr);
+	case Ast_ValueDecl:
+		for (Ast *v : node->ValueDecl.values) {
+			if (cb_ast_has_defer(v)) return true;
+		}
+		return false;
+	case Ast_AssignStmt:
+		for (Ast *r : node->AssignStmt.rhs) {
+			if (cb_ast_has_defer(r)) return true;
+		}
+		return false;
+	case Ast_CallExpr: {
+		Ast *pe = unparen_expr(node->CallExpr.proc);
+		Entity *ce = pe != nullptr ? entity_of_node(pe) : nullptr;
+		if (ce != nullptr && ce->kind == Entity_Procedure &&
+		    entity_procedure_cold(ce)->deferred_procedure.kind != DeferredProcedure_none) {
+			return true;
+		}
+		for (Ast *a : node->CallExpr.args) {
+			if (a != nullptr && a->kind == Ast_FieldValue) {
+				if (cb_ast_has_defer(a->FieldValue.value)) return true;
+			} else if (cb_ast_has_defer(a)) {
+				return true;
+			}
+		}
+		return false;
+	}
+	default:
+		return false;
+	}
+}
+
 gb_internal bool cb_is_dyn_alloca_call(Ast *node) {
 	if (node == nullptr || node->kind != Ast_CallExpr || node->CallExpr.args.count != 2) return false;
 	Ast *pe = unparen_expr(node->CallExpr.proc);

@@ -46,6 +46,7 @@ struct cbValue {
 	};
 	bool    has_src_ptr;
 	bool    is_unaligned;
+	bool    owns_slot;
 	ClValue src_ptr;
 };
 
@@ -385,8 +386,9 @@ gb_internal void     cb_emit_type_info_data(cbGenerator *gen);
 // SROA & Inliner (cranelift_sroa_inline.cpp)
 gb_internal void     cb_collect_addr_taken(cbProcedure *p, Ast *node, Type *curr_proc_type = nullptr);
 gb_internal ClValue  cb_emit_union_tag_load(cbProcedure *p, cbValue uval, Type *ut);
+gb_internal bool     cb_ast_has_defer(Ast *node);
 gb_internal cbLocal *cb_create_local(cbProcedure *p, Entity *e, Type *t, bool force_slot = false, bool zero_init = true);
-gb_internal cbValue  cb_pack_named_results(cbProcedure *p, Type *ret_type, Array<cbLocal *> const *nres);
+gb_internal cbValue  cb_pack_named_results(cbProcedure *p, Type *ret_type, Array<cbLocal *> const *nres, ClValue *direct_dst = nullptr);
 gb_internal cbLocal *cb_lookup_local(cbProcedure *p, Entity *e);
 gb_internal isize    cb_count_stmts(Ast *node, isize limit);
 gb_internal bool     cb_try_inline_call(cbProcedure *p, Ast *call_node, Entity *callee, cbValue *out_val);

@@ -150,9 +150,31 @@ gb_internal bool cb_emit_proc_body_node(cbGenerator *gen, Entity *e, Type *type,
 	// Bind named return locals
 	if (bt->Proc.results != nullptr) {
 		TypeTuple *rtup = &bt->Proc.results->Tuple;
+		bool can_nrvo_single = rtup->variables.count == 1 && p.has_sret && (e == nullptr || !e->Procedure.is_export) &&
+		                       bt->Proc.calling_convention == ProcCC_Odin &&
+		                       rtup->variables[0]->type != nullptr &&
+		                       !cb_is_zero_sized(rtup->variables[0]->type) &&
+		                       type_size_of(rtup->variables[0]->type) > 64 &&
+		                       type_align_of(rtup->variables[0]->type) <= 16 &&
+		                       (rtup->variables[0]->token.string.len == 0 || !cb_ast_has_defer(proc_lit->ProcLit.body));
 		for (isize i = 0; i < rtup->variables.count; i++) {
 			Entity *re = rtup->variables[i];
-			cbLocal *rl = cb_create_local(&p, re->token.string.len != 0 ? re : nullptr, re->type);
+			cbLocal *rl = nullptr;
+			if (can_nrvo_single) {
+				i64 rsz = type_size_of(re->type);
+				i64 ral = gb_max(1, type_align_of(re->type));
+				cb_emit_memset_zero(&p, p.sret_ptr, rsz, ral);
+				rl = permanent_alloc_item<cbLocal>();
+				rl->kind = cbLocal_Ref;
+				rl->type = re->type;
+				rl->vars[0] = cl_declare_var(p.b, CL_I64);
+				cl_def_var(p.b, rl->vars[0], p.sret_ptr);
+				if (re->token.string.len != 0) {
+					map_set(&p.locals, re, rl);
+				}
+			} else {
+				rl = cb_create_local(&p, re->token.string.len != 0 ? re : nullptr, re->type);
+			}
 			ParameterValue pv = entity_variable_param_value(re);
 			if (pv.kind != ParameterValue_Invalid) {
 				cbValue init = cb_emit_param_value(&p, re->type, &pv, nullptr);

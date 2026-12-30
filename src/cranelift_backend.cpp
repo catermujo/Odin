@@ -695,6 +695,19 @@ gb_internal bool cb_generate_code(cbGenerator *gen, CodeGenGlobalPlan const &pla
 			array_add(&gen->output_object_paths, shim_obj);
 		}
 	}
+	if (build_context.sanitizer_flags & SanitizerFlag_Address) {
+		switch (build_context.metrics.os) {
+		case TargetOs_windows: {
+			auto paths = array_make<String>(heap_allocator(), 0, 1);
+			String path = concatenate_strings(permanent_allocator(), build_context.ODIN_ROOT, str_lit("\\bin\\llvm\\windows\\clang_rt.asan-x86_64.lib"));
+			array_add(&paths, path);
+			Entity *lib = alloc_entity_library_name(nullptr, make_token_ident("asan_lib"), nullptr, slice_from_array(paths), str_lit("asan_lib"));
+			array_add(&gen->foreign_libraries, lib);
+		} break;
+		default:
+			break;
+		}
+	}
 	array_sort(gen->foreign_libraries, foreign_library_cmp);
 	return true;
 }

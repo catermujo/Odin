@@ -110,7 +110,7 @@ gb_internal void cb_pop_defers_to_scope(cbProcedure *p, isize scope_depth) {
 	}
 }
 
-gb_internal cbValue cb_pack_named_results(cbProcedure *p, Type *ret_type, Array<cbLocal *> const *nres) {
+gb_internal cbValue cb_pack_named_results(cbProcedure *p, Type *ret_type, Array<cbLocal *> const *nres, ClValue *direct_dst) {
 	if (nres->count == 0 || ret_type == nullptr || cb_is_zero_sized(ret_type)) {
 		return cb_empty_value(ret_type);
 	}
@@ -143,9 +143,13 @@ gb_internal cbValue cb_pack_named_results(cbProcedure *p, Type *ret_type, Array<
 	Type *bt = base_type(ret_type);
 	i64 sz = gb_max(1, type_size_of(ret_type));
 	i64 al = gb_max(1, type_align_of(ret_type));
-	ClStackSlot slot = cl_create_stack_slot(p->b, cast(u32)sz, cb_align_shift(al));
-	ClValue ptr = cl_stack_addr(p->b, CL_I64, slot, 0);
-	cb_emit_memset_zero(p, ptr, sz, al);
+	ClValue ptr = 0;
+	if (direct_dst != nullptr) {
+		ptr = *direct_dst;
+	} else {
+		ClStackSlot slot = cl_create_stack_slot(p->b, cast(u32)sz, cb_align_shift(al));
+		ptr = cl_stack_addr(p->b, CL_I64, slot, 0);
+	}
 	cb_emit_memset_zero(p, ptr, sz, al);
 	if (bt != nullptr && bt->kind == Type_Tuple) {
 		i64 off = 0;
@@ -835,10 +839,13 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 			Entity *e = entity_of_node(nm);
 			if (e == nullptr || e->kind != Entity_Variable) continue;
 			bool is_uninit = (i < vals.count && vals[i] != nullptr && vals[i]->kind == Ast_Uninit);
-			// Reuse freshly materialized stack slots from large compound literals instead of duplicating them.
+			// Reuse freshly materialized stack slots from large compound literals or sret calls instead of duplicating them.
+			bool can_reuse_slot = (vals[0] != nullptr && vals[0]->kind == Ast_CompoundLit && vals[0]->CompoundLit.elems.count > 0) ||
+			                      rhs_vals[i].owns_slot;
 			if (!is_uninit && names.count == 1 && vals.count == 1 && i < rhs_vals.count &&
 			    entity_variable_cold(e)->custom_align == 0 &&
-			    vals[0] != nullptr && vals[0]->kind == Ast_CompoundLit && vals[0]->CompoundLit.elems.count > 0 &&
+			    type_align_of(e->type) <= 16 &&
+			    can_reuse_slot &&
 			    rhs_vals[i].kind == cbVal_Addr && rhs_vals[i].type != nullptr &&
 			    are_types_identical(base_type(e->type), base_type(rhs_vals[i].type)) &&
 			    type_size_of(e->type) > 64) {
@@ -2628,7 +2635,7 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 					cb_store_addr(p, cb_local_to_addr(p, (*nres)[i]), cv);
 				}
 			}
-			ret_val = cb_pack_named_results(p, ret_type, nres);
+			ret_val = cb_pack_named_results(p, ret_type, nres, use_sret_direct ? &p->sret_ptr : nullptr);
 		} else if (stmt->ReturnStmt.results.count > 0) {
 			ret_val = cb_build_tuple_value(p, stmt->ReturnStmt.results, ret_type, use_sret_direct ? &p->sret_ptr : nullptr);
 		}
