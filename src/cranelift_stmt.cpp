@@ -1966,7 +1966,13 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 			} else if (bt != nullptr && bt->kind == Type_Basic && is_type_string(bt) && !is_type_cstring(bt) && !is_type_cstring16(bt)) {
 				bool is16 = (bt->Basic.kind == Basic_string16);
 				cbValue sv = cb_emit_expr(p, rexpr);
-				if (sv.kind == cbVal_Addr) {
+				if (rexpr_is_ptr) {
+					ClValue sp = cb_as_scalar(p, sv);
+					ClBlock non_nil_str = cl_block_new(p->b);
+					cb_emit_brif(p, cl_icmp(p->b, CL_ICC_EQ, sp, cl_iconst(p->b, CL_I64, 0)), exit_blk, non_nil_str);
+					cb_start_block(p, non_nil_str);
+					sv = cb_load_from_ptr(p, sp, default_type(bt));
+				} else if (sv.kind == cbVal_Addr) {
 					sv = cb_load_from_ptr(p, sv.addr, default_type(bt));
 				}
 				ClValue sptr = sv.scalars.vals[0];
@@ -2114,6 +2120,15 @@ gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt) {
 			} else if (bt != nullptr && bt->kind == Type_Slice) {
 				elem_t = bt->Slice.elem;
 				cbValue sv = cb_emit_expr(p, rexpr);
+				if (rexpr_is_ptr) {
+					ClValue sp = cb_as_scalar(p, sv);
+					ClBlock non_nil_sl = cl_block_new(p->b);
+					cb_emit_brif(p, cl_icmp(p->b, CL_ICC_EQ, sp, cl_iconst(p->b, CL_I64, 0)), exit_blk, non_nil_sl);
+					cb_start_block(p, non_nil_sl);
+					sv = cb_load_from_ptr(p, sp, bt);
+				} else if (sv.kind == cbVal_Addr) {
+					sv = cb_load_from_ptr(p, sv.addr, bt);
+				}
 				data_ptr = sv.scalars.vals[0];
 				count_val = sv.scalars.vals[1];
 			} else if (bt != nullptr && bt->kind == Type_DynamicArray) {

@@ -1,6 +1,8 @@
 package test_internal
 
 import "base:intrinsics"
+import "core:slice"
+import "core:strings"
 import "core:testing"
 
 @(private = "file")
@@ -383,4 +385,97 @@ test_cranelift_simd_bitops_and_sqrt :: proc(t: ^testing.T) {
 	testing.expect_value(t, transmute([8]f32)intrinsics.sqrt(#simd[8]f32{0, 1, 4, 9, 16, 25, 36, 49}), [8]f32{0, 1, 2, 3, 4, 5, 6, 7})
 	testing.expect_value(t, transmute([8]f16)intrinsics.sqrt(#simd[8]f16{0, 1, 4, 9, 16, 25, 36, 49}), [8]f16{0, 1, 2, 3, 4, 5, 6, 7})
 	testing.expect_value(t, transmute([4]f64)intrinsics.sqrt(#simd[4]f64{1, 4, 9, 16}), [4]f64{1, 2, 3, 4})
+}
+
+@(private = "file")
+cr_iter_string_ptr :: proc(sp: ^string, rev: bool) -> (runes: [dynamic]rune, offsets: [dynamic]int) {
+	if rev {
+		#reverse for r, off in sp {
+			append(&runes, r)
+			append(&offsets, off)
+		}
+	} else {
+		for r, off in sp {
+			append(&runes, r)
+			append(&offsets, off)
+		}
+	}
+	return
+}
+
+@(private = "file")
+cr_iter_slice_ptr :: proc(sp: ^[]int, rev: bool) -> (vals: [dynamic]int, idxs: [dynamic]int) {
+	if rev {
+		#reverse for v, i in sp {
+			append(&vals, v)
+			append(&idxs, i)
+		}
+	} else {
+		for v, i in sp {
+			append(&vals, v)
+			append(&idxs, i)
+		}
+	}
+	return
+}
+
+@(test)
+test_cranelift_range_pointer_deref :: proc(t: ^testing.T) {
+	// Pointer to string (forward, reverse, UTF-8 multi-byte).
+	s := "aé1"
+	{
+		rs, offs := cr_iter_string_ptr(&s, false)
+		defer delete(rs)
+		defer delete(offs)
+		testing.expect(t, slice.equal(rs[:], []rune{'a', 'é', '1'}))
+		testing.expect(t, slice.equal(offs[:], []int{0, 1, 3}))
+	}
+	{
+		rs, offs := cr_iter_string_ptr(&s, true)
+		defer delete(rs)
+		defer delete(offs)
+		testing.expect(t, slice.equal(rs[:], []rune{'1', 'é', 'a'}))
+		testing.expect(t, slice.equal(offs[:], []int{3, 1, 0}))
+	}
+
+	// strings.fields_iterator iterates `for r, offset in s` where s is ^string.
+	{
+		rest := "pose 1"
+		w0, ok0 := strings.fields_iterator(&rest)
+		w1, ok1 := strings.fields_iterator(&rest)
+		_, ok2 := strings.fields_iterator(&rest)
+		testing.expect_value(t, ok0, true)
+		testing.expect_value(t, w0, "pose")
+		testing.expect_value(t, ok1, true)
+		testing.expect_value(t, w1, "1")
+		testing.expect_value(t, ok2, false)
+	}
+	{
+		rest := "  foo\tbar  "
+		w0, ok0 := strings.fields_iterator(&rest)
+		w1, ok1 := strings.fields_iterator(&rest)
+		_, ok2 := strings.fields_iterator(&rest)
+		testing.expect_value(t, ok0, true)
+		testing.expect_value(t, w0, "foo")
+		testing.expect_value(t, ok1, true)
+		testing.expect_value(t, w1, "bar")
+		testing.expect_value(t, ok2, false)
+	}
+
+	// Pointer to slice (forward, reverse).
+	sl := []int{10, 20, 30}
+	{
+		vs, idxs := cr_iter_slice_ptr(&sl, false)
+		defer delete(vs)
+		defer delete(idxs)
+		testing.expect(t, slice.equal(vs[:], []int{10, 20, 30}))
+		testing.expect(t, slice.equal(idxs[:], []int{0, 1, 2}))
+	}
+	{
+		vs, idxs := cr_iter_slice_ptr(&sl, true)
+		defer delete(vs)
+		defer delete(idxs)
+		testing.expect(t, slice.equal(vs[:], []int{30, 20, 10}))
+		testing.expect(t, slice.equal(idxs[:], []int{2, 1, 0}))
+	}
 }
