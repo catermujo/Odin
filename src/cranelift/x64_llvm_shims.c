@@ -48,6 +48,45 @@ uint64_t cl_x86_rdtsc(void) {
 #endif
 }
 
+#if defined(__linux__) && defined(__x86_64__)
+uint64_t cl_linux_x64_syscall(
+	uint64_t num,
+	uint64_t a1,
+	uint64_t a2,
+	uint64_t a3,
+	uint64_t a4,
+	uint64_t a5,
+	uint64_t a6
+) {
+	uint64_t ret;
+	register uint64_t r10 __asm__("r10") = a4;
+	register uint64_t r8  __asm__("r8")  = a5;
+	register uint64_t r9  __asm__("r9")  = a6;
+	__asm__ __volatile__(
+		"syscall"
+		: "=a"(ret)
+		: "0"(num), "D"(a1), "S"(a2), "d"(a3), "r"(r10), "r"(r8), "r"(r9)
+		: "rcx", "r11", "memory"
+	);
+	return ret;
+}
+#endif
+
+#if !defined(_MSC_VER)
+uint64_t cl_x86_valgrind_client_request(uint64_t default_ret, const uint64_t args[6]) {
+	uint64_t res;
+	__asm__ __volatile__(
+		"rolq $3, %%rdi; rolq $13, %%rdi\n\t"
+		"rolq $61, %%rdi; rolq $51, %%rdi\n\t"
+		"xchgq %%rbx, %%rbx"
+		: "=d"(res)
+		: "0"(default_ret), "a"(args)
+		: "cc", "memory"
+	);
+	return res;
+}
+#endif
+
 void cl_x86_udiv128by64(uint64_t u1, uint64_t u0, uint64_t v, uint64_t out[2]) {
 #if defined(_MSC_VER)
 	uint64_t rem = 0;

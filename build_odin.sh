@@ -195,7 +195,7 @@ if [ -z "$ODIN_NO_CRANELIFT" ] && [ -f "src/cranelift/Cargo.toml" ] && [ -n "$(c
 	fi
 	if [ "$OS_ARCH" = "x86_64" ] || [ "$OS_ARCH" = "amd64" ]; then
 		if [ -f "src/cranelift/x64_llvm_shims.c" ]; then
-			cc -O2 -c src/cranelift/x64_llvm_shims.c -o src/cranelift/x64_llvm_shims.o
+			cc -O2 -fPIC -c src/cranelift/x64_llvm_shims.c -o src/cranelift/x64_llvm_shims.o
 		fi
 	fi
 	CPPFLAGS="$CPPFLAGS -DODIN_HAS_CRANELIFT=1 -Isrc/cranelift"

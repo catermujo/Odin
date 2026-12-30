@@ -4924,57 +4924,95 @@ gb_internal cbValue cb_emit_builtin_call(cbProcedure *p, Ast *call_node, Builtin
 	}
 	case BuiltinProc_syscall: {
 		if (args.count < 1) break;
-		// Declare libSystem syscall(int number, ...) with a fixed base sig and call indirectly
-		// using Apple ARM64 padded vararg convention so different arg counts never clash.
-		ClSig *base_sig = cl_sig_new(p->gen->default_cc);
-		cl_sig_add_param(base_sig, CL_I32, CL_PURPOSE_NORMAL);
-		cl_sig_add_return(base_sig, CL_I64);
-		char *err = nullptr;
-		ClFuncId fid = cl_declare_func(p->gen->mod, "syscall", CL_LINKAGE_IMPORT, base_sig, &err);
-		cl_sig_free(base_sig);
-		if (fid == CL_INVALID_ID) {
-			cb_report_error("cl_declare_func(syscall) failed", err);
-			return cb_scalar_value(cl_iconst(p->b, CL_I64, -1), res_t);
+		if (build_context.metrics.os == TargetOs_linux && build_context.metrics.arch == TargetArch_amd64) {
+			if (args.count > 7) break;
+			ClValue cargs[7] = {};
+			for (isize i = 0; i < 7; i++) {
+				if (i < args.count) {
+					cbValue av = cb_emit_convert(p, cb_emit_expr(p, args[i], t_uintptr), t_uintptr);
+					if (p->block_terminated) return cb_empty_value(res_t);
+					ClValue sv = cb_as_scalar(p, av);
+					u32 acl = cl_value_type(p->b, sv);
+					cargs[i] = (acl != CL_VOID) ? cb_coerce_int(p, sv, acl, CL_I64, false) : cl_iconst(p->b, CL_I64, 0);
+				} else {
+					cargs[i] = cl_iconst(p->b, CL_I64, 0);
+				}
+			}
+			ClSig *sig = cl_sig_new(p->gen->default_cc);
+			for (isize i = 0; i < 7; i++) {
+				cl_sig_add_param(sig, CL_I64, CL_PURPOSE_NORMAL);
+			}
+			cl_sig_add_return(sig, CL_I64);
+			char *err = nullptr;
+			ClFuncId fid = cl_declare_func(p->gen->mod, "cl_linux_x64_syscall", CL_LINKAGE_IMPORT, sig, &err);
+			cl_sig_free(sig);
+			if (fid == CL_INVALID_ID) {
+				cb_report_error("cl_declare_func(cl_linux_x64_syscall) failed", err);
+				p->gen->had_error = true;
+				return cb_scalar_value(cl_iconst(p->b, CL_I64, -1), res_t);
+			}
+			ClFuncRef fref = cl_import_func(p->gen->mod, p->func, fid);
+			ClValue res = cl_iconst(p->b, CL_I64, -1);
+			cl_call(p->b, fref, cargs, 7, &res, 1);
+			u32 r_cl = cb_scalar_cl_type(res_t);
+			if (r_cl != CL_VOID && r_cl != CL_I64) res = cb_coerce_int(p, res, CL_I64, r_cl, cb_is_signed_type(res_t));
+			return cb_scalar_value(res, res_t);
 		}
-		ClFuncRef fref = cl_import_func(p->gen->mod, p->func, fid);
-		ClValue fn_ptr = cl_func_addr(p->b, CL_I64, fref);
-
-		cbValue nv = cb_emit_expr(p, args[0], t_uintptr);
-		ClValue n64 = cb_coerce_int(p, cb_as_scalar(p, nv), cb_scalar_cl_type(nv.type), CL_I64, false);
-		ClValue num_i32 = cl_ireduce(p->b, CL_I32, cl_band(p->b, n64, cl_iconst(p->b, CL_I64, 0xFFFFFF)));
-
-		ClSig *csig = cl_sig_new(p->gen->default_cc);
-		cl_sig_add_param(csig, CL_I32, CL_PURPOSE_NORMAL);
-		cl_sig_add_return(csig, CL_I64);
-		Array<ClValue> call_args = {};
-		array_init(&call_args, temporary_allocator());
-		array_add(&call_args, num_i32);
-
-		if (args.count > 1) {
-			for (isize g = 1; g < 8; g++) {
-				cl_sig_add_param(csig, CL_I64, CL_PURPOSE_NORMAL);
-				array_add(&call_args, cl_iconst(p->b, CL_I64, 0));
+		if (cb_is_darwin_arm64()) {
+			// Declare libSystem syscall(int number, ...) with a fixed base sig and call indirectly
+			// using Apple ARM64 padded vararg convention so different arg counts never clash.
+			ClSig *base_sig = cl_sig_new(p->gen->default_cc);
+			cl_sig_add_param(base_sig, CL_I32, CL_PURPOSE_NORMAL);
+			cl_sig_add_return(base_sig, CL_I64);
+			char *err = nullptr;
+			ClFuncId fid = cl_declare_func(p->gen->mod, "syscall", CL_LINKAGE_IMPORT, base_sig, &err);
+			cl_sig_free(base_sig);
+			if (fid == CL_INVALID_ID) {
+				cb_report_error("cl_declare_func(syscall) failed", err);
+				return cb_scalar_value(cl_iconst(p->b, CL_I64, -1), res_t);
 			}
-			for (isize f = 0; f < 8; f++) {
-				cl_sig_add_param(csig, CL_F64, CL_PURPOSE_NORMAL);
-				array_add(&call_args, cl_f64const(p->b, 0.0));
+			ClFuncRef fref = cl_import_func(p->gen->mod, p->func, fid);
+			ClValue fn_ptr = cl_func_addr(p->b, CL_I64, fref);
+
+			cbValue nv = cb_emit_expr(p, args[0], t_uintptr);
+			ClValue n64 = cb_coerce_int(p, cb_as_scalar(p, nv), cb_scalar_cl_type(nv.type), CL_I64, false);
+			ClValue num_i32 = cl_ireduce(p->b, CL_I32, cl_band(p->b, n64, cl_iconst(p->b, CL_I64, 0xFFFFFF)));
+
+			ClSig *csig = cl_sig_new(p->gen->default_cc);
+			cl_sig_add_param(csig, CL_I32, CL_PURPOSE_NORMAL);
+			cl_sig_add_return(csig, CL_I64);
+			Array<ClValue> call_args = {};
+			array_init(&call_args, temporary_allocator());
+			array_add(&call_args, num_i32);
+
+			if (args.count > 1) {
+				for (isize g = 1; g < 8; g++) {
+					cl_sig_add_param(csig, CL_I64, CL_PURPOSE_NORMAL);
+					array_add(&call_args, cl_iconst(p->b, CL_I64, 0));
+				}
+				for (isize f = 0; f < 8; f++) {
+					cl_sig_add_param(csig, CL_F64, CL_PURPOSE_NORMAL);
+					array_add(&call_args, cl_f64const(p->b, 0.0));
+				}
+				for (isize i = 1; i < args.count; i++) {
+					cbValue av = cb_emit_expr(p, args[i], t_uintptr);
+					u32 acl = cl_value_type(p->b, cb_as_scalar(p, av));
+					ClValue v64 = (acl != CL_VOID) ? cb_coerce_int(p, cb_as_scalar(p, av), acl, CL_I64, false) : cl_iconst(p->b, CL_I64, 0);
+					cl_sig_add_param(csig, CL_I64, CL_PURPOSE_NORMAL);
+					array_add(&call_args, v64);
+				}
 			}
-			for (isize i = 1; i < args.count; i++) {
-				cbValue av = cb_emit_expr(p, args[i], t_uintptr);
-				u32 acl = cl_value_type(p->b, cb_as_scalar(p, av));
-				ClValue v64 = (acl != CL_VOID) ? cb_coerce_int(p, cb_as_scalar(p, av), acl, CL_I64, false) : cl_iconst(p->b, CL_I64, 0);
-				cl_sig_add_param(csig, CL_I64, CL_PURPOSE_NORMAL);
-				array_add(&call_args, v64);
-			}
+
+			ClSigRef sig_ref = cl_import_sig(p->func, csig);
+			cl_sig_free(csig);
+			ClValue res = cl_iconst(p->b, CL_I64, -1);
+			cl_call_indirect(p->b, sig_ref, fn_ptr, call_args.data, cast(size_t)call_args.count, &res, 1);
+			u32 r_cl = cb_scalar_cl_type(res_t);
+			if (r_cl != CL_VOID && r_cl != CL_I64) res = cb_coerce_int(p, res, CL_I64, r_cl, cb_is_signed_type(res_t));
+			return cb_scalar_value(res, res_t);
 		}
-
-		ClSigRef sig_ref = cl_import_sig(p->func, csig);
-		cl_sig_free(csig);
-		ClValue res = cl_iconst(p->b, CL_I64, -1);
-		cl_call_indirect(p->b, sig_ref, fn_ptr, call_args.data, cast(size_t)call_args.count, &res, 1);
-		u32 r_cl = cb_scalar_cl_type(res_t);
-		if (r_cl != CL_VOID && r_cl != CL_I64) res = cb_coerce_int(p, res, CL_I64, r_cl, cb_is_signed_type(res_t));
-		return cb_scalar_value(res, res_t);
+		cb_errorf(p->gen, "cranelift: syscall is unsupported on this target");
+		return cb_scalar_value(cl_iconst(p->b, CL_I64, -1), res_t);
 	}
 	case BuiltinProc_atomic_load:
 	case BuiltinProc_atomic_load_explicit:
@@ -6560,6 +6598,51 @@ gb_internal cbValue cb_emit_builtin_call(cbProcedure *p, Ast *call_node, Builtin
 		bool is_div = (id == BuiltinProc_fixed_point_div || id == BuiltinProc_fixed_point_div_sat);
 		ClValue rv = cb_emit_fixed_point(p, call_node, xv, yv, platform_type, scale, is_signed, is_sat, is_div);
 		return cb_emit_convert(p, cb_scalar_value(rv, platform_type), res_t);
+	}
+	case BuiltinProc_valgrind_client_request: {
+		if (args.count < 7) break;
+		cbValue vals[7] = {};
+		for (isize i = 0; i < 7; i++) {
+			vals[i] = cb_emit_convert(p, cb_emit_expr(p, args[i], t_uintptr), t_uintptr);
+			if (p->block_terminated) return cb_empty_value(res_t);
+		}
+		if (!build_context.ODIN_VALGRIND_SUPPORT) {
+			return cb_emit_convert(p, vals[0], res_t);
+		}
+		if (cb_is_sysv_x64()) {
+			ClStackSlot slot = cl_create_stack_slot(p->b, 6 * 8, 3);
+			for (isize i = 0; i < 6; i++) {
+				ClValue v = cb_as_scalar(p, vals[i + 1]);
+				u32 vcl = cl_value_type(p->b, v);
+				if (vcl != CL_I64) v = cb_coerce_int(p, v, vcl, CL_I64, false);
+				cl_stack_store(p->b, v, slot, cast(i32)(i * 8));
+			}
+			ClValue arr_ptr = cl_stack_addr(p->b, CL_I64, slot, 0);
+			ClValue def_val = cb_as_scalar(p, vals[0]);
+			u32 dcl = cl_value_type(p->b, def_val);
+			if (dcl != CL_I64) def_val = cb_coerce_int(p, def_val, dcl, CL_I64, false);
+			ClSig *sig = cl_sig_new(p->gen->default_cc);
+			cl_sig_add_param(sig, CL_I64, CL_PURPOSE_NORMAL);
+			cl_sig_add_param(sig, CL_I64, CL_PURPOSE_NORMAL);
+			cl_sig_add_return(sig, CL_I64);
+			char *err = nullptr;
+			ClFuncId fid = cl_declare_func(p->gen->mod, "cl_x86_valgrind_client_request", CL_LINKAGE_IMPORT, sig, &err);
+			cl_sig_free(sig);
+			if (fid == CL_INVALID_ID) {
+				cb_report_error("cl_declare_func(cl_x86_valgrind_client_request) failed", err);
+				p->gen->had_error = true;
+				return cb_emit_convert(p, vals[0], res_t);
+			}
+			ClFuncRef fref = cl_import_func(p->gen->mod, p->func, fid);
+			ClValue cargs[2] = {def_val, arr_ptr};
+			ClValue res = def_val;
+			cl_call(p->b, fref, cargs, 2, &res, 1);
+			u32 r_cl = cb_scalar_cl_type(res_t);
+			if (r_cl != CL_VOID && r_cl != CL_I64) res = cb_coerce_int(p, res, CL_I64, r_cl, cb_is_signed_type(res_t));
+			return cb_scalar_value(res, res_t);
+		}
+		cb_errorf(p->gen, "cranelift: valgrind_client_request with ODIN_VALGRIND_SUPPORT is unsupported on this target");
+		return cb_emit_convert(p, vals[0], res_t);
 	}
 	case BuiltinProc_objc_block:
 		return cb_handle_objc_block(p, call_node);
