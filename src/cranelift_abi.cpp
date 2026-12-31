@@ -8,10 +8,122 @@ gb_internal void cb_add_foreign_library(cbGenerator *gen, Entity *lib) {
 	mutex_unlock(&gen->foreign_mutex);
 }
 
+gb_internal String cb_compute_deterministic_entity_name(Entity *e, u64 disambiguator) {
+	if (e == nullptr) return str_lit("");
+	if (e->kind == Entity_Procedure) {
+		EntityProcedureCold const *cold = entity_procedure_cold(e);
+		if (((e->flags & EntityFlag_CustomLinkName) || e->Procedure.is_foreign || e->Procedure.is_export || (e->flags & EntityFlag_CustomLinkage_Strong) || (e->flags & EntityFlag_Require)) && cold->link_name.len != 0) {
+			return cold->link_name;
+		}
+		if (e->Procedure.is_foreign || e->Procedure.is_export) {
+			return e->token.string;
+		}
+	} else if (e->kind == Entity_Variable) {
+		EntityVariableCold const *cold = entity_variable_cold(e);
+		if ((e->flags & EntityFlag_CustomLinkName) || (e->Variable.is_foreign && cold->link_name.len != 0)) {
+			return cold->link_name;
+		}
+		if (e->Variable.is_foreign) {
+			return e->token.string;
+		}
+		if (e->Variable.is_export) {
+			return cold->link_name.len != 0 ? cold->link_name : e->token.string;
+		}
+	}
+
+	Fingerprint h = {};
+	fp_add(&h, e->pkg != nullptr ? e->pkg->fullpath : str_lit(""));
+	fp_add(&h, e->token.string);
+	fp_add(&h, cast(u64)e->kind);
+
+	Type *full_t = (e->kind == Entity_Procedure && proc_entity_full_type(e) != nullptr) ? proc_entity_full_type(e) : e->type;
+	u64 type_h = full_t != nullptr ? type_hash_canonical_type(default_type(full_t)) : 0;
+	fp_add(&h, type_h);
+
+	if (e->kind == Entity_Procedure && full_t != nullptr) {
+		Type *bt = base_type(full_t);
+		if (bt != nullptr && bt->kind == Type_Proc && bt->Proc.params != nullptr) {
+			for (Entity *param : bt->Proc.params->Tuple.variables) {
+				if (param != nullptr && param->kind == Entity_Constant) {
+					fp_add(&h, param->token.string);
+					fp_add(&h, cast(u64)param->Constant.value.kind);
+					if (param->Constant.value.kind == ExactValue_Procedure && param->Constant.value.value_procedure != nullptr) {
+						Entity *pe = strip_entity_wrapping(param->Constant.value.value_procedure);
+						if (pe != nullptr) {
+							fp_name(&h, pe);
+						} else {
+							Ast *pexpr = unparen_expr(param->Constant.value.value_procedure);
+							if (pexpr != nullptr && pexpr->kind == Ast_ProcLit && pexpr->ProcLit.decl != nullptr) {
+								fp_literal(&h, pexpr->ProcLit.decl);
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	bool is_file_private = (e->flags & EntityFlag_NotExported) != 0 ||
+	                       (e->file != nullptr && (e->file->flags & AstFile_IsPrivateFile) != 0);
+	if (is_file_private && e->file != nullptr) {
+		fp_add(&h, e->file->fullpath);
+	}
+
+	if (e->scope == nullptr || (e->scope->flags & ScopeFlag_File) == 0) {
+		if (e->scope != nullptr) {
+			fp_add(&h, cast(u64)e->scope->index);
+		}
+		if (e->decl_info != nullptr) {
+			for (DeclInfo *parent = enclosing_proc_decl(e->decl_info); parent != nullptr; parent = enclosing_proc_decl(parent)) {
+				Entity *pe = parent->entity.load(std::memory_order_relaxed);
+				if (pe != nullptr) {
+					fp_name(&h, pe);
+					if (pe->scope != nullptr && (pe->scope->flags & ScopeFlag_File) != 0) {
+						break;
+					}
+				} else {
+					fp_literal(&h, parent);
+				}
+			}
+		}
+	}
+
+	if (disambiguator != 0) {
+		fp_add(&h, disambiguator);
+	}
+
+	gbString s = gb_string_make(permanent_allocator(), "");
+	if (e->pkg != nullptr && e->pkg->name.len != 0) {
+		s = gb_string_append_length(s, e->pkg->name.text, e->pkg->name.len);
+		s = gb_string_appendc(s, ".");
+	}
+	String fallback = (e->kind == Entity_Variable) ? str_lit("var") : str_lit("anon");
+	String tok = e->token.string.len != 0 ? e->token.string : fallback;
+	s = gb_string_append_length(s, tok.text, tok.len);
+	s = gb_string_append_fmt(s, "__%016llx", cast(unsigned long long)h.hash);
+	return make_string(cast(u8 *)s, gb_string_length(s));
+}
+
 gb_internal String cb_entity_name(cbGenerator *gen, Entity *e) {
 	if (e == nullptr) return str_lit("");
 	if (String *found = map_get(&gen->entity_names, e)) {
 		return *found;
+	}
+	if (gen->multi != nullptr) {
+		String planned = cb_lookup_multi_entity_name(gen->multi, e);
+		if (planned.len != 0) {
+			map_set(&gen->entity_names, e, planned);
+			return planned;
+		}
+		bool is_file_scope = (e->scope != nullptr && (e->scope->flags & ScopeFlag_File) != 0);
+		bool is_cross_nested = (e->kind == Entity_Procedure && (e->flags & EntityFlag_PolyConstArg) != 0);
+		if (is_file_scope || is_cross_nested ||
+		    (e->kind == Entity_Procedure && (e->Procedure.is_foreign || e->Procedure.is_export || (e->flags & (EntityFlag_CustomLinkName|EntityFlag_CustomLinkage_Strong|EntityFlag_Require)) != 0)) ||
+		    (e->kind == Entity_Variable && (e->Variable.is_foreign || e->Variable.is_export || (e->flags & EntityFlag_CustomLinkName) != 0))) {
+			String name = cb_compute_deterministic_entity_name(e, 0);
+			map_set(&gen->entity_names, e, name);
+			return name;
+		}
 	}
 	String name = {};
 	if (e->kind == Entity_Procedure) {
@@ -454,26 +566,55 @@ gb_internal ClFuncId cb_declare_proc(cbGenerator *gen, Entity *e) {
 			}
 		}
 	}
-	if (name == "__$startup_runtime" && gen->startup_id != CL_INVALID_ID) {
+	if (name == "__$startup_runtime" || name == "__$cleanup_runtime") {
 		cbProcSig *sig = cb_compute_proc_sig(gen, e->type, false, false, false);
 		map_set(&gen->proc_sigs, e, sig);
-		map_set(&gen->func_ids, e, gen->startup_id);
-		return gen->startup_id;
-	}
-	if (name == "__$cleanup_runtime" && gen->cleanup_id != CL_INVALID_ID) {
-		cbProcSig *sig = cb_compute_proc_sig(gen, e->type, false, false, false);
-		map_set(&gen->proc_sigs, e, sig);
-		map_set(&gen->func_ids, e, gen->cleanup_id);
-		return gen->cleanup_id;
+		if (name == "__$startup_runtime" && gen->startup_id != CL_INVALID_ID) {
+			map_set(&gen->func_ids, e, gen->startup_id);
+			return gen->startup_id;
+		}
+		if (name == "__$cleanup_runtime" && gen->cleanup_id != CL_INVALID_ID) {
+			map_set(&gen->func_ids, e, gen->cleanup_id);
+			return gen->cleanup_id;
+		}
+		char *cname = alloc_cstring(temporary_allocator(), name);
+		char *err = nullptr;
+		ClFuncId fid = cl_declare_func(gen->mod, cname, CL_LINKAGE_IMPORT, sig->cl_sig, &err);
+		if (fid == CL_INVALID_ID) {
+			cb_report_error("cl_declare_func(startup/cleanup) failed", err);
+			gen->had_error = true;
+		}
+		map_set(&gen->func_ids, e, fid);
+		return fid;
 	}
 	cbProcSig *sig = cb_compute_proc_sig(gen, e->type, is_foreign, is_export, is_c_vararg);
 	map_set(&gen->proc_sigs, e, sig);
 
 	bool is_strong = (e->flags & EntityFlag_CustomLinkage_Strong) != 0;
 	bool is_req_exported = (e->flags & EntityFlag_Require) != 0 && !is_foreign && entity_procedure_cold(e)->link_name.len != 0;
+	bool is_internal = (e->flags & EntityFlag_CustomLinkage_Internal) != 0;
 	u32 linkage = CL_LINKAGE_LOCAL;
+	bool should_queue = !is_foreign;
 	if (is_foreign) {
 		linkage = CL_LINKAGE_IMPORT;
+	} else if (gen->multi != nullptr) {
+		i32 owner = cb_entity_owner_index(gen, e);
+		if (owner >= 0) {
+			if (owner == gen->module_index) {
+				if (is_export || is_strong || is_req_exported) {
+					linkage = CL_LINKAGE_EXPORT;
+				} else if (is_internal) {
+					linkage = CL_LINKAGE_LOCAL;
+				} else {
+					linkage = CL_LINKAGE_HIDDEN;
+				}
+			} else {
+				linkage = CL_LINKAGE_IMPORT;
+				should_queue = false;
+			}
+		} else {
+			linkage = (is_export || is_strong || is_req_exported) ? CL_LINKAGE_EXPORT : CL_LINKAGE_LOCAL;
+		}
 	} else if (is_export || is_strong || is_req_exported) {
 		linkage = CL_LINKAGE_EXPORT;
 	}
@@ -484,12 +625,12 @@ gb_internal ClFuncId cb_declare_proc(cbGenerator *gen, Entity *e) {
 		cb_report_error("cl_declare_func failed", err);
 		gen->had_error = true;
 	}
-	if (is_export && !is_foreign && build_context.metrics.os == TargetOs_windows &&
+	if (should_queue && is_export && !is_foreign && build_context.metrics.os == TargetOs_windows &&
 	    build_context.build_mode == BuildMode_DynamicLibrary) {
 		cl_module_add_dllexport(gen->mod, cname, false);
 	}
 	map_set(&gen->func_ids, e, fid);
-	if (!is_foreign) {
+	if (should_queue) {
 		cb_queue_proc(gen, e);
 	}
 	return fid;
@@ -507,7 +648,32 @@ gb_internal ClDataId cb_declare_global(cbGenerator *gen, Entity *e) {
 	String name = cb_entity_name(gen, e);
 	bool writable = !(e->flags & EntityFlag_Value) && !e->Variable.is_rodata;
 	bool tls = cold->thread_local_model.len != 0;
-	u32 linkage = e->Variable.is_foreign ? CL_LINKAGE_IMPORT : (e->Variable.is_export ? CL_LINKAGE_EXPORT : CL_LINKAGE_LOCAL);
+	bool is_internal = (e->flags & EntityFlag_CustomLinkage_Internal) != 0;
+	u32 linkage = CL_LINKAGE_LOCAL;
+	bool owned_here = !e->Variable.is_foreign;
+	if (e->Variable.is_foreign) {
+		linkage = CL_LINKAGE_IMPORT;
+	} else if (gen->multi != nullptr) {
+		i32 owner = cb_entity_owner_index(gen, e);
+		if (owner >= 0) {
+			if (owner == gen->module_index) {
+				if (e->Variable.is_export) {
+					linkage = CL_LINKAGE_EXPORT;
+				} else if (is_internal) {
+					linkage = CL_LINKAGE_LOCAL;
+				} else {
+					linkage = CL_LINKAGE_HIDDEN;
+				}
+			} else {
+				linkage = CL_LINKAGE_IMPORT;
+				owned_here = false;
+			}
+		} else {
+			linkage = e->Variable.is_export ? CL_LINKAGE_EXPORT : CL_LINKAGE_LOCAL;
+		}
+	} else {
+		linkage = e->Variable.is_export ? CL_LINKAGE_EXPORT : CL_LINKAGE_LOCAL;
+	}
 	char *cname = alloc_cstring(temporary_allocator(), name);
 	char *err = nullptr;
 	ClDataId did = cl_declare_data(gen->mod, cname, linkage, writable, tls, &err);
@@ -515,7 +681,7 @@ gb_internal ClDataId cb_declare_global(cbGenerator *gen, Entity *e) {
 		cb_report_error("cl_declare_data failed", err);
 		gen->had_error = true;
 	}
-	if (e->Variable.is_export && !e->Variable.is_foreign && build_context.metrics.os == TargetOs_windows &&
+	if (owned_here && e->Variable.is_export && !e->Variable.is_foreign && build_context.metrics.os == TargetOs_windows &&
 	    build_context.build_mode == BuildMode_DynamicLibrary) {
 		cl_module_add_dllexport(gen->mod, cname, true);
 	}

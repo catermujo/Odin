@@ -806,6 +806,62 @@ gb_internal isize cb_count_stmts(Ast *node, isize limit) {
 	}
 }
 
+gb_internal bool cb_ast_has_local_static(Ast *node) {
+	if (node == nullptr) return false;
+	switch (node->kind) {
+	case Ast_ValueDecl:
+		if (node->ValueDecl.is_mutable) {
+			for (Ast *nm : node->ValueDecl.names) {
+				Entity *e = entity_of_node(nm);
+				if (e != nullptr && e->kind == Entity_Variable && (e->flags & EntityFlag_Static) != 0) {
+					return true;
+				}
+			}
+		}
+		return false;
+	case Ast_BlockStmt:
+		for (Ast *s : node->BlockStmt.stmts) {
+			if (cb_ast_has_local_static(s)) return true;
+		}
+		return false;
+	case Ast_IfStmt:
+		return cb_ast_has_local_static(node->IfStmt.init) ||
+		       cb_ast_has_local_static(node->IfStmt.body) ||
+		       cb_ast_has_local_static(node->IfStmt.else_stmt);
+	case Ast_ForStmt:
+		return cb_ast_has_local_static(node->ForStmt.init) ||
+		       cb_ast_has_local_static(node->ForStmt.post) ||
+		       cb_ast_has_local_static(node->ForStmt.body);
+	case Ast_RangeStmt:
+		return cb_ast_has_local_static(node->RangeStmt.init) ||
+		       cb_ast_has_local_static(node->RangeStmt.body);
+	case Ast_SwitchStmt:
+		return cb_ast_has_local_static(node->SwitchStmt.init) ||
+		       cb_ast_has_local_static(node->SwitchStmt.body);
+	case Ast_TypeSwitchStmt:
+		return cb_ast_has_local_static(node->TypeSwitchStmt.body);
+	case Ast_CaseClause:
+		for (Ast *s : node->CaseClause.stmts) {
+			if (cb_ast_has_local_static(s)) return true;
+		}
+		return false;
+	case Ast_DeferStmt:
+		return cb_ast_has_local_static(node->DeferStmt.stmt);
+	case Ast_WhenStmt:
+		if (node->WhenStmt.is_cond_determined) {
+			return cb_ast_has_local_static(node->WhenStmt.determined_cond ? node->WhenStmt.body : node->WhenStmt.else_stmt);
+		}
+		return false;
+	case Ast_WithStmt:
+		return cb_ast_has_local_static(node->WithStmt.opener) ||
+		       cb_ast_has_local_static(node->WithStmt.body);
+	case Ast_ProcLit:
+		return false;
+	default:
+		return false;
+	}
+}
+
 gb_internal bool cb_should_inline(cbProcedure *p, Ast *call_node, Entity *callee) {
 	if (callee == nullptr || callee->kind != Entity_Procedure) return false;
 	if (callee->Procedure.is_foreign) return false;
@@ -838,13 +894,44 @@ gb_internal bool cb_should_inline(cbProcedure *p, Ast *call_node, Entity *callee
 		return false;
 	}
 
+	// Guard cross-module inlining against duplicating procedure-local @(static) storage
+	// or referencing module-local @(linkage="internal") symbols.
+	if (p->gen->multi != nullptr && cb_is_cross_module_callee(p->gen, callee)) {
+		if ((callee->flags & EntityFlag_CustomLinkage_Internal) != 0) {
+			return false;
+		}
+		if (decl->fingerprint != nullptr) {
+			if ((decl->fingerprint->flags & DeclFingerprint_InternalLinkage) != 0) {
+				return false;
+			}
+		} else {
+			FOR_PTR_SET(dep, decl->deps) {
+				if (dep != nullptr && (dep->flags & EntityFlag_CustomLinkage_Internal) != 0) {
+					return false;
+				}
+			}
+		}
+		if (cb_ast_has_local_static(decl->proc_lit->ProcLit.body)) {
+			return false;
+		}
+	}
+
 	isize depth = p->inline_frames.count;
 	bool force = (call_inl == ProcInlining_inline || proc_inl == ProcInlining_inline);
 	if (force) {
 		return depth < CB_MAX_INLINE_DEPTH_FORCE;
 	}
 
+	// In multi-module mode, every proc is already compiled in its own module and cross-module
+	// inlining creates invalidation edges and inflates caller IR for Cranelift regalloc.
+	// Respect #force_inline across modules, and only auto-inline tiny 1-2 stmt same-module helpers.
 	if (build_context.optimization_level >= OptimizationLevel_Minimal && depth < CB_MAX_INLINE_DEPTH_AUTO) {
+		bool is_multi = (p->gen->multi != nullptr);
+		if (is_multi && cb_is_cross_module_callee(p->gen, callee)) {
+			return false;
+		}
+		isize max_stmts = is_multi ? 2 : CB_MAX_AUTO_INLINE_STMTS;
+		isize max_budget = is_multi ? 16 : 120;
 		if (bt->Proc.results != nullptr && type_size_of(bt->Proc.results) > 4096) {
 			return false;
 		}
@@ -855,8 +942,8 @@ gb_internal bool cb_should_inline(cbProcedure *p, Ast *call_node, Entity *callee
 				}
 			}
 		}
-		isize sc = cb_count_stmts(decl->proc_lit->ProcLit.body, CB_MAX_AUTO_INLINE_STMTS);
-		if (sc <= CB_MAX_AUTO_INLINE_STMTS && p->inlined_stmts + sc <= 120) {
+		isize sc = cb_count_stmts(decl->proc_lit->ProcLit.body, max_stmts);
+		if (sc <= max_stmts && p->inlined_stmts + sc <= max_budget) {
 			p->inlined_stmts += sc;
 			return true;
 		}

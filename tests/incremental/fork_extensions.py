@@ -192,6 +192,13 @@ def _parse_cranelift_cache_stats(log):
     return False, int(m.group(1)), int(m.group(2)), int(m.group(3))
 
 
+def _parse_cranelift_module_stats(log):
+    import re
+    m = re.search(r"Cranelift modules: (\d+) skipped, (\d+) generated", log)
+    assert m, log
+    return int(m.group(1)), int(m.group(2))
+
+
 def check_cranelift_verify_rejected(odin):
     if not _cranelift_supported_host():
         return
@@ -497,6 +504,626 @@ test_b :: proc(t: ^testing.T) {
         assert not mod_hit and compiled == 1 and reused > 0, log
 
 
+def check_cranelift_multi_module(odin):
+    if not _cranelift_supported_host():
+        return
+    with temporary_root() as root:
+        src = root / "src"
+        pkg_a = src / "pkg_a"
+        pkg_b = src / "pkg_b"
+        pkg_a.mkdir(parents=True)
+        pkg_b.mkdir(parents=True)
+        main_file = src / "main.odin"
+        a_file = pkg_a / "a.odin"
+        b_file = pkg_b / "b.odin"
+        cache = root / "cache"
+        exe = root / ("prog.exe" if sys.platform == "win32" else "prog")
+
+        def write_a(body_val=10, inline_val=3, blank_lines=0):
+            pad = "\n" * blank_lines
+            a_file.write_text(f"""package pkg_a
+
+{pad}body_fn :: #force_no_inline proc(x: i32) -> i32 {{
+    return x + {body_val}
+}}
+
+inline_add :: #force_inline proc(x: i32) -> i32 {{
+    return x + {inline_val}
+}}
+
+shared_counter :: #force_inline proc() -> i32 {{
+    @(static) count: i32 = 0
+    count += 1
+    return count
+}}
+""")
+
+        b_file.write_text("""package pkg_b
+import "../pkg_a"
+
+bump_from_b :: #force_no_inline proc() -> i32 {
+    return pkg_a.shared_counter()
+}
+
+untouched_b :: #force_no_inline proc(x: i32) -> i32 {
+    return x * 2
+}
+""")
+
+        main_file.write_text("""package main
+import "core:os"
+import "pkg_a"
+import "pkg_b"
+
+main :: proc() {
+    c1 := pkg_b.bump_from_b()
+    c2 := pkg_a.shared_counter()
+    // Shared @(static) across modules must yield c1 == 1 and c2 == 2 (not duplicated).
+    if c1 != 1 || c2 != 2 {
+        os.exit(99)
+    }
+    res := pkg_a.body_fn(5) + pkg_a.inline_add(4) + pkg_b.untouched_b(3)
+    os.exit(int(res))
+}
+""")
+
+        def build_multi(*extra_flags):
+            p = subprocess.run(
+                [
+                    odin, "build", src, "-backend:cranelift",
+                    f"-incremental:{cache}", f"-out:{exe}", "-show-debug-messages",
+                    *extra_flags,
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            if "Unknown backend" in p.stdout:
+                return None
+            assert p.returncode == 0, p.stdout
+            return p.stdout
+
+        # 1. Cold build: multi-module active, all modules generated
+        write_a(body_val=10, inline_val=3, blank_lines=0)
+        log = build_multi()
+        if log is None:
+            return
+        skipped, generated = _parse_cranelift_module_stats(log)
+        assert skipped == 0 and generated >= 4, log
+        rc = subprocess.run([exe]).returncode
+        assert rc == (5 + 10) + (4 + 3) + (3 * 2), rc  # 28
+
+        # 2. Warm 0-edit: every module skipped
+        log = build_multi()
+        skipped, generated = _parse_cranelift_module_stats(log)
+        assert skipped >= 4 and generated == 0, log
+        mod_hit, _, compiled, _ = _parse_cranelift_cache_stats(log)
+        assert mod_hit and compiled == 0, log
+        assert subprocess.run([exe]).returncode == 28
+
+        # 3. Cross-package non-inline body edit: ONLY pkg_a regenerates (main, pkg_b, runtime, default skipped)
+        write_a(body_val=17, inline_val=3, blank_lines=0)
+        log = build_multi()
+        skipped, generated = _parse_cranelift_module_stats(log)
+        assert skipped >= 3 and generated == 1, log
+        rc = subprocess.run([exe]).returncode
+        assert rc == (5 + 17) + (4 + 3) + (3 * 2), rc  # 35
+
+        # 4. Cross-package #force_inline body edit: both pkg_a AND main regenerate
+        write_a(body_val=17, inline_val=9, blank_lines=0)
+        log = build_multi()
+        skipped, generated = _parse_cranelift_module_stats(log)
+        assert skipped >= 2 and generated == 2, log
+        rc = subprocess.run([exe]).returncode
+        assert rc == (5 + 17) + (4 + 9) + (3 * 2), rc  # 41
+
+        # 5. Blank-line shift in untouched pkg_b without debug lines: 0 modules generated (symbol names unchanged)
+        b_file.write_text("""package pkg_b
+import "../pkg_a"
+
+
+
+bump_from_b :: #force_no_inline proc() -> i32 {
+    return pkg_a.shared_counter()
+}
+
+untouched_b :: #force_no_inline proc(x: i32) -> i32 {
+    return x * 2
+}
+""")
+        log = build_multi()
+        skipped, generated = _parse_cranelift_module_stats(log)
+        assert skipped >= 4 and generated == 0, log
+        assert subprocess.run([exe]).returncode == 41
+
+        # Blank-line shift in pkg_a (which has @(static) local -> pkg_a fingerprint tracks local static pos):
+        # caller main MUST stay skipped and 0 functions recompile!
+        write_a(body_val=17, inline_val=9, blank_lines=6)
+        log = build_multi()
+        skipped, generated = _parse_cranelift_module_stats(log)
+        assert skipped >= 3 and generated <= 1, log
+        _, _, compiled, _ = _parse_cranelift_cache_stats(log)
+        assert compiled == 0, log
+        assert subprocess.run([exe]).returncode == 41
+
+        # 6. Toggle -debug-line-tables: clean invalidation on toggle, 100% reuse on repeat
+        log = build_multi("-debug-line-tables")
+        skipped, generated = _parse_cranelift_module_stats(log)
+        assert skipped == 0 and generated >= 4, log
+        assert subprocess.run([exe]).returncode == 41
+
+        log = build_multi("-debug-line-tables")
+        skipped, generated = _parse_cranelift_module_stats(log)
+        assert skipped >= 4 and generated == 0, log
+
+        # 7. Blank-line shift in pkg_a UNDER -debug-line-tables: pkg_a updates line info, caller main stays skipped!
+        write_a(body_val=17, inline_val=9, blank_lines=12)
+        log = build_multi("-debug-line-tables")
+        skipped, generated = _parse_cranelift_module_stats(log)
+        # Note: main inlined inline_add from pkg_a (with debug locations), so main may update when inline_add shifts;
+        # verify untouched pkg_b / runtime / default stay skipped.
+        assert skipped >= 2 and generated <= 2, log
+        assert subprocess.run([exe]).returncode == 41
+
+        # Shift blank lines ONLY in pkg_b (not inlined by main) -> ONLY pkg_b regenerates, caller main stays skipped!
+        b_file.write_text("""package pkg_b
+import "../pkg_a"
+
+
+
+
+
+bump_from_b :: #force_no_inline proc() -> i32 {
+    return pkg_a.shared_counter()
+}
+
+untouched_b :: #force_no_inline proc(x: i32) -> i32 {
+    return x * 2
+}
+""")
+        log = build_multi("-debug-line-tables")
+        skipped, generated = _parse_cranelift_module_stats(log)
+        assert skipped >= 3 and generated == 1, log
+        assert subprocess.run([exe]).returncode == 41
+
+        # Toggle back off -> clean invalidation & reuse
+        log = build_multi()
+        skipped, generated = _parse_cranelift_module_stats(log)
+        assert skipped == 0 and generated >= 4, log
+        log = build_multi()
+        skipped, generated = _parse_cranelift_module_stats(log)
+        assert skipped >= 4 and generated == 0, log
+        assert subprocess.run([exe]).returncode == 41
+
+        # 8. -use-single-module fallback: uses single-module path (no "Cranelift modules:" line), builds & runs cleanly
+        import os
+        single_cache = root / "single_cache"
+        env = os.environ.copy()
+        env["ODIN_OBJECT_CACHE"] = "1"
+        env["ODIN_OBJECT_CACHE_DIR"] = str(single_cache)
+        p = subprocess.run(
+            [
+                odin, "build", src, "-backend:cranelift", "-use-single-module",
+                f"-out:{exe}", "-show-debug-messages",
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        assert p.returncode == 0, p.stdout
+        assert "Cranelift modules:" not in p.stdout, p.stdout
+        mod_hit, _, compiled, _ = _parse_cranelift_cache_stats(p.stdout)
+        assert not mod_hit and compiled > 0, p.stdout
+        assert subprocess.run([exe]).returncode == 41
+
+        p2 = subprocess.run(
+            [
+                odin, "build", src, "-backend:cranelift", "-use-single-module",
+                f"-out:{exe}", "-show-debug-messages",
+            ],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        assert p2.returncode == 0, p2.stdout
+        assert "Cranelift modules:" not in p2.stdout, p2.stdout
+        mod_hit, _, compiled, _ = _parse_cranelift_cache_stats(p2.stdout)
+        assert mod_hit and compiled == 0, p2.stdout
+        assert subprocess.run([exe]).returncode == 41
+
+
+def check_cranelift_multi_nonconst_global_init_order(odin):
+    if not _cranelift_supported_host():
+        return
+    with temporary_root() as root:
+        src = root / "src"
+        pkg_a = src / "pkg_a"
+        pkg_b = src / "pkg_b"
+        pkg_a.mkdir(parents=True)
+        pkg_b.mkdir(parents=True)
+        cache = root / "cache"
+        exe = root / ("prog.exe" if sys.platform == "win32" else "prog")
+
+        (pkg_a / "a.odin").write_text("""package pkg_a
+
+order_log: [4]i32
+order_len: i32
+
+record :: #force_no_inline proc "contextless" (tag: i32) -> i32 {
+    idx := order_len
+    order_len += 1
+    order_log[idx] = tag
+    return tag * 10
+}
+
+val_a: i32 = record(1)
+""")
+
+        (pkg_b / "b.odin").write_text("""package pkg_b
+import "../pkg_a"
+
+make_b :: #force_no_inline proc "contextless" (base: i32) -> i32 {
+    return base + pkg_a.record(2)
+}
+
+val_b: i32 = make_b(pkg_a.val_a)
+""")
+
+        main_file = src / "main.odin"
+        main_file.write_text("""package main
+import "core:os"
+import "pkg_a"
+import "pkg_b"
+
+make_m :: #force_no_inline proc "contextless" (base: i32) -> i32 {
+    return base + pkg_a.record(3)
+}
+
+val_m: i32 = make_m(pkg_b.val_b)
+
+main :: proc() {
+    if pkg_a.order_len != 3 || pkg_a.order_log[0] != 1 || pkg_a.order_log[1] != 2 || pkg_a.order_log[2] != 3 {
+        os.exit(98)
+    }
+    if pkg_a.val_a != 10 || pkg_b.val_b != 30 || val_m != 60 {
+        os.exit(97)
+    }
+    os.exit(int(val_m))
+}
+""")
+
+        def build_once():
+            p = subprocess.run(
+                [
+                    odin, "build", src, "-backend:cranelift",
+                    f"-incremental:{cache}", f"-out:{exe}", "-show-debug-messages",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            if "Unknown backend" in p.stdout:
+                return None
+            assert p.returncode == 0, p.stdout
+            return p.stdout
+
+        # Cold build
+        log = build_once()
+        if log is None:
+            return
+        skipped, generated = _parse_cranelift_module_stats(log)
+        assert skipped == 0 and generated >= 4, log
+        assert subprocess.run([exe]).returncode == 60
+
+        # Warm 0-edit build
+        log = build_once()
+        skipped, generated = _parse_cranelift_module_stats(log)
+        assert skipped >= 4 and generated == 0, log
+        assert subprocess.run([exe]).returncode == 60
+
+        # Edit nonconst global init expression in pkg_b -> __$default regenerates, packages stay cached!
+        (pkg_b / "b.odin").write_text("""package pkg_b
+import "../pkg_a"
+
+make_b :: #force_no_inline proc "contextless" (base: i32) -> i32 {
+    return base + pkg_a.record(2)
+}
+
+val_b: i32 = make_b(pkg_a.val_a) + 5
+""")
+        main_file.write_text("""package main
+import "core:os"
+import "pkg_a"
+import "pkg_b"
+
+make_m :: #force_no_inline proc "contextless" (base: i32) -> i32 {
+    return base + pkg_a.record(3)
+}
+
+val_m: i32 = make_m(pkg_b.val_b)
+
+main :: proc() {
+    if pkg_a.order_len != 3 || pkg_a.order_log[0] != 1 || pkg_a.order_log[1] != 2 || pkg_a.order_log[2] != 3 {
+        os.exit(98)
+    }
+    if pkg_a.val_a != 10 || pkg_b.val_b != 35 || val_m != 65 {
+        os.exit(97)
+    }
+    os.exit(int(val_m))
+}
+""")
+        log = build_once()
+        skipped, generated = _parse_cranelift_module_stats(log)
+        assert skipped >= 2 and generated >= 1, log
+        assert subprocess.run([exe]).returncode == 65
+
+
+def check_cranelift_multi_internal_nonconst_global(odin):
+    if not _cranelift_supported_host():
+        return
+    with temporary_root() as root:
+        src = root / "src"
+        big = src / "big"
+        big.mkdir(parents=True)
+        cache = root / "cache"
+        exe = root / ("prog.exe" if sys.platform == "win32" else "prog")
+        big_file = big / "big.odin"
+
+        def write_big(delta=1):
+            big_file.write_text(f"""package big
+
+@(linkage="internal")
+internal_helper :: #force_no_inline proc "contextless" (x: i32) -> i32 {{
+    return x + {delta}
+}}
+
+@(linkage="internal")
+internal_nonconst: i32 = internal_helper(41)
+
+@(linkage="internal")
+internal_slice: []i32 = {{internal_helper(1), internal_helper(2)}}
+
+public_from_internal: i32 = internal_helper(10)
+
+get_nc :: #force_no_inline proc() -> i32 {{
+    if len(internal_slice) != 2 || internal_slice[0] != 1 + {delta} || internal_slice[1] != 2 + {delta} {{
+        return 99
+    }}
+    return internal_nonconst + public_from_internal
+}}
+""")
+
+        (src / "main.odin").write_text("""package main
+import "core:os"
+import "big"
+
+main :: proc() {
+    os.exit(int(big.get_nc()))
+}
+""")
+
+        write_big(1)
+        # 1. Non-incremental multi-module build must link & run cleanly
+        p = subprocess.run(
+            [odin, "build", src, "-backend:cranelift", f"-out:{exe}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        if "Unknown backend" in p.stdout:
+            return
+        assert p.returncode == 0, p.stdout
+        assert subprocess.run([exe]).returncode == 53  # (41+1) + (10+1)
+
+        # 2. Incremental multi-module build: cold, warm 0-edit, then edit internal initializer
+        def build_inc():
+            pr = subprocess.run(
+                [
+                    odin, "build", src, "-backend:cranelift",
+                    f"-incremental:{cache}", f"-out:{exe}", "-show-debug-messages",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            assert pr.returncode == 0, pr.stdout
+            return pr.stdout
+
+        log = build_inc()
+        skipped, generated = _parse_cranelift_module_stats(log)
+        assert skipped == 0 and generated >= 3, log
+        assert subprocess.run([exe]).returncode == 53
+
+        log = build_inc()
+        skipped, generated = _parse_cranelift_module_stats(log)
+        assert skipped >= 3 and generated == 0, log
+        assert subprocess.run([exe]).returncode == 53
+
+        # Edit internal_helper body -> only big regenerates (__$default & main stay skipped!)
+        write_big(5)
+        log = build_inc()
+        skipped, generated = _parse_cranelift_module_stats(log)
+        assert skipped >= 2 and generated == 1, log
+        assert subprocess.run([exe]).returncode == 61  # (41+5) + (10+5)
+
+        # Edit internal_nonconst init expression directly -> only big regenerates (__$default & main stay skipped!)
+        big_file.write_text(big_file.read_text().replace("internal_helper(41)", "internal_helper(45)"))
+        log = build_inc()
+        skipped, generated = _parse_cranelift_module_stats(log)
+        assert skipped >= 2 and generated == 1, log
+        assert subprocess.run([exe]).returncode == 65  # (45+5) + (10+5)
+
+
+def check_cranelift_multi_darwin_objc(odin):
+    if not (sys.platform == "darwin" and platform.machine().lower() in ("arm64", "aarch64")):
+        return
+    with temporary_root() as root:
+        src = root / "src"
+        pkg_objc = src / "pkg_objc"
+        pkg_objc.mkdir(parents=True)
+        cache = root / "cache"
+        exe = root / "prog"
+        objc_file = pkg_objc / "helper.odin"
+
+        def write_objc(extra_sel=False):
+            extra = """
+    s2 := intrinsics.objc_find_selector("hash")
+    if s2 == nil { return 0 }
+    count += 1
+""" if extra_sel else ""
+            objc_file.write_text(f"""package pkg_objc
+import "base:intrinsics"
+
+foreign import foundation "system:Foundation.framework"
+@(default_calling_convention="c")
+foreign foundation {{
+    @(link_name="NSLog") _nslog_keep :: proc(rawptr) ---
+}}
+
+check_objc :: #force_no_inline proc() -> i32 {{
+    cls := intrinsics.objc_find_class("NSObject")
+    sel := intrinsics.objc_find_selector("description")
+    if cls == nil || sel == nil {{
+        return 0
+    }}
+    count: i32 = 1{extra}
+    return count
+}}
+""")
+
+        (src / "main.odin").write_text("""package main
+import "base:intrinsics"
+import "core:os"
+import "pkg_objc"
+
+main :: proc() {
+    s := intrinsics.objc_find_selector("class")
+    if s == nil {
+        os.exit(91)
+    }
+    n := pkg_objc.check_objc()
+    os.exit(int(n + 10))
+}
+""")
+
+        def build_objc():
+            p = subprocess.run(
+                [
+                    odin, "build", src, "-backend:cranelift",
+                    f"-incremental:{cache}", f"-out:{exe}", "-show-debug-messages",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            if "Unknown backend" in p.stdout:
+                return None
+            assert p.returncode == 0, p.stdout
+            return p.stdout
+
+        # 1. Cold build: cross-package ObjC selectors & classes link and resolve non-nil
+        write_objc(extra_sel=False)
+        log = build_objc()
+        if log is None:
+            return
+        skipped, generated = _parse_cranelift_module_stats(log)
+        assert skipped == 0 and generated >= 4, log
+        assert subprocess.run([exe]).returncode == 11
+
+        # 2. Warm 0-edit: 100% module hit (including __$objc_init)
+        log = build_objc()
+        skipped, generated = _parse_cranelift_module_stats(log)
+        assert skipped >= 4 and generated == 0, log
+        assert subprocess.run([exe]).returncode == 11
+
+        # 3. Add a new selector in pkg_objc: pkg_objc and __$objc_init regenerate; main & runtime stay skipped
+        write_objc(extra_sel=True)
+        log = build_objc()
+        skipped, generated = _parse_cranelift_module_stats(log)
+        assert skipped >= 3 and generated == 2, log
+        assert subprocess.run([exe]).returncode == 12
+
+
+def check_cranelift_multi_dll(odin):
+    if not _cranelift_supported_host():
+        return
+    with temporary_root() as root:
+        src = root / "src"
+        pkg_a = src / "pkg_a"
+        pkg_a.mkdir(parents=True)
+        cache = root / "cache"
+        ext = ".dylib" if sys.platform == "darwin" else (".dll" if sys.platform == "win32" else ".so")
+        dll = root / f"libtest{ext}"
+
+        a_file = pkg_a / "a.odin"
+        a_file.write_text("""package pkg_a
+compute :: #force_no_inline proc(x: i32) -> i32 {
+    return x + 10
+}
+""")
+        (src / "lib.odin").write_text("""package mylib
+import "pkg_a"
+
+@(export)
+exported_entry :: proc "c" (x: i32) -> i32 {
+    context = {}
+    return pkg_a.compute(x)
+}
+""")
+
+        def build_dll():
+            p = subprocess.run(
+                [
+                    odin, "build", src, "-build-mode:dll", "-backend:cranelift",
+                    f"-incremental:{cache}", f"-out:{dll}", "-show-debug-messages",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            if "Unknown backend" in p.stdout:
+                return None
+            assert p.returncode == 0 and dll.exists(), p.stdout
+            return p.stdout
+
+        log = build_dll()
+        if log is None:
+            return
+        skipped, generated = _parse_cranelift_module_stats(log)
+        assert skipped == 0 and generated >= 3, log
+
+        import ctypes
+        lib = ctypes.CDLL(str(dll))
+        lib.exported_entry.argtypes = [ctypes.c_int32]
+        lib.exported_entry.restype = ctypes.c_int32
+        assert lib.exported_entry(5) == 15
+
+        # Warm 0-edit -> all modules skipped
+        log = build_dll()
+        skipped, generated = _parse_cranelift_module_stats(log)
+        assert skipped >= 3 and generated == 0, log
+
+        # Edit pkg_a body -> only pkg_a regenerates
+        a_file.write_text("""package pkg_a
+compute :: #force_no_inline proc(x: i32) -> i32 {
+    return x + 25
+}
+""")
+        log = build_dll()
+        skipped, generated = _parse_cranelift_module_stats(log)
+        assert skipped >= 2 and generated == 1, log
+        out = subprocess.check_output(
+            [
+                sys.executable, "-c",
+                f"import ctypes; l = ctypes.CDLL({str(dll)!r}); l.exported_entry.argtypes=[ctypes.c_int32]; l.exported_entry.restype=ctypes.c_int32; print(l.exported_entry(5))",
+            ],
+            text=True,
+        ).strip()
+        assert out == "30", out
+
+
 def main():
     odin = sys.argv[1]
     check_debug_line_tables(odin)
@@ -507,6 +1134,11 @@ def main():
     check_cranelift_verify_rejected(odin)
     check_cranelift_incremental(odin)
     check_cranelift_incremental_test_mode(odin)
+    check_cranelift_multi_module(odin)
+    check_cranelift_multi_nonconst_global_init_order(odin)
+    check_cranelift_multi_internal_nonconst_global(odin)
+    check_cranelift_multi_darwin_objc(odin)
+    check_cranelift_multi_dll(odin)
     print("fork_extensions.py: PASS")
 
 

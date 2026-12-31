@@ -203,6 +203,121 @@ fn fast_checksum64(data: &[u8]) -> u64 {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Fast 256-bit Non-Cryptographic Hasher for CLIF Stencil Keys                */
+/* -------------------------------------------------------------------------- */
+
+#[derive(Clone)]
+pub struct FastHash256 {
+    s: [u64; 4],
+    total_len: u64,
+}
+
+impl FastHash256 {
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            s: [
+                0x243f6a8885a308d3,
+                0x13198a2e03707344,
+                0xa4093822299f31d0,
+                0x082efa98ec4e6c89,
+            ],
+            total_len: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn mix_word(&mut self, w: u64) {
+        let a = (self.s[0] ^ w).wrapping_mul(0x9e3779b97f4a7c15);
+        let b = self.s[1].wrapping_add(w).wrapping_mul(0xbf58476d1ce4e5b9);
+        let c = (self.s[2] ^ a.rotate_left(27)).wrapping_mul(0x94d049bb133111eb);
+        let d = (self.s[3].wrapping_add(b.rotate_right(31))).wrapping_mul(0xff51afd7ed558ccd);
+        self.s[0] = a ^ d.rotate_left(17);
+        self.s[1] = b ^ a.rotate_right(23);
+        self.s[2] = c ^ b.rotate_left(29);
+        self.s[3] = d ^ c.rotate_right(19);
+    }
+
+    #[inline]
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(bytes.len() as u64);
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            self.mix_word(u64::from_le_bytes(c.try_into().unwrap()));
+        }
+        let rem = chunks.remainder();
+        if !rem.is_empty() {
+            let mut tail = 0u64;
+            for (i, &b) in rem.iter().enumerate() {
+                tail |= (b as u64) << (i * 8);
+            }
+            tail ^= (rem.len() as u64) << 56;
+            self.mix_word(tail);
+        }
+    }
+
+    #[inline]
+    pub fn finalize(mut self) -> [u8; 32] {
+        let len = self.total_len;
+        self.mix_word(len ^ 0x517cc1b727220a95);
+        self.mix_word(len.rotate_left(32) ^ 0x2545f4914f6cdd1d);
+        let mut out = [0u8; 32];
+        for (i, &lane) in self.s.iter().enumerate() {
+            let mut x = lane;
+            x ^= x >> 30;
+            x = x.wrapping_mul(0xbf58476d1ce4e5b9);
+            x ^= x >> 27;
+            x = x.wrapping_mul(0x94d049bb133111eb);
+            x ^= x >> 31;
+            out[i * 8..i * 8 + 8].copy_from_slice(&x.to_le_bytes());
+        }
+        out
+    }
+}
+
+impl Hasher for FastHash256 {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        self.update(bytes);
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.total_len = self.total_len.wrapping_add(1);
+        self.mix_word((i as u64) | (1u64 << 56));
+    }
+
+    #[inline]
+    fn write_u16(&mut self, i: u16) {
+        self.total_len = self.total_len.wrapping_add(2);
+        self.mix_word((i as u64) | (2u64 << 56));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.total_len = self.total_len.wrapping_add(4);
+        self.mix_word((i as u64) | (4u64 << 56));
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.total_len = self.total_len.wrapping_add(8);
+        self.mix_word(i);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.total_len = self.total_len.wrapping_add(8);
+        self.mix_word(i as u64);
+    }
+
+    fn finish(&self) -> u64 {
+        let d = self.clone().finalize();
+        u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
+    }
+}
+
+/* -------------------------------------------------------------------------- */
 /* Exhaustive Relocation & Symbol Codecs                                      */
 /* -------------------------------------------------------------------------- */
 
@@ -566,21 +681,36 @@ pub fn rel_srcloc_bits(base: SourceLoc, abs: SourceLoc) -> u32 {
 /* -------------------------------------------------------------------------- */
 
 fn atomic_write_file(dest: &Path, data: &[u8]) {
+    let _ = write_file_atomic(dest, data);
+}
+
+pub fn write_file_atomic(dest: &Path, data: &[u8]) -> Result<(), String> {
     if let Some(parent) = dest.parent() {
-        if fs::create_dir_all(parent).is_err() {
-            return;
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create dir '{}': {e}", parent.display()))?;
         }
     }
     static TMP_SEQ: AtomicUsize = AtomicUsize::new(0);
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = dest.with_extension(format!("tmp.{}.{}", std::process::id(), seq));
-    if fs::write(&tmp, data).is_ok() {
-        if fs::rename(&tmp, dest).is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-    } else {
+    let file_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp = dest.with_file_name(format!("{file_name}.tmp.{}.{}", std::process::id(), seq));
+    if let Err(e) = fs::write(&tmp, data) {
         let _ = fs::remove_file(&tmp);
+        return Err(format!("failed to write temp file '{}': {e}", tmp.display()));
     }
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
+            "failed to rename '{}' -> '{}': {e}",
+            tmp.display(),
+            dest.display()
+        ));
+    }
+    Ok(())
 }
 
 pub fn try_restore_module_cache(dir: &Path, module_key: &[u8; 32], dest_obj: &Path) -> bool {
@@ -634,9 +764,13 @@ pub struct FuncCacheReader {
 }
 
 impl FuncCacheReader {
+    #[cfg(test)]
     pub fn load(dir: &Path) -> Option<Self> {
-        let path = dir.join("funcs.clcache");
-        let data = fs::read(&path).ok()?;
+        Self::load_path(&dir.join("funcs.clcache"))
+    }
+
+    pub fn load_path(path: &Path) -> Option<Self> {
+        let data = fs::read(path).ok()?;
         if data.len() < FUNC_HEADER_LEN + 8 {
             return None;
         }
@@ -683,8 +817,12 @@ impl FuncCacheReader {
     }
 }
 
+#[cfg(test)]
 pub fn write_func_cache(dir: &Path, entries: &[([u8; 32], &[u8])]) {
-    let path = dir.join("funcs.clcache");
+    write_func_cache_path(&dir.join("funcs.clcache"), entries);
+}
+
+pub fn write_func_cache_path(path: &Path, entries: &[([u8; 32], &[u8])]) {
     let count = entries.len();
     let index_bytes = count * FUNC_INDEX_ENTRY_LEN;
     let payload_start = FUNC_HEADER_LEN + index_bytes;
@@ -707,7 +845,7 @@ pub fn write_func_cache(dir: &Path, entries: &[([u8; 32], &[u8])]) {
     }
     let csum = fast_checksum64(&buf);
     buf.extend_from_slice(&csum.to_le_bytes());
-    atomic_write_file(&path, &buf);
+    atomic_write_file(path, &buf);
 }
 
 #[cfg(test)]
@@ -860,5 +998,28 @@ mod tests {
         assert!(FuncCacheReader::load(&dir).is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fast_hash256_avalanche_and_determinism() {
+        let mut h1 = FastHash256::new();
+        h1.update(b"alpha");
+        h1.write_u64(42);
+        let d1 = h1.finalize();
+
+        let mut h2 = FastHash256::new();
+        h2.update(b"alpha");
+        h2.write_u64(42);
+        assert_eq!(d1, h2.finalize());
+
+        let mut h3 = FastHash256::new();
+        h3.update(b"alpha");
+        h3.write_u64(43);
+        assert_ne!(d1, h3.finalize());
+
+        let mut h4 = FastHash256::new();
+        h4.update(b"alphb");
+        h4.write_u64(42);
+        assert_ne!(d1, h4.finalize());
     }
 }

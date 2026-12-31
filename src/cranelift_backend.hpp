@@ -231,6 +231,36 @@ struct cbAnonProc {
 	Ast       *proc_lit;
 };
 
+enum cbObjcReqKind : u8 {
+	cbObjcReq_Selector = 1,
+	cbObjcReq_Class    = 2,
+	cbObjcReq_Ivar     = 3,
+};
+
+struct cbObjcRequest {
+	cbObjcReqKind kind;
+	String        name;
+};
+
+struct cbInlinedDep {
+	u64 callee_name_hash;
+	u64 callee_body_fp;
+};
+
+enum cbRttiDepKind : u8 {
+	cbRttiDep_Equal   = 1,
+	cbRttiDep_Hasher  = 2,
+	cbRttiDep_MapInfo = 3,
+};
+
+struct cbRttiDep {
+	cbRttiDepKind kind;
+	u64           type_key;
+};
+
+struct cbMultiModule;
+struct cbMultiContext;
+
 struct cbGenerator : LinkerData {
 	Checker     *checker;
 	CheckerInfo *info;
@@ -291,6 +321,16 @@ struct cbGenerator : LinkerData {
 	bool                      emit_debug_lines;
 	PtrMap<void *, u32>       debug_file_ids;
 	bool                      cache_enabled;
+
+	// Multi-module state (multi == nullptr in single-module mode)
+	cbMultiContext           *multi;
+	i32                       module_index;
+	bool                      is_objc_owner;
+	bool                      trace_enabled;
+	Array<cbObjcRequest>      objc_requests;
+	Array<cbInlinedDep>       inlined_deps;
+	Array<cbRttiDep>          rtti_deps;
+	PtrMap<u64, u64>          inlined_dep_map;
 };
 
 // Target helpers
@@ -350,6 +390,16 @@ gb_internal void    cb_emit_memset_zero(cbProcedure *p, ClValue dst, i64 size, i
 
 // ABI & Declarations (cranelift_abi.cpp)
 gb_internal String cb_entity_name(cbGenerator *gen, Entity *e);
+gb_internal i32    cb_entity_owner_index(cbGenerator *gen, Entity *e);
+gb_internal bool   cb_is_cross_module_callee(cbGenerator *gen, Entity *callee);
+gb_internal bool   cb_multi_rtti_owns_equal(cbMultiContext *multi, u64 key);
+gb_internal bool   cb_multi_rtti_owns_hasher(cbMultiContext *multi, u64 key);
+gb_internal bool   cb_multi_rtti_owns_map_info(cbMultiContext *multi, u64 key);
+gb_internal bool   cb_entity_has_internal_dep(Entity *e);
+gb_internal String cb_nonconst_global_init_thunk_name(cbMultiContext *multi, Entity *ge);
+gb_internal void   cb_record_inlined_dep(cbGenerator *gen, Entity *callee);
+gb_internal String cb_lookup_multi_entity_name(cbMultiContext *multi, Entity *e);
+gb_internal String cb_compute_deterministic_entity_name(Entity *e, u64 disambiguator = 0);
 gb_internal void   cb_add_foreign_library(cbGenerator *gen, Entity *lib);
 gb_internal cbProcSig *cb_compute_proc_sig(cbGenerator *gen, Type *proc_type, bool is_foreign, bool is_export, bool is_c_vararg);
 gb_internal ClFuncId cb_declare_proc(cbGenerator *gen, Entity *e);
@@ -435,6 +485,8 @@ gb_internal cbValue cb_handle_objc_super(cbProcedure *p, Ast *expr);
 gb_internal cbValue cb_handle_objc_send(cbProcedure *p, Ast *expr);
 gb_internal cbValue cb_handle_objc_auto_send(cbProcedure *p, Ast *call_node, Entity *objc_method_ent, ObjcMsgData const &data);
 gb_internal cbValue cb_handle_objc_block(cbProcedure *p, Ast *expr);
+gb_internal void    cb_objc_record_request(cbGenerator *gen, cbObjcReqKind kind, String name);
+gb_internal void    cb_objc_replay_requests(cbGenerator *gen, Array<cbObjcRequest> const &reqs);
 gb_internal void    cb_finalize_objc_names(cbGenerator *gen);
 
 #endif /* ODIN_CRANELIFT_BACKEND_HPP */

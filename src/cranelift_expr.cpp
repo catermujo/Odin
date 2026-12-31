@@ -7624,6 +7624,10 @@ gb_internal bool cb_try_inline_call(cbProcedure *p, Ast *call_node, Entity *call
 		return false;
 	}
 
+	if (p->gen->multi != nullptr) {
+		cb_record_inlined_dep(p->gen, callee);
+	}
+
 	// Evaluate call arguments in caller scope first (mapping against full poly signature if specialized)
 	Type *full_proc_type = proc_entity_full_type(callee);
 	Type *full_bt = full_proc_type != nullptr ? base_type(full_proc_type) : nullptr;

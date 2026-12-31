@@ -1,5 +1,6 @@
 mod cache;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::fs;
@@ -9,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::slice;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use cranelift_codegen::Context;
@@ -28,9 +29,9 @@ use cranelift_object::{ObjectBuilder, ObjectModule};
 use target_lexicon::Triple;
 
 use cache::{
-    CachedReloc, CachedSrcLoc, FuncCacheReader, Sha256, decode_and_replay_func_stencil,
-    encode_func_stencil, rel_srcloc_bits, try_restore_module_cache, write_func_cache,
-    write_module_cache,
+    CachedReloc, CachedSrcLoc, FastHash256, FuncCacheReader, Sha256,
+    decode_and_replay_func_stencil, encode_func_stencil, rel_srcloc_bits, try_restore_module_cache,
+    write_file_atomic, write_func_cache_path, write_module_cache,
 };
 
 /* -------------------------------------------------------------------------- */
@@ -267,7 +268,9 @@ pub struct ClModule {
     tls_data_ids: HashSet<u32>,
     dllexport_syms: Vec<(String, bool)>,
     cache_dir: Option<PathBuf>,
+    func_cache_path: Option<PathBuf>,
     cache_config_hash: u64,
+    max_threads: usize,
     decl_hash: Sha256,
 }
 
@@ -310,27 +313,81 @@ pub unsafe extern "C" fn cl_free_string(s: *mut c_char) {
 /* Module Lifecycle                                                           */
 /* -------------------------------------------------------------------------- */
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn cl_module_new(
-    name: *const c_char,
-    triple_c: *const c_char,
-    cpu_features_c: *const c_char,
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct IsaCacheKey {
+    triple: String,
+    features: String,
     opt_level: u32,
     is_pic: bool,
     preserve_frame_pointers: bool,
-    out_err: *mut *mut c_char,
-) -> *mut ClModule {
-    let mod_name = unsafe { cstr_to_str(name) };
-    let triple_str = unsafe { cstr_to_str(triple_c) };
-    let features_str = unsafe { cstr_to_str(cpu_features_c) };
+}
 
-    let triple = match Triple::from_str(triple_str) {
-        Ok(t) => t,
-        Err(e) => {
-            unsafe { set_err(out_err, format!("invalid target triple '{triple_str}': {e}")) };
-            return ptr::null_mut();
+struct CachedIsa {
+    isa: Arc<dyn isa::TargetIsa>,
+    isa_base_hash: [u8; 32],
+    is_macho: bool,
+    is_coff: bool,
+    is_x86_64: bool,
+}
+
+static ISA_CACHE: OnceLock<Mutex<HashMap<IsaCacheKey, Arc<CachedIsa>>>> = OnceLock::new();
+
+const STENCIL_CACHE_SHARDS: usize = 16;
+struct GlobalStencilCache {
+    shards: [Mutex<HashMap<[u8; 32], Arc<Vec<u8>>>>; STENCIL_CACHE_SHARDS],
+}
+
+impl GlobalStencilCache {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| Mutex::new(HashMap::new())),
         }
+    }
+
+    fn get(&self, key: &[u8; 32]) -> Option<Arc<Vec<u8>>> {
+        let shard = &self.shards[(key[0] as usize) & (STENCIL_CACHE_SHARDS - 1)];
+        shard.lock().unwrap().get(key).cloned()
+    }
+
+    fn insert(&self, key: [u8; 32], blob: Arc<Vec<u8>>) {
+        let shard = &self.shards[(key[0] as usize) & (STENCIL_CACHE_SHARDS - 1)];
+        let mut g = shard.lock().unwrap();
+        g.entry(key).or_insert(blob);
+    }
+}
+
+static GLOBAL_STENCILS: OnceLock<GlobalStencilCache> = OnceLock::new();
+
+fn global_stencils() -> &'static GlobalStencilCache {
+    GLOBAL_STENCILS.get_or_init(GlobalStencilCache::new)
+}
+
+thread_local! {
+    static TL_COMPILE_STATE: RefCell<(Context, ControlPlane)> =
+        RefCell::new((Context::new(), ControlPlane::default()));
+}
+
+fn get_or_build_isa(
+    triple_str: &str,
+    features_str: &str,
+    opt_level: u32,
+    is_pic: bool,
+    preserve_frame_pointers: bool,
+) -> Result<Arc<CachedIsa>, String> {
+    let key = IsaCacheKey {
+        triple: triple_str.to_string(),
+        features: features_str.to_string(),
+        opt_level,
+        is_pic,
+        preserve_frame_pointers,
     };
+    let map = ISA_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(cached) = map.lock().unwrap().get(&key) {
+        return Ok(cached.clone());
+    }
+
+    let triple = Triple::from_str(triple_str)
+        .map_err(|e| format!("invalid target triple '{triple_str}': {e}"))?;
 
     let mut flag_builder = settings::builder();
     let opt_str = match opt_level {
@@ -369,15 +426,8 @@ pub unsafe extern "C" fn cl_module_new(
         }
     }
 
-    let isa_builder = match isa::lookup(triple.clone()) {
-        Ok(b) => b,
-        Err(e) => {
-            unsafe { set_err(out_err, format!("unsupported Cranelift target '{triple}': {e}")) };
-            return ptr::null_mut();
-        }
-    };
-
-    let mut isa_builder = isa_builder;
+    let mut isa_builder = isa::lookup(triple.clone())
+        .map_err(|e| format!("unsupported Cranelift target '{triple}': {e}"))?;
     for raw in features_str.split(',').map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(name) = raw.strip_prefix('+') {
             let _ = isa_builder.set(name, "true");
@@ -389,20 +439,73 @@ pub unsafe extern "C" fn cl_module_new(
     }
 
     let flags = settings::Flags::new(flag_builder);
-    let isa = match isa_builder.finish(flags) {
-        Ok(i) => i,
-        Err(e) => {
-            unsafe { set_err(out_err, format!("failed to finalize Cranelift ISA: {e}")) };
-            return ptr::null_mut();
-        }
-    };
-
-    let ptr_type = isa.pointer_type();
-    let default_cc = isa.default_call_conv();
+    let isa = isa_builder
+        .finish(flags)
+        .map_err(|e| format!("failed to finalize Cranelift ISA: {e}"))?;
 
     let is_macho = triple.binary_format == target_lexicon::BinaryFormat::Macho;
     let is_coff = triple.binary_format == target_lexicon::BinaryFormat::Coff;
     let is_x86_64 = triple.architecture == target_lexicon::Architecture::X86_64;
+
+    let mut isa_hasher = Sha256::new();
+    isa_hasher.update(b"ODIN_CL_ISA_V1");
+    isa_hasher.write_str_len(cranelift_codegen::VERSION);
+    isa_hasher.write_str_len(triple_str);
+    isa_hasher.write_str_len(features_str);
+    isa_hasher.write_u32_le(opt_level);
+    isa_hasher.write_u32_le((is_pic as u32) | ((preserve_frame_pointers as u32) << 1));
+    isa_hasher.write_str_len(isa.name());
+    isa.triple().hash(&mut isa_hasher);
+    isa.flags().hash(&mut isa_hasher);
+    isa.isa_flags_hash_key().hash(&mut isa_hasher);
+    let isa_base_hash = isa_hasher.finalize();
+
+    let entry = Arc::new(CachedIsa {
+        isa,
+        isa_base_hash,
+        is_macho,
+        is_coff,
+        is_x86_64,
+    });
+    map.lock().unwrap().insert(key, entry.clone());
+    Ok(entry)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cl_module_new(
+    name: *const c_char,
+    triple_c: *const c_char,
+    cpu_features_c: *const c_char,
+    opt_level: u32,
+    is_pic: bool,
+    preserve_frame_pointers: bool,
+    out_err: *mut *mut c_char,
+) -> *mut ClModule {
+    let mod_name = unsafe { cstr_to_str(name) };
+    let triple_str = unsafe { cstr_to_str(triple_c) };
+    let features_str = unsafe { cstr_to_str(cpu_features_c) };
+
+    let cached_isa = match get_or_build_isa(
+        triple_str,
+        features_str,
+        opt_level,
+        is_pic,
+        preserve_frame_pointers,
+    ) {
+        Ok(c) => c,
+        Err(e) => {
+            unsafe { set_err(out_err, e) };
+            return ptr::null_mut();
+        }
+    };
+
+    let isa = cached_isa.isa.clone();
+    let ptr_type = isa.pointer_type();
+    let default_cc = isa.default_call_conv();
+    let is_macho = cached_isa.is_macho;
+    let is_coff = cached_isa.is_coff;
+    let is_x86_64 = cached_isa.is_x86_64;
+
     let obj_builder = match ObjectBuilder::new(
         isa.clone(),
         mod_name,
@@ -415,20 +518,7 @@ pub unsafe extern "C" fn cl_module_new(
         }
     };
 
-    let mut isa_hasher = Sha256::new();
-    isa_hasher.update(b"ODIN_CL_ISA_V1");
-    isa_hasher.write_str_len(cranelift_codegen::VERSION);
-    isa_hasher.write_str_len(mod_name);
-    isa_hasher.write_str_len(triple_str);
-    isa_hasher.write_str_len(features_str);
-    isa_hasher.write_u32_le(opt_level);
-    isa_hasher.write_u32_le((is_pic as u32) | ((preserve_frame_pointers as u32) << 1));
-    isa_hasher.write_str_len(isa.name());
-    isa.triple().hash(&mut isa_hasher);
-    isa.flags().hash(&mut isa_hasher);
-    isa.isa_flags_hash_key().hash(&mut isa_hasher);
-    let isa_hash = isa_hasher.finalize();
-
+    let isa_hash = cached_isa.isa_base_hash;
     let module = ObjectModule::new(obj_builder);
 
     Box::into_raw(Box::new(ClModule {
@@ -446,7 +536,9 @@ pub unsafe extern "C" fn cl_module_new(
         tls_data_ids: HashSet::new(),
         dllexport_syms: Vec::new(),
         cache_dir: None,
+        func_cache_path: None,
         cache_config_hash: 0,
+        max_threads: 0,
         decl_hash: Sha256::new(),
     }))
 }
@@ -463,8 +555,32 @@ pub unsafe extern "C" fn cl_module_set_object_cache(
         m.cache_dir = None;
     } else {
         m.cache_dir = Some(PathBuf::from(dir));
+        m.func_cache_path = None;
         m.cache_config_hash = config_hash;
     }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cl_module_set_func_cache(
+    mod_ptr: *mut ClModule,
+    func_cache_path_c: *const c_char,
+    config_hash: u64,
+) {
+    let m = unsafe { &mut *mod_ptr };
+    let path = unsafe { cstr_to_str(func_cache_path_c) };
+    if path.is_empty() {
+        m.func_cache_path = None;
+    } else {
+        m.cache_dir = None;
+        m.func_cache_path = Some(PathBuf::from(path));
+        m.cache_config_hash = config_hash;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cl_module_set_max_threads(mod_ptr: *mut ClModule, max_threads: u32) {
+    let m = unsafe { &mut *mod_ptr };
+    m.max_threads = max_threads as usize;
 }
 
 #[unsafe(no_mangle)]
@@ -726,13 +842,29 @@ fn compute_func_stencil_key(
     collect_winx64_unwind: bool,
     func: &Function,
 ) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(b"ODIN_CL_FUNC_V1");
+    use std::hash::Hasher;
+    let mut h = FastHash256::new();
+    h.update(b"ODIN_CL_FUNC_V2");
     h.update(isa_hash);
-    h.write_u64_le(cache_config_hash);
-    h.update(&[collect_srclocs as u8, collect_winx64_unwind as u8]);
+    h.write_u64(cache_config_hash);
+    h.write_u8((collect_srclocs as u8) | ((collect_winx64_unwind as u8) << 1));
     func.stencil.hash(&mut h);
     h.finalize()
+}
+
+fn effective_workers(max_threads: usize, work_items: usize) -> usize {
+    if work_items <= 1 || max_threads == 1 {
+        return 1;
+    }
+    let avail = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let cap = if max_threads > 0 {
+        avail.min(max_threads)
+    } else {
+        avail
+    };
+    cap.min(work_items).max(1)
 }
 
 fn compute_all_func_keys(
@@ -741,13 +873,19 @@ fn compute_all_func_keys(
     collect_srclocs: bool,
     collect_winx64_unwind: bool,
     pending: &[(FuncId, Function)],
+    max_threads: usize,
 ) -> Vec<[u8; 32]> {
     let total = pending.len();
     if total == 0 {
         return Vec::new();
     }
     let mut keys = vec![[0u8; 32]; total];
-    if total <= 8 {
+    let n_workers = if total <= 8 {
+        1
+    } else {
+        effective_workers(max_threads, total)
+    };
+    if n_workers <= 1 {
         for (slot, (_, func)) in keys.iter_mut().zip(pending.iter()) {
             *slot = compute_func_stencil_key(
                 isa_hash,
@@ -760,10 +898,6 @@ fn compute_all_func_keys(
         return keys;
     }
 
-    let n_workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(total);
     let chunk_size = (total + n_workers - 1) / n_workers;
     std::thread::scope(|scope| {
         for (chunk_keys, chunk_funcs) in keys.chunks_mut(chunk_size).zip(pending.chunks(chunk_size)) {
@@ -934,36 +1068,39 @@ fn compile_pending_functions(
     pending: Vec<(FuncId, Function)>,
     collect_srclocs: bool,
     collect_winx64_unwind: bool,
+    max_threads: usize,
 ) -> Result<Vec<CompiledFunc>, String> {
     let total = pending.len();
     if total == 0 {
         return Ok(Vec::new());
     }
 
-    if total <= 4 {
-        let mut ctx = Context::new();
-        let mut ctrl_plane = ControlPlane::default();
-        let mut out = Vec::with_capacity(total);
-        for (fid, func) in pending {
-            let (cf, _) = compile_single_function(
-                isa,
-                &mut ctx,
-                &mut ctrl_plane,
-                fid,
-                func,
-                collect_srclocs,
-                collect_winx64_unwind,
-                false,
-            )?;
-            out.push(cf);
-        }
-        return Ok(out);
+    let n_workers = if total <= 4 {
+        1
+    } else {
+        effective_workers(max_threads, total)
+    };
+    if n_workers <= 1 {
+        return TL_COMPILE_STATE.with(|cell| {
+            let mut state = cell.borrow_mut();
+            let (ctx, ctrl_plane) = &mut *state;
+            let mut out = Vec::with_capacity(total);
+            for (fid, func) in pending {
+                let (cf, _) = compile_single_function(
+                    isa,
+                    ctx,
+                    ctrl_plane,
+                    fid,
+                    func,
+                    collect_srclocs,
+                    collect_winx64_unwind,
+                    false,
+                )?;
+                out.push(cf);
+            }
+            Ok(out)
+        });
     }
-
-    let n_workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(total);
 
     let slots: Vec<Mutex<Option<(FuncId, Function)>>> = pending
         .into_iter()
@@ -1052,30 +1189,33 @@ fn compile_pending_functions(
 
 fn compile_pending_functions_cached(
     isa: &Arc<dyn isa::TargetIsa>,
-    cache_dir: &Path,
+    func_cache_path: &Path,
     pending: Vec<(FuncId, Function)>,
     func_keys: &[[u8; 32]],
     collect_srclocs: bool,
     collect_winx64_unwind: bool,
+    max_threads: usize,
 ) -> Result<(Vec<CompiledFunc>, u64, u64), String> {
     let total = pending.len();
     if total == 0 {
         return Ok((Vec::new(), 0, 0));
     }
 
-    let old_cache = FuncCacheReader::load(cache_dir);
+    let old_cache = FuncCacheReader::load_path(func_cache_path);
+    let mem_cache = global_stencils();
 
     let mut pending_opts: Vec<Option<(FuncId, Function)>> =
         pending.into_iter().map(Some).collect();
     let mut results: Vec<Option<CompiledFunc>> = (0..total).map(|_| None).collect();
     let mut reused_ranges: Vec<Option<(usize, usize)>> = vec![None; total];
+    let mut mem_blobs: Vec<Option<Arc<Vec<u8>>>> = vec![None; total];
     let mut compile_indices: Vec<usize> = Vec::new();
     let mut miss_leaders: HashMap<[u8; 32], usize> = HashMap::new();
     let mut dup_of: Vec<Option<usize>> = vec![None; total];
 
     let mut reused_count: u64 = 0;
 
-    // Pass 1: Replay hits from old_cache, and deduplicate misses by func_key.
+    // Pass 1: Replay hits from old_cache or process-wide mem_cache, and deduplicate misses by func_key.
     for i in 0..total {
         let key = &func_keys[i];
         if let Some(ref reader) = old_cache {
@@ -1096,6 +1236,22 @@ fn compile_pending_functions_cached(
                 }
             }
         }
+        if let Some(arc_blob) = mem_cache.get(key) {
+            let (fid, func) = pending_opts[i].as_ref().unwrap();
+            if let Some(cf) = decode_and_replay_func_stencil(
+                arc_blob.as_slice(),
+                *fid,
+                func,
+                collect_srclocs,
+                collect_winx64_unwind,
+            ) {
+                results[i] = Some(cf);
+                mem_blobs[i] = Some(arc_blob);
+                pending_opts[i] = None;
+                reused_count += 1;
+                continue;
+            }
+        }
         if let Some(&leader) = miss_leaders.get(key) {
             dup_of[i] = Some(leader);
         } else {
@@ -1104,36 +1260,61 @@ fn compile_pending_functions_cached(
         }
     }
 
-    // Pass 2: Compile unique cache misses (parallel when > 4).
+    // Pass 2: Compile unique cache misses (re-checking mem_cache in case a sibling worker just compiled it).
     let n_compile = compile_indices.len();
-    let mut new_blobs: Vec<Option<Vec<u8>>> = vec![None; total];
+    let mut new_blobs: Vec<Option<Arc<Vec<u8>>>> = vec![None; total];
     let mut compiled_count: u64 = 0;
 
     if n_compile > 0 {
-        if n_compile <= 4 {
-            let mut ctx = Context::new();
-            let mut ctrl_plane = ControlPlane::default();
-            for &idx in &compile_indices {
-                let (fid, func) = pending_opts[idx].take().unwrap();
-                let (cf, blob) = compile_single_function(
-                    isa,
-                    &mut ctx,
-                    &mut ctrl_plane,
-                    fid,
-                    func,
-                    collect_srclocs,
-                    collect_winx64_unwind,
-                    true,
-                )?;
-                results[idx] = Some(cf);
-                new_blobs[idx] = blob;
-                compiled_count += 1;
-            }
+        let n_workers = if n_compile <= 4 {
+            1
         } else {
-            let n_workers = std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-                .min(n_compile);
+            effective_workers(max_threads, n_compile)
+        };
+        if n_workers <= 1 {
+            TL_COMPILE_STATE.with(|cell| -> Result<(), String> {
+                let mut state = cell.borrow_mut();
+                let (ctx, ctrl_plane) = &mut *state;
+                for &idx in &compile_indices {
+                    let key = func_keys[idx];
+                    if let Some(arc_blob) = mem_cache.get(&key) {
+                        let (fid, func) = pending_opts[idx].as_ref().unwrap();
+                        if let Some(cf) = decode_and_replay_func_stencil(
+                            arc_blob.as_slice(),
+                            *fid,
+                            func,
+                            collect_srclocs,
+                            collect_winx64_unwind,
+                        ) {
+                            results[idx] = Some(cf);
+                            new_blobs[idx] = Some(arc_blob);
+                            pending_opts[idx] = None;
+                            reused_count += 1;
+                            continue;
+                        }
+                    }
+                    let (fid, func) = pending_opts[idx].take().unwrap();
+                    let (cf, blob) = compile_single_function(
+                        isa,
+                        ctx,
+                        ctrl_plane,
+                        fid,
+                        func,
+                        collect_srclocs,
+                        collect_winx64_unwind,
+                        true,
+                    )?;
+                    results[idx] = Some(cf);
+                    if let Some(b) = blob {
+                        let arc_b = Arc::new(b);
+                        mem_cache.insert(key, arc_b.clone());
+                        new_blobs[idx] = Some(arc_b);
+                    }
+                    compiled_count += 1;
+                }
+                Ok(())
+            })?;
+        } else {
             let work_slots: Vec<Mutex<Option<(usize, FuncId, Function)>>> = compile_indices
                 .iter()
                 .map(|&idx| {
@@ -1141,7 +1322,7 @@ fn compile_pending_functions_cached(
                     Mutex::new(Some((idx, fid, func)))
                 })
                 .collect();
-            let work_results: Vec<Mutex<Option<(usize, CompiledFunc, Option<Vec<u8>>)>>> =
+            let work_results: Vec<Mutex<Option<(usize, CompiledFunc, Option<Arc<Vec<u8>>>, bool)>>> =
                 (0..n_compile).map(|_| Mutex::new(None)).collect();
             let next_idx = AtomicUsize::new(0);
             let failed = AtomicBool::new(false);
@@ -1170,6 +1351,20 @@ fn compile_pending_functions_cached(
                                     }
                                     let item = work_slots[wi].lock().unwrap().take();
                                     let Some((idx, fid, func)) = item else { continue };
+                                    let key = func_keys[idx];
+                                    if let Some(arc_blob) = mem_cache.get(&key) {
+                                        if let Some(cf) = decode_and_replay_func_stencil(
+                                            arc_blob.as_slice(),
+                                            fid,
+                                            &func,
+                                            collect_srclocs,
+                                            collect_winx64_unwind,
+                                        ) {
+                                            *work_results[wi].lock().unwrap() =
+                                                Some((idx, cf, Some(arc_blob), true));
+                                            continue;
+                                        }
+                                    }
                                     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                                         || {
                                             compile_single_function(
@@ -1186,8 +1381,13 @@ fn compile_pending_functions_cached(
                                     ));
                                     match r {
                                         Ok(Ok((cf, blob))) => {
+                                            let arc_opt = blob.map(|b| {
+                                                let arc_b = Arc::new(b);
+                                                mem_cache.insert(key, arc_b.clone());
+                                                arc_b
+                                            });
                                             *work_results[wi].lock().unwrap() =
-                                                Some((idx, cf, blob));
+                                                Some((idx, cf, arc_opt, false));
                                         }
                                         Ok(Err(e)) => {
                                             failed.store(true, Ordering::Relaxed);
@@ -1220,10 +1420,15 @@ fn compile_pending_functions_cached(
                 return Err(err);
             }
             for slot in work_results {
-                let (idx, cf, blob) = slot.into_inner().unwrap().expect("missing compiled function");
+                let (idx, cf, blob, was_reused) =
+                    slot.into_inner().unwrap().expect("missing compiled function");
                 results[idx] = Some(cf);
                 new_blobs[idx] = blob;
-                compiled_count += 1;
+                if was_reused {
+                    reused_count += 1;
+                } else {
+                    compiled_count += 1;
+                }
             }
         }
     }
@@ -1235,7 +1440,7 @@ fn compile_pending_functions_cached(
         let (fid, func) = pending_opts[i].take().unwrap();
         if let Some(ref blob) = new_blobs[leader] {
             if let Some(cf) = decode_and_replay_func_stencil(
-                blob,
+                blob.as_slice(),
                 fid,
                 &func,
                 collect_srclocs,
@@ -1265,6 +1470,7 @@ fn compile_pending_functions_cached(
     // Pass 4: Persist deduplicated active stencils to funcs.clcache when anything changed.
     let mut seen: HashSet<[u8; 32]> = HashSet::with_capacity(total);
     let mut entries: Vec<([u8; 32], &[u8])> = Vec::with_capacity(total);
+    let mut used_mem_cache = false;
     for i in 0..total {
         let key = func_keys[i];
         if !seen.insert(key) {
@@ -1274,16 +1480,21 @@ fn compile_pending_functions_cached(
             if let Some(ref reader) = old_cache {
                 entries.push((key, reader.slice(off, len)));
             }
+        } else if let Some(ref blob) = mem_blobs[i] {
+            used_mem_cache = true;
+            entries.push((key, blob.as_slice()));
         } else if let Some(ref blob) = new_blobs[i] {
+            used_mem_cache = true;
             entries.push((key, blob.as_slice()));
         }
     }
 
     let need_write = compiled_count > 0
+        || used_mem_cache
         || old_cache.is_none()
         || old_cache.as_ref().is_some_and(|r| r.len() != entries.len());
     if need_write {
-        write_func_cache(cache_dir, &entries);
+        write_func_cache_path(func_cache_path, &entries);
     }
 
     let out = results
@@ -1314,6 +1525,13 @@ pub unsafe extern "C" fn cl_module_finish_to_file(
 
         let mut module_key: Option<[u8; 32]> = None;
         let mut func_keys: Vec<[u8; 32]> = Vec::new();
+        let effective_func_cache: Option<PathBuf> = if let Some(ref p) = m.func_cache_path {
+            Some(p.clone())
+        } else if let Some(ref dir) = m.cache_dir {
+            Some(dir.join("funcs.clcache"))
+        } else {
+            None
+        };
 
         if let Some(ref cache_dir) = m.cache_dir {
             func_keys = compute_all_func_keys(
@@ -1322,6 +1540,7 @@ pub unsafe extern "C" fn cl_module_finish_to_file(
                 collect_srclocs,
                 collect_winx64_unwind,
                 &m.pending_funcs,
+                m.max_threads,
             );
             let mkey = compute_module_cache_key(&m, &func_keys);
             if try_restore_module_cache(cache_dir, &mkey, obj_p) {
@@ -1333,17 +1552,27 @@ pub unsafe extern "C" fn cl_module_finish_to_file(
                 });
             }
             module_key = Some(mkey);
+        } else if m.func_cache_path.is_some() {
+            func_keys = compute_all_func_keys(
+                &m.isa_hash,
+                m.cache_config_hash,
+                collect_srclocs,
+                collect_winx64_unwind,
+                &m.pending_funcs,
+                m.max_threads,
+            );
         }
 
         let pending = std::mem::take(&mut m.pending_funcs);
-        let (compiled, reused_funcs, compiled_funcs) = if let Some(ref cache_dir) = m.cache_dir {
+        let (compiled, reused_funcs, compiled_funcs) = if let Some(ref fc_path) = effective_func_cache {
             compile_pending_functions_cached(
                 &m.isa,
-                cache_dir,
+                fc_path,
                 pending,
                 &func_keys,
                 collect_srclocs,
                 collect_winx64_unwind,
+                m.max_threads,
             )?
         } else {
             let compiled = compile_pending_functions(
@@ -1351,6 +1580,7 @@ pub unsafe extern "C" fn cl_module_finish_to_file(
                 pending,
                 collect_srclocs,
                 collect_winx64_unwind,
+                m.max_threads,
             )?;
             (compiled, 0, total_funcs)
         };
@@ -1449,8 +1679,12 @@ pub unsafe extern "C" fn cl_module_finish_to_file(
         let bytes = product
             .emit()
             .map_err(|e| format!("failed to emit object file: {e}"))?;
-        fs::write(obj_p, &bytes)
-            .map_err(|e| format!("failed to write object file '{obj_path}': {e}"))?;
+        if m.func_cache_path.is_some() {
+            write_file_atomic(obj_p, &bytes)?;
+        } else {
+            fs::write(obj_p, &bytes)
+                .map_err(|e| format!("failed to write object file '{obj_path}': {e}"))?;
+        }
 
         if let (Some(cache_dir), Some(mkey)) = (&m.cache_dir, &module_key) {
             write_module_cache(cache_dir, mkey, &bytes);

@@ -48,6 +48,11 @@ gb_internal ClValue cb_objc_call_runtime(
 	return 0;
 }
 
+gb_internal void cb_objc_record_request(cbGenerator *gen, cbObjcReqKind kind, String name) {
+	cbObjcRequest req = {kind, name};
+	array_add(&gen->objc_requests, req);
+}
+
 gb_internal ClDataId cb_objc_get_or_create_selector_global(cbGenerator *gen, String const &name) {
 	gen->has_objc_usage = true;
 	if (ClDataId *found = string_map_get(&gen->objc_selector_globals, name)) {
@@ -56,14 +61,22 @@ gb_internal ClDataId cb_objc_get_or_create_selector_global(cbGenerator *gen, Str
 	gbString gname = gb_string_make(permanent_allocator(), "__$objc_selector::");
 	gname = gb_string_append_length(gname, name.text, name.len);
 	char *err = nullptr;
-	ClDataId did = cl_declare_data(gen->mod, gname, CL_LINKAGE_LOCAL, true, false, &err);
-	if (did == CL_INVALID_ID || !cl_define_data(gen->mod, did, nullptr, 8, true, 8, nullptr, nullptr, 0, &err)) {
+	bool is_objc_importer = (gen->multi != nullptr && !gen->is_objc_owner);
+	u32 linkage = is_objc_importer ? CL_LINKAGE_IMPORT : (gen->multi != nullptr ? CL_LINKAGE_HIDDEN : CL_LINKAGE_LOCAL);
+	ClDataId did = cl_declare_data(gen->mod, gname, linkage, true, false, &err);
+	if (did == CL_INVALID_ID) {
+		cb_report_error("objc selector global failed", err);
+		gen->had_error = true;
+	} else if (!is_objc_importer && !cl_define_data(gen->mod, did, nullptr, 8, true, 8, nullptr, nullptr, 0, &err)) {
 		cb_report_error("objc selector global failed", err);
 		gen->had_error = true;
 	}
 	String pname = copy_string(permanent_allocator(), name);
 	string_map_set(&gen->objc_selector_globals, pname, did);
 	array_add(&gen->objc_selector_names, pname);
+	if (is_objc_importer) {
+		cb_objc_record_request(gen, cbObjcReq_Selector, pname);
+	}
 	return did;
 }
 
@@ -79,14 +92,22 @@ gb_internal ClDataId cb_objc_get_or_create_class_global(cbGenerator *gen, String
 	gbString gname = gb_string_make(permanent_allocator(), "__$objc_class::");
 	gname = gb_string_append_length(gname, name.text, name.len);
 	char *err = nullptr;
-	ClDataId did = cl_declare_data(gen->mod, gname, CL_LINKAGE_LOCAL, true, false, &err);
-	if (did == CL_INVALID_ID || !cl_define_data(gen->mod, did, nullptr, 8, true, 8, nullptr, nullptr, 0, &err)) {
+	bool is_objc_importer = (gen->multi != nullptr && !gen->is_objc_owner);
+	u32 linkage = is_objc_importer ? CL_LINKAGE_IMPORT : (gen->multi != nullptr ? CL_LINKAGE_HIDDEN : CL_LINKAGE_LOCAL);
+	ClDataId did = cl_declare_data(gen->mod, gname, linkage, true, false, &err);
+	if (did == CL_INVALID_ID) {
+		cb_report_error("objc class global failed", err);
+		gen->had_error = true;
+	} else if (!is_objc_importer && !cl_define_data(gen->mod, did, nullptr, 8, true, 8, nullptr, nullptr, 0, &err)) {
 		cb_report_error("objc class global failed", err);
 		gen->had_error = true;
 	}
 	String pname = copy_string(permanent_allocator(), name);
 	string_map_set(&gen->objc_class_globals, pname, did);
 	array_add(&gen->objc_class_names, pname);
+	if (is_objc_importer) {
+		cb_objc_record_request(gen, cbObjcReq_Class, pname);
+	}
 	return did;
 }
 
@@ -101,14 +122,52 @@ gb_internal ClDataId cb_objc_get_or_create_ivar_global(cbGenerator *gen, Type *s
 	gbString gname = gb_string_make(permanent_allocator(), "__$objc_ivar::");
 	gname = gb_string_append_length(gname, name.text, name.len);
 	char *err = nullptr;
-	ClDataId did = cl_declare_data(gen->mod, gname, CL_LINKAGE_LOCAL, true, false, &err);
-	if (did == CL_INVALID_ID || !cl_define_data(gen->mod, did, nullptr, 8, true, 8, nullptr, nullptr, 0, &err)) {
+	bool is_objc_importer = (gen->multi != nullptr && !gen->is_objc_owner);
+	u32 linkage = is_objc_importer ? CL_LINKAGE_IMPORT : (gen->multi != nullptr ? CL_LINKAGE_HIDDEN : CL_LINKAGE_LOCAL);
+	ClDataId did = cl_declare_data(gen->mod, gname, linkage, true, false, &err);
+	if (did == CL_INVALID_ID) {
+		cb_report_error("objc ivar global failed", err);
+		gen->had_error = true;
+	} else if (!is_objc_importer && !cl_define_data(gen->mod, did, nullptr, 8, true, 8, nullptr, nullptr, 0, &err)) {
 		cb_report_error("objc ivar global failed", err);
 		gen->had_error = true;
 	}
 	map_set(&gen->objc_ivar_globals, key, did);
 	array_add(&gen->objc_ivar_types, self_type);
+	if (is_objc_importer) {
+		cb_objc_record_request(gen, cbObjcReq_Ivar, copy_string(permanent_allocator(), name));
+	}
 	return did;
+}
+
+gb_internal void cb_objc_replay_requests(cbGenerator *gen, Array<cbObjcRequest> const &reqs) {
+	for (cbObjcRequest const &req : reqs) {
+		switch (req.kind) {
+		case cbObjcReq_Selector:
+			cb_objc_get_or_create_selector_global(gen, req.name);
+			break;
+		case cbObjcReq_Class: {
+			Type *impl_type = nullptr;
+			if (Type **found = string_map_get(&gen->info->objc_class_by_name, req.name)) {
+				Type *t = *found;
+				if (t != nullptr && t->kind == Type_Named && t->Named.type_name != nullptr &&
+				    t->Named.type_name->TypeName.objc_is_implementation) {
+					impl_type = t;
+				}
+			}
+			cb_objc_get_or_create_class_global(gen, req.name, impl_type);
+			break;
+		}
+		case cbObjcReq_Ivar: {
+			if (Type **found = string_map_get(&gen->info->objc_class_by_name, req.name)) {
+				if (*found != nullptr) {
+					cb_objc_get_or_create_ivar_global(gen, *found);
+				}
+			}
+			break;
+		}
+		}
+	}
 }
 
 gb_internal ClValue cb_objc_load_data_ptr(cbProcedure *p, ClDataId did) {

@@ -113,6 +113,35 @@ gb_internal cbValue cb_emit_source_code_location(cbProcedure *p, String proc_nam
 /* Type-specific __$equal and __$hasher procs (for Map_Info & Type_Info)      */
 /* -------------------------------------------------------------------------- */
 
+gb_internal bool cb_rtti_default_emits_table(cbGenerator *gen) {
+	return gen->multi != nullptr &&
+	       !build_context.no_rtti &&
+	       gen->info != nullptr &&
+	       gen->info->runtime_package != nullptr &&
+	       t_type_info != nullptr &&
+	       t_type_info_variant != nullptr &&
+	       gen->info->type_info_types_hash_map.count > 0;
+}
+
+gb_internal bool cb_rtti_default_owns_equal(cbGenerator *gen, Type *bt) {
+	if (!cb_rtti_default_emits_table(gen) || bt == nullptr) return false;
+	u64 key = type_hash_canonical_type(default_type(bt));
+	return cb_multi_rtti_owns_equal(gen->multi, key);
+}
+
+gb_internal bool cb_rtti_default_owns_hasher(cbGenerator *gen, Type *ct) {
+	if (!cb_rtti_default_emits_table(gen) || ct == nullptr) return false;
+	u64 key = type_hash_canonical_type(default_type(ct));
+	return cb_multi_rtti_owns_hasher(gen->multi, key);
+}
+
+gb_internal bool cb_rtti_default_owns_map_info(cbGenerator *gen, Type *bt) {
+	if (!cb_rtti_default_emits_table(gen) || bt == nullptr) return false;
+	if (bt->kind != Type_Map) return false;
+	u64 key = type_hash_canonical_type(default_type(bt));
+	return cb_multi_rtti_owns_map_info(gen->multi, key);
+}
+
 gb_internal ClFuncId cb_get_equal_proc_id(cbGenerator *gen, Type *type) {
 	type = base_type(type);
 	u64 key = type_hash_canonical_type(default_type(type));
@@ -120,15 +149,37 @@ gb_internal ClFuncId cb_get_equal_proc_id(cbGenerator *gen, Type *type) {
 		return *found;
 	}
 	char *err = nullptr;
-	gbString name_buf = gb_string_make(permanent_allocator(), "__$equal__");
-	name_buf = gb_string_append_fmt(name_buf, "%llu", cast(unsigned long long)(++gen->anon_counter));
+	bool shared_in_default = cb_rtti_default_owns_equal(gen, type);
+	gbString name_buf = nullptr;
+	if (shared_in_default) {
+		name_buf = gb_string_make(permanent_allocator(), "__$equal__");
+		name_buf = gb_string_append_fmt(name_buf, "%016llx", cast(unsigned long long)key);
+	} else {
+		name_buf = gb_string_make(permanent_allocator(), "__$equal__");
+		name_buf = gb_string_append_fmt(name_buf, "%llu", cast(unsigned long long)(++gen->anon_counter));
+	}
 	String name = make_string(cast(u8 *)name_buf, gb_string_length(name_buf));
 
 	ClSig *csig = cl_sig_new(gen->default_cc);
 	cl_sig_add_param(csig, CL_I64, CL_PURPOSE_NORMAL); // lhs: rawptr
 	cl_sig_add_param(csig, CL_I64, CL_PURPOSE_NORMAL); // rhs: rawptr
 	cl_sig_add_return(csig, CL_I8);                    // bool
-	ClFuncId fid = cl_declare_func(gen->mod, name_buf, CL_LINKAGE_LOCAL, csig, &err);
+
+	if (shared_in_default && gen->module_index != 0) {
+		ClFuncId fid = cl_declare_func(gen->mod, name_buf, CL_LINKAGE_IMPORT, csig, &err);
+		cl_sig_free(csig);
+		if (fid == CL_INVALID_ID) {
+			cb_report_error("cl_declare_func(__$equal import) failed", err);
+			gen->had_error = true;
+			return CL_INVALID_ID;
+		}
+		map_set(&gen->equal_proc_ids, key, fid);
+		array_add(&gen->rtti_deps, cbRttiDep{cbRttiDep_Equal, key});
+		return fid;
+	}
+
+	u32 eq_linkage = (shared_in_default && gen->module_index == 0) ? CL_LINKAGE_HIDDEN : CL_LINKAGE_LOCAL;
+	ClFuncId fid = cl_declare_func(gen->mod, name_buf, eq_linkage, csig, &err);
 	if (fid == CL_INVALID_ID) {
 		cb_report_error("cl_declare_func(__$equal) failed", err);
 		gen->had_error = true;
@@ -362,15 +413,37 @@ gb_internal ClFuncId cb_get_hasher_proc_id(cbGenerator *gen, Type *type) {
 		return *found;
 	}
 	char *err = nullptr;
-	gbString name_buf = gb_string_make(permanent_allocator(), "__$hasher__");
-	name_buf = gb_string_append_fmt(name_buf, "%llu", cast(unsigned long long)(++gen->anon_counter));
+	bool shared_in_default = cb_rtti_default_owns_hasher(gen, type);
+	gbString name_buf = nullptr;
+	if (shared_in_default) {
+		name_buf = gb_string_make(permanent_allocator(), "__$hasher__");
+		name_buf = gb_string_append_fmt(name_buf, "%016llx", cast(unsigned long long)key);
+	} else {
+		name_buf = gb_string_make(permanent_allocator(), "__$hasher__");
+		name_buf = gb_string_append_fmt(name_buf, "%llu", cast(unsigned long long)(++gen->anon_counter));
+	}
 	String name = make_string(cast(u8 *)name_buf, gb_string_length(name_buf));
 
 	ClSig *csig = cl_sig_new(gen->default_cc);
 	cl_sig_add_param(csig, CL_I64, CL_PURPOSE_NORMAL); // key: rawptr
 	cl_sig_add_param(csig, CL_I64, CL_PURPOSE_NORMAL); // seed: uintptr
 	cl_sig_add_return(csig, CL_I64);                   // uintptr
-	ClFuncId fid = cl_declare_func(gen->mod, name_buf, CL_LINKAGE_LOCAL, csig, &err);
+
+	if (shared_in_default && gen->module_index != 0) {
+		ClFuncId fid = cl_declare_func(gen->mod, name_buf, CL_LINKAGE_IMPORT, csig, &err);
+		cl_sig_free(csig);
+		if (fid == CL_INVALID_ID) {
+			cb_report_error("cl_declare_func(__$hasher import) failed", err);
+			gen->had_error = true;
+			return CL_INVALID_ID;
+		}
+		map_set(&gen->hasher_proc_ids, key, fid);
+		array_add(&gen->rtti_deps, cbRttiDep{cbRttiDep_Hasher, key});
+		return fid;
+	}
+
+	u32 h_linkage = (shared_in_default && gen->module_index == 0) ? CL_LINKAGE_HIDDEN : CL_LINKAGE_LOCAL;
+	ClFuncId fid = cl_declare_func(gen->mod, name_buf, h_linkage, csig, &err);
 	if (fid == CL_INVALID_ID) {
 		cb_report_error("cl_declare_func(__$hasher) failed", err);
 		gen->had_error = true;
@@ -623,6 +696,21 @@ gb_internal ClDataId cb_get_map_info_data(cbGenerator *gen, Type *map_type) {
 	if (ClDataId *found = map_get(&gen->map_info_ids, key)) {
 		return *found;
 	}
+	bool shared_in_default = cb_rtti_default_owns_map_info(gen, map_type);
+	if (shared_in_default && gen->module_index != 0) {
+		gbString name_buf = gb_string_make(temporary_allocator(), "__$map_info__");
+		name_buf = gb_string_append_fmt(name_buf, "%016llx", cast(unsigned long long)key);
+		char *err = nullptr;
+		ClDataId did = cl_declare_data(gen->mod, name_buf, CL_LINKAGE_IMPORT, false, false, &err);
+		if (did == CL_INVALID_ID) {
+			cb_report_error("cl_declare_data(__$map_info import) failed", err);
+			gen->had_error = true;
+			return CL_INVALID_ID;
+		}
+		map_set(&gen->map_info_ids, key, did);
+		array_add(&gen->rtti_deps, cbRttiDep{cbRttiDep_MapInfo, key});
+		return did;
+	}
 	ClDataId ks_id = cb_get_map_cell_info_data(gen, map_type->Map.key);
 	ClDataId vs_id = cb_get_map_cell_info_data(gen, map_type->Map.value);
 	ClFuncId hasher_id = cb_get_hasher_proc_id(gen, map_type->Map.key);
@@ -635,7 +723,19 @@ gb_internal ClDataId cb_get_map_info_data(cbGenerator *gen, Type *map_type) {
 		{16, CL_RELOC_FUNC, hasher_id, 0},
 		{24, CL_RELOC_FUNC, equal_id,  0},
 	};
-	ClDataId did = cb_intern_rodata_blob(gen, buf, sizeof(buf), 8, relocs, 4, ".mi.");
+	ClDataId did = CL_INVALID_ID;
+	if (shared_in_default && gen->module_index == 0) {
+		gbString name_buf = gb_string_make(temporary_allocator(), "__$map_info__");
+		name_buf = gb_string_append_fmt(name_buf, "%016llx", cast(unsigned long long)key);
+		char *err = nullptr;
+		did = cl_declare_data(gen->mod, name_buf, CL_LINKAGE_HIDDEN, false, false, &err);
+		if (did == CL_INVALID_ID || !cl_define_data(gen->mod, did, buf, sizeof(buf), false, 8, nullptr, relocs, 4, &err)) {
+			cb_report_error("cl_define_data(__$map_info) failed", err);
+			gen->had_error = true;
+		}
+	} else {
+		did = cb_intern_rodata_blob(gen, buf, sizeof(buf), 8, relocs, 4, ".mi.");
+	}
 	map_set(&gen->map_info_ids, key, did);
 	return did;
 }
