@@ -7180,30 +7180,7 @@ gb_internal cbValue cb_emit_call(cbProcedure *p, Ast *call_node, Type *type_hint
 		return cb_empty_value(call_node->tav.type);
 	}
 	if (bt->Proc.calling_convention == ProcCC_InlineAsm) {
-		if (callee != nullptr && callee->pkg != nullptr && callee->pkg->kind == Package_Runtime &&
-		    callee->token.string == "_udiv128by64_amd64" && call_node->CallExpr.args.count == 3) {
-			ClValue u1 = cb_as_scalar(p, cb_emit_convert(p, cb_emit_expr(p, call_node->CallExpr.args[0], t_u64), t_u64));
-			ClValue u0 = cb_as_scalar(p, cb_emit_convert(p, cb_emit_expr(p, call_node->CallExpr.args[1], t_u64), t_u64));
-			ClValue dv = cb_as_scalar(p, cb_emit_convert(p, cb_emit_expr(p, call_node->CallExpr.args[2], t_u64), t_u64));
-			ClStackSlot out_slot = cl_create_stack_slot(p->b, 16, 3);
-			ClValue out_ptr = cl_stack_addr(p->b, CL_I64, out_slot, 0);
-			ClSig *sig = cl_sig_new(p->gen->default_cc);
-			cl_sig_add_param(sig, CL_I64, CL_PURPOSE_NORMAL);
-			cl_sig_add_param(sig, CL_I64, CL_PURPOSE_NORMAL);
-			cl_sig_add_param(sig, CL_I64, CL_PURPOSE_NORMAL);
-			cl_sig_add_param(sig, CL_I64, CL_PURPOSE_NORMAL);
-			char *err = nullptr;
-			ClFuncId fid = cl_declare_func(p->gen->mod, "cl_x86_udiv128by64", CL_LINKAGE_IMPORT, sig, &err);
-			cl_sig_free(sig);
-			if (fid != CL_INVALID_ID) {
-				ClFuncRef fref = cl_import_func(p->gen->mod, p->func, fid);
-				ClValue cargs[4] = {u1, u0, dv, out_ptr};
-				cl_call(p->b, fref, cargs, 4, nullptr, 0);
-			}
-			return cb_load_from_ptr(p, out_ptr, call_node->tav.type);
-		}
-		cb_errorf(p->gen, "cranelift: inline assembly is not supported in %.*s", LIT(p->name));
-		return cb_empty_value(call_node->tav.type);
+		return cb_emit_asm_call(p, call_node, proc_expr, callee, bt);
 	}
 
 	cbProcSig *ps = nullptr;

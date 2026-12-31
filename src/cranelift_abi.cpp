@@ -74,14 +74,25 @@ gb_internal String cb_compute_deterministic_entity_name(Entity *e, u64 disambigu
 			fp_add(&h, cast(u64)e->scope->index);
 		}
 		if (e->decl_info != nullptr) {
-			for (DeclInfo *parent = enclosing_proc_decl(e->decl_info); parent != nullptr; parent = enclosing_proc_decl(parent)) {
+			DeclInfo *parent = nullptr;
+			if (e->decl_info->proc != nullptr) {
+				parent = enclosing_proc_decl(e->decl_info);
+			} else {
+				for (DeclInfo *d = e->decl_info->parent; d != nullptr; d = d->parent) {
+					if (d->proc_lit != nullptr) {
+						parent = d;
+						break;
+					}
+				}
+			}
+			for (; parent != nullptr; parent = (parent->proc != nullptr ? enclosing_proc_decl(parent) : nullptr)) {
 				Entity *pe = parent->entity.load(std::memory_order_relaxed);
 				if (pe != nullptr) {
 					fp_name(&h, pe);
 					if (pe->scope != nullptr && (pe->scope->flags & ScopeFlag_File) != 0) {
 						break;
 					}
-				} else {
+				} else if (parent->proc != nullptr) {
 					fp_literal(&h, parent);
 				}
 			}
@@ -116,7 +127,7 @@ gb_internal String cb_entity_name(cbGenerator *gen, Entity *e) {
 			return planned;
 		}
 		bool is_file_scope = (e->scope != nullptr && (e->scope->flags & ScopeFlag_File) != 0);
-		bool is_cross_nested = (e->kind == Entity_Procedure && (e->flags & EntityFlag_PolyConstArg) != 0);
+		bool is_cross_nested = (e->kind == Entity_Procedure && ((e->flags & EntityFlag_PolyConstArg) != 0 || cb_is_asm_referenced_proc(gen, e)));
 		if (is_file_scope || is_cross_nested ||
 		    (e->kind == Entity_Procedure && (e->Procedure.is_foreign || e->Procedure.is_export || (e->flags & (EntityFlag_CustomLinkName|EntityFlag_CustomLinkage_Strong|EntityFlag_Require)) != 0)) ||
 		    (e->kind == Entity_Variable && (e->Variable.is_foreign || e->Variable.is_export || (e->flags & EntityFlag_CustomLinkName) != 0))) {
@@ -593,6 +604,7 @@ gb_internal ClFuncId cb_declare_proc(cbGenerator *gen, Entity *e) {
 	bool is_strong = (e->flags & EntityFlag_CustomLinkage_Strong) != 0;
 	bool is_req_exported = (e->flags & EntityFlag_Require) != 0 && !is_foreign && entity_procedure_cold(e)->link_name.len != 0;
 	bool is_internal = (e->flags & EntityFlag_CustomLinkage_Internal) != 0;
+	bool is_asm_ref = cb_is_asm_referenced_proc(gen, e);
 	u32 linkage = CL_LINKAGE_LOCAL;
 	bool should_queue = !is_foreign;
 	if (is_foreign) {
@@ -603,7 +615,7 @@ gb_internal ClFuncId cb_declare_proc(cbGenerator *gen, Entity *e) {
 			if (owner == gen->module_index) {
 				if (is_export || is_strong || is_req_exported) {
 					linkage = CL_LINKAGE_EXPORT;
-				} else if (is_internal) {
+				} else if (is_internal && !is_asm_ref) {
 					linkage = CL_LINKAGE_LOCAL;
 				} else {
 					linkage = CL_LINKAGE_HIDDEN;
@@ -613,10 +625,19 @@ gb_internal ClFuncId cb_declare_proc(cbGenerator *gen, Entity *e) {
 				should_queue = false;
 			}
 		} else {
-			linkage = (is_export || is_strong || is_req_exported) ? CL_LINKAGE_EXPORT : CL_LINKAGE_LOCAL;
+			if (is_export || is_strong || is_req_exported) {
+				linkage = CL_LINKAGE_EXPORT;
+			} else if (is_asm_ref) {
+				linkage = CL_LINKAGE_HIDDEN;
+			} else {
+				linkage = CL_LINKAGE_LOCAL;
+			}
 		}
 	} else if (is_export || is_strong || is_req_exported) {
 		linkage = CL_LINKAGE_EXPORT;
+	} else if (is_asm_ref || build_context.build_mode != BuildMode_Object) {
+		// In single-module non-obj builds, keep internal procs linkable from auxiliary outlined asm `.o`s.
+		linkage = CL_LINKAGE_HIDDEN;
 	}
 	char *cname = alloc_cstring(temporary_allocator(), name);
 	char *err = nullptr;

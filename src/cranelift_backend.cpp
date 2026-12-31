@@ -8,6 +8,7 @@
 #include "cranelift_stmt.cpp"
 #include "cranelift_proc.cpp"
 #include "cranelift_objc.cpp"
+#include "cranelift_asm.cpp"
 
 gb_internal void cb_report_error(char const *what, char *err) {
 	if (err != nullptr) {
@@ -78,6 +79,9 @@ gb_internal bool cb_init_generator_common(cbGenerator *gen, Checker *c, bool ini
 	array_init(&gen->inlined_deps, heap_allocator());
 	array_init(&gen->rtti_deps, heap_allocator());
 	map_init(&gen->inlined_dep_map);
+	array_init(&gen->asm_thunks, heap_allocator());
+	string_map_init(&gen->asm_thunk_funcs);
+	ptr_set_init(&gen->asm_referenced_procs, 32);
 	return true;
 }
 
@@ -120,6 +124,13 @@ gb_internal void cb_destroy_worker_generator(cbGenerator *gen) {
 	array_free(&gen->inlined_deps);
 	array_free(&gen->rtti_deps);
 	map_destroy(&gen->inlined_dep_map);
+	for (cbAsmThunkRequest &req : gen->asm_thunks) {
+		array_free(&req.params);
+		array_free(&req.proc_refs);
+	}
+	array_free(&gen->asm_thunks);
+	string_map_destroy(&gen->asm_thunk_funcs);
+	ptr_set_destroy(&gen->asm_referenced_procs);
 	array_free(&gen->foreign_libraries);
 	ptr_set_destroy(&gen->foreign_libraries_set);
 }
@@ -638,6 +649,9 @@ gb_internal bool cb_generate_code_single_module(cbGenerator *gen, CodeGenGlobalP
 		cb_add_foreign_library(gen, lib);
 	}
 
+	// Pre-scan file-scope asm templates for procedure operands so they get hidden linkage.
+	cb_collect_asm_referenced_procs(gen->info, &gen->asm_referenced_procs);
+
 	// Track runtime.type_table & runtime.args__
 	gen->type_table_entity = cb_find_runtime_entity(gen, str_lit("type_table"));
 	gen->args_entity = cb_find_runtime_entity(gen, str_lit("args__"));
@@ -827,6 +841,16 @@ gb_internal bool cb_generate_code_single_module(cbGenerator *gen, CodeGenGlobalP
 	}
 
 	array_add(&gen->output_object_paths, obj_path);
+	if (gen->asm_thunks.count > 0) {
+		String asm_obj_path = {};
+		u64 asm_obj_hash = 0;
+		if (!cb_emit_asm_thunks_object(gen, str_lit("main"), false, {}, &asm_obj_path, &asm_obj_hash)) {
+			return false;
+		}
+		if (asm_obj_path.len > 0) {
+			array_add(&gen->output_object_paths, asm_obj_path);
+		}
+	}
 	cb_add_platform_shims_and_libs(gen);
 	return true;
 }
@@ -838,6 +862,7 @@ gb_internal bool cb_generate_code_single_module(cbGenerator *gen, CodeGenGlobalP
 struct cbManifestModule {
 	u64                  module_id;
 	u64                  key_hash;
+	u64                  asm_object_hash;
 	u32                  func_count;
 	String               file_stem;
 	Array<cbInlinedDep>  inlined_deps;
@@ -857,6 +882,8 @@ struct cbMultiModule {
 	Fingerprint          key;
 	bool                 cached;
 	String               obj_path;
+	String               asm_obj_path;
+	u64                  asm_object_hash;
 	String               func_cache_path;
 	u32                  func_count;
 	ClCacheStats         cache_stats;
@@ -896,6 +923,7 @@ struct cbMultiContext {
 	Array<Entity *>           nonconst_globals;
 	PtrMap<Entity *, Ast *>   global_init_exprs;
 	PtrSet<Entity *>          static_global_set;
+	PtrSet<Entity *>          asm_referenced_procs;
 
 	Array<cbMultiModule *>    modules;
 	Array<cbObjcRequest>      all_objc_requests;
@@ -945,6 +973,11 @@ gb_internal bool cb_multi_rtti_owns_hasher(cbMultiContext *multi, u64 key) {
 gb_internal bool cb_multi_rtti_owns_map_info(cbMultiContext *multi, u64 key) {
 	if (multi == nullptr || key == 0) return false;
 	return map_get(&multi->shared_rtti_map_keys, key) != nullptr;
+}
+
+gb_internal bool cb_multi_has_asm_referenced_proc(cbMultiContext *multi, Entity *e) {
+	if (multi == nullptr || e == nullptr) return false;
+	return ptr_set_exists(&multi->asm_referenced_procs, e);
 }
 
 gb_internal String cb_nonconst_global_init_thunk_name(cbMultiContext *multi, Entity *ge) {
@@ -1462,6 +1495,9 @@ gb_internal u64 cb_multi_config_hash(char const *triple, char const *cpu_feature
 	fp_add(&cfg, build_context.minimum_os_version_string);
 	fp_add(&cfg, build_context.minimum_glibc_version);
 	fp_add(&cfg, build_context.source_code_location_info);
+	fp_add(&cfg, build_context.microarch);
+	fp_add(&cfg, build_context.target_features_string);
+	fp_add(&cfg, str_lit("cranelift-asm-v1"));
 	if (build_context.metrics.os == TargetOs_darwin) {
 		fp_add(&cfg, str_lit("darwin-objc-v1"));
 	}
@@ -1472,6 +1508,13 @@ gb_internal String cb_cached_obj_filename(gbAllocator a, String stem, u64 key_ha
 	char const *ext = (build_context.metrics.os == TargetOs_windows) ? "obj" : "o";
 	gbString s = gb_string_make(a, "");
 	s = gb_string_append_fmt(s, "object-%.*s-%016llx.%s", LIT(stem), cast(unsigned long long)key_hash, ext);
+	return make_string(cast(u8 *)s, gb_string_length(s));
+}
+
+gb_internal String cb_cached_asm_obj_filename(gbAllocator a, String stem, u64 asm_hash) {
+	char const *ext = (build_context.metrics.os == TargetOs_windows) ? "obj" : "o";
+	gbString s = gb_string_make(a, "");
+	s = gb_string_append_fmt(s, "object-%.*s-asm-%016llx.%s", LIT(stem), cast(unsigned long long)asm_hash, ext);
 	return make_string(cast(u8 *)s, gb_string_length(s));
 }
 
@@ -1506,7 +1549,7 @@ gb_internal bool cb_read_manifest(cbMultiContext *multi) {
 	if (data.len < gb_size_of(cbManifestHeader)) return false;
 
 	auto const *hdr = cast(cbManifestHeader const *)data.text;
-	if (gb_memcompare(hdr->magic, "CLMC", 4) != 0 || hdr->version != 2) {
+	if (gb_memcompare(hdr->magic, "CLMC", 4) != 0 || hdr->version != 3) {
 		return false;
 	}
 	if (hdr->config_hash != multi->config_hash) {
@@ -1530,10 +1573,11 @@ gb_internal bool cb_read_manifest(cbMultiContext *multi) {
 	};
 
 	for (u64 mi = 0; mi < hdr->module_count; mi++) {
-		u64 mod_id = 0, key_hash = 0;
+		u64 mod_id = 0, key_hash = 0, asm_object_hash = 0;
 		u32 stem_len = 0, func_count = 0, inl_count = 0, rtti_count = 0, objc_count = 0;
 		if (!read_bytes(&mod_id, 8) ||
 		    !read_bytes(&key_hash, 8) ||
+		    !read_bytes(&asm_object_hash, 8) ||
 		    !read_bytes(&stem_len, 4) ||
 		    !read_bytes(&func_count, 4) ||
 		    !read_bytes(&inl_count, 4) ||
@@ -1548,6 +1592,7 @@ gb_internal bool cb_read_manifest(cbMultiContext *multi) {
 		cbManifestModule *rec = permanent_alloc_item<cbManifestModule>();
 		rec->module_id = mod_id;
 		rec->key_hash = key_hash;
+		rec->asm_object_hash = asm_object_hash;
 		rec->func_count = func_count;
 		rec->file_stem = stem;
 		array_init(&rec->inlined_deps, heap_allocator(), 0, cast(isize)inl_count);
@@ -1597,7 +1642,7 @@ gb_internal bool cb_write_manifest(cbMultiContext *multi) {
 
 	cbManifestHeader hdr = {};
 	gb_memmove(hdr.magic, "CLMC", 4);
-	hdr.version = 2;
+	hdr.version = 3;
 	hdr.checksum = 0;
 	hdr.config_hash = multi->config_hash;
 	hdr.module_count = cast(u64)multi->modules.count;
@@ -1611,6 +1656,7 @@ gb_internal bool cb_write_manifest(cbMultiContext *multi) {
 		u32 objc_count = cast(u32)m->objc_requests.count;
 		push_bytes(&m->module_id, 8);
 		push_bytes(&m->key.hash, 8);
+		push_bytes(&m->asm_object_hash, 8);
 		push_bytes(&stem_len, 4);
 		push_bytes(&func_count, 4);
 		push_bytes(&inl_count, 4);
@@ -1651,6 +1697,9 @@ gb_internal void cb_sweep_stale_cache_files(cbMultiContext *multi) {
 	for (cbMultiModule *m : multi->modules) {
 		string_set_add(&live, cb_cached_obj_filename(temporary_allocator(), m->file_stem, m->key.hash));
 		string_set_add(&live, cb_cached_func_filename(temporary_allocator(), m->file_stem));
+		if (m->asm_object_hash != 0) {
+			string_set_add(&live, cb_cached_asm_obj_filename(temporary_allocator(), m->file_stem, m->asm_object_hash));
+		}
 	}
 
 	Array<FileInfo> files = {};
@@ -1818,8 +1867,11 @@ gb_internal void cb_build_multi_plan(cbMultiContext *multi, cbGenerator *top_gen
 	array_init(&multi->nonconst_globals, heap_allocator());
 	map_init(&multi->global_init_exprs);
 	ptr_set_init(&multi->static_global_set, 512);
+	ptr_set_init(&multi->asm_referenced_procs, 32);
 	array_init(&multi->modules, heap_allocator());
 	array_init(&multi->all_objc_requests, heap_allocator());
+
+	cb_collect_asm_referenced_procs(info, &multi->asm_referenced_procs);
 
 	// 1. Collect all required foreign libraries up-front so cached modules never miss a link flag.
 	for (Entity *lib : multi->plan->foreign_libraries) {
@@ -1940,6 +1992,12 @@ gb_internal void cb_build_multi_plan(cbMultiContext *multi, cbGenerator *top_gen
 	}
 	for (Entity *ie : info->init_procedures) add_planned(ie);
 	for (Entity *fe : info->fini_procedures) add_planned(fe);
+	FOR_PTR_SET(ape, multi->asm_referenced_procs) {
+		if (ape != nullptr && ape->kind == Entity_Procedure &&
+		    ape->scope != nullptr && (ape->scope->flags & ScopeFlag_File) != 0) {
+			add_planned(ape);
+		}
+	}
 
 	// Explicitly include ALL base:runtime helpers that Cranelift can synthesize calls to,
 	// plus their transitive checked dependencies.
@@ -2695,8 +2753,20 @@ gb_internal bool cb_try_reuse_cached_module(cbMultiContext *multi, cbMultiModule
 	String obj_path = concatenate3_strings(permanent_allocator(), multi->cache_dir, str_lit("/"), obj_name);
 	if (!cb_file_exists_nonempty(obj_path)) return false;
 
+	String asm_obj_path = {};
+	if (rec->asm_object_hash != 0) {
+		String asm_name = cb_cached_asm_obj_filename(temporary_allocator(), m->file_stem, rec->asm_object_hash);
+		asm_obj_path = concatenate3_strings(permanent_allocator(), multi->cache_dir, str_lit("/"), asm_name);
+		String asm_bytes = cache_read_file(asm_obj_path, 0, temporary_allocator());
+		if (asm_bytes.len <= 0 || cb_asm_hash_obj_bytes(asm_bytes.text, asm_bytes.len) != rec->asm_object_hash) {
+			return false;
+		}
+	}
+
 	m->cached = true;
 	m->obj_path = obj_path;
+	m->asm_obj_path = asm_obj_path;
+	m->asm_object_hash = rec->asm_object_hash;
 	m->func_count = rec->func_count;
 	array_clear(&m->inlined_deps);
 	for (cbInlinedDep const &dep : rec->inlined_deps) {
@@ -2910,6 +2980,15 @@ gb_internal bool cb_emit_single_multi_module(cbMultiContext *multi, cbMultiModul
 		m->had_error = true;
 		return false;
 	}
+
+	m->asm_obj_path = {};
+	m->asm_object_hash = 0;
+	if (wgen.asm_thunks.count > 0) {
+		if (!cb_emit_asm_thunks_object(&wgen, m->file_stem, multi->cache_enabled, multi->cache_dir, &m->asm_obj_path, &m->asm_object_hash)) {
+			m->had_error = true;
+			return false;
+		}
+	}
 	f64 t_done = cb_now_ms();
 
 	m->cache_stats = stats;
@@ -3017,6 +3096,7 @@ gb_internal bool cb_generate_code_multi_module(cbGenerator *gen, CodeGenGlobalPl
 		array_free(&multi.nonconst_globals);
 		map_destroy(&multi.global_init_exprs);
 		ptr_set_destroy(&multi.static_global_set);
+		ptr_set_destroy(&multi.asm_referenced_procs);
 		for (cbMultiModule *m : multi.modules) {
 			array_free(&m->entities);
 			array_free(&m->inlined_deps);
@@ -3093,6 +3173,9 @@ gb_internal bool cb_generate_code_multi_module(cbGenerator *gen, CodeGenGlobalPl
 	cbMultiModule *slowest = nullptr;
 	for (cbMultiModule *m : multi.modules) {
 		array_add(&gen->output_object_paths, m->obj_path);
+		if (m->asm_obj_path.len > 0) {
+			array_add(&gen->output_object_paths, m->asm_obj_path);
+		}
 		if (m->cached) {
 			skipped_mods++;
 			total_reused += m->func_count;

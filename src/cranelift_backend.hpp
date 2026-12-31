@@ -258,6 +258,28 @@ struct cbRttiDep {
 	u64           type_key;
 };
 
+enum cbAsmParamKind : u8 {
+	cbAsmParam_Runtime   = 0,
+	cbAsmParam_Immediate = 1,
+	cbAsmParam_TypeName  = 2,
+	cbAsmParam_ZeroSized = 3,
+};
+
+struct cbAsmThunkParam {
+	cbAsmParamKind kind;
+	Type          *type;
+	i64            buf_offset;
+	ExactValue     imm_value;
+};
+
+struct cbAsmThunkRequest {
+	String                 thunk_name;
+	Entity                *tmpl;
+	String                 target_features;
+	Array<cbAsmThunkParam> params;
+	Array<Entity *>        proc_refs;
+};
+
 struct cbMultiModule;
 struct cbMultiContext;
 
@@ -331,6 +353,11 @@ struct cbGenerator : LinkerData {
 	Array<cbInlinedDep>       inlined_deps;
 	Array<cbRttiDep>          rtti_deps;
 	PtrMap<u64, u64>          inlined_dep_map;
+
+	// Outlined inline-asm thunks emitted via libLLVM
+	Array<cbAsmThunkRequest>  asm_thunks;
+	StringMap<ClFuncId>       asm_thunk_funcs;
+	PtrSet<Entity *>          asm_referenced_procs;
 };
 
 // Target helpers
@@ -395,6 +422,8 @@ gb_internal bool   cb_is_cross_module_callee(cbGenerator *gen, Entity *callee);
 gb_internal bool   cb_multi_rtti_owns_equal(cbMultiContext *multi, u64 key);
 gb_internal bool   cb_multi_rtti_owns_hasher(cbMultiContext *multi, u64 key);
 gb_internal bool   cb_multi_rtti_owns_map_info(cbMultiContext *multi, u64 key);
+gb_internal bool   cb_multi_has_asm_referenced_proc(cbMultiContext *multi, Entity *e);
+gb_internal String cb_cached_asm_obj_filename(gbAllocator a, String stem, u64 asm_hash);
 gb_internal bool   cb_entity_has_internal_dep(Entity *e);
 gb_internal String cb_nonconst_global_init_thunk_name(cbMultiContext *multi, Entity *ge);
 gb_internal void   cb_record_inlined_dep(cbGenerator *gen, Entity *callee);
@@ -453,7 +482,18 @@ gb_internal cbValue cb_emit_convert(cbProcedure *p, cbValue val, Type *dst_type)
 gb_internal cbValue cb_broadcast_elem_to_array(cbProcedure *p, cbValue elem_val, Type *arr_type);
 gb_internal cbValue cb_emit_binary_op(cbProcedure *p, TokenKind op, cbValue lhs, cbValue rhs, Type *result_type);
 gb_internal cbValue cb_emit_call(cbProcedure *p, Ast *call_node, Type *type_hint = nullptr);
+gb_internal cbValue cb_trim_optional_return(cbProcedure *p, cbValue val, Type *call_t, Ast *call_node, Type *bt);
+gb_internal void    cb_unpack_tuple_value(cbProcedure *p, cbValue mv, Array<cbValue> *out);
+gb_internal bool    cb_expr_may_have_side_effects(Ast *expr);
+gb_internal cbValue cb_snapshot_if_addr(cbProcedure *p, cbValue v);
 gb_internal void    cb_emit_bounds_check(cbProcedure *p, ClValue idx, ClValue len, Ast *node);
+
+// Outlined inline assembly (cranelift_asm.cpp)
+gb_internal void    cb_collect_asm_referenced_procs(CheckerInfo *info, PtrSet<Entity *> *out_set);
+gb_internal bool    cb_is_asm_referenced_proc(cbGenerator *gen, Entity *e);
+gb_internal u64     cb_asm_hash_obj_bytes(void const *data, isize len);
+gb_internal cbValue cb_emit_asm_call(cbProcedure *p, Ast *call_node, Ast *proc_expr, Entity *callee, Type *bt);
+gb_internal bool    cb_emit_asm_thunks_object(cbGenerator *gen, String mod_stem, bool write_to_cache, String cache_dir, String *out_path, u64 *out_hash);
 
 // Statements (cranelift_stmt.cpp)
 gb_internal void cb_emit_stmt(cbProcedure *p, Ast *stmt);

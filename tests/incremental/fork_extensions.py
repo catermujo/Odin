@@ -1124,6 +1124,378 @@ compute :: #force_no_inline proc(x: i32) -> i32 {
         assert out == "30", out
 
 
+def check_cranelift_inline_asm(odin):
+    if not _cranelift_supported_host():
+        return
+    is_arm64 = platform.machine().lower() in ("arm64", "aarch64")
+    with temporary_root() as root:
+        src = root / "src"
+        shared = src / "shared_asm"
+        pkg_a = src / "pkg_a"
+        pkg_b = src / "pkg_b"
+        shared.mkdir(parents=True)
+        pkg_a.mkdir(parents=True)
+        pkg_b.mkdir(parents=True)
+        cache = root / "cache"
+        exe = root / ("prog.exe" if sys.platform == "win32" else "prog")
+
+        if is_arm64:
+            (shared / "shared.odin").write_text("""package shared_asm
+
+add_u64 :: asm(a, b: u64) -> (r: u64) {
+    add r, a, b
+}
+
+scale_or_add :: asm(a: u64, $DO_SHIFT: bool, $K: u64) -> (r: u64) {
+    when DO_SHIFT {
+        lsl r, a, K
+    } else {
+        add r, a, K
+    }
+}
+
+add_and_sub :: asm(a, b: u64) -> (s, d: u64) {
+    add s, a, b
+    sub d, a, b
+}
+
+is_zero_flag :: asm(x: u64) -> (z: bool) [
+    z = %flags.z,
+    #clobber %flags,
+] {
+    cmp x, 0
+}
+
+overload_i32 :: asm(a, b: i32) -> (r: i32) {
+    add r, a, b
+}
+
+overload_i64 :: asm(a, b: i64) -> (r: i64) {
+    add r, a, b
+}
+
+overload_add :: asm{overload_i32, overload_i64}
+
+neon_add_16b :: asm(a, b: #simd[16]u8) -> (r: #simd[16]u8) {
+    add r, a, b
+}
+
+neon_sqadd_4h :: asm(a, b: #simd[4]i16) -> (r: #simd[4]i16) {
+    sqadd r, a, b
+}
+
+f16_add_bits :: asm(a, b: f16) -> (r: f16) {
+    fadd r, a, b
+}
+""")
+            call_proc_asm = """
+@(private="file")
+add_c :: proc "c" (a, b: u64) -> u64 {
+    return a + b
+}
+
+@(private="file")
+call_odin_proc :: asm(a, b: u64) -> (r: u64) [
+    a -> r = %x0,
+    b = %x1,
+    #align_stack,
+] {
+    bl add_c
+}
+"""
+            anon_global = """
+global_from_anon_asm := asm(x: u64) -> (r: u64) {
+    add r, x, 9
+}(5)
+"""
+            anon_local = """
+    anon_res := asm(x, y: u64) -> (r: u64) {
+        add r, x, y
+    }(13, 29)
+    if anon_res != 42 { os.exit(70) }
+"""
+            simd_check = """
+    va := #simd[16]u8{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+    vb := #simd[16]u8{10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10}
+    vc := transmute([16]u8)shared_asm.neon_add_16b(va, vb)
+    if vc[0] != 11 || vc[15] != 26 { os.exit(80) }
+
+    v4a := #simd[4]i16{30000, -30000, 10, 20}
+    v4b := #simd[4]i16{10000, -10000, 3, 4}
+    v4c := transmute([4]i16)shared_asm.neon_sqadd_4h(v4a, v4b)
+    if v4c[0] != 32767 || v4c[1] != -32768 || v4c[2] != 13 || v4c[3] != 24 { os.exit(81) }
+
+    fh := shared_asm.f16_add_bits(f16(1.5), f16(2.25))
+    if f32(fh) != 3.75 { os.exit(82) }
+"""
+        else:
+            (shared / "shared.odin").write_text("""package shared_asm
+
+add_u64 :: asm(a, b: u64) -> (r: u64) [a -> r] {
+    add r, b
+}
+
+scale_or_add :: asm(a: u64, $DO_SHIFT: bool, $K: u8) -> (r: u64) [a -> r] {
+    when DO_SHIFT {
+        shl r, K
+    } else {
+        add r, K
+    }
+}
+
+add_and_sub :: asm(a, b: u64) -> (s, d: u64) {
+    mov s, a
+    add s, b
+    mov d, a
+    sub d, b
+}
+
+is_zero_flag :: asm(x: u64) -> (z: bool) [
+    z = %flags.zf,
+    #clobber %flags,
+] {
+    test x, x
+}
+
+overload_i32 :: asm(a, b: i32) -> (r: i32) [a -> r] {
+    add r, b
+}
+
+overload_i64 :: asm(a, b: i64) -> (r: i64) [a -> r] {
+    add r, b
+}
+
+overload_add :: asm{overload_i32, overload_i64}
+""")
+            if sys.platform == "win32":
+                call_proc_asm = """
+@(private="file")
+add_c :: proc "c" (a, b: u64) -> u64 {
+    return a + b
+}
+
+@(private="file")
+call_odin_proc :: asm(a, b: u64) -> (r: u64) [
+    a = %rcx,
+    b = %rdx,
+    r = %rax,
+    #align_stack,
+] {
+    sub %rsp, 32
+    call add_c
+    add %rsp, 32
+}
+"""
+            else:
+                call_proc_asm = """
+@(private="file")
+add_c :: proc "c" (a, b: u64) -> u64 {
+    return a + b
+}
+
+@(private="file")
+call_odin_proc :: asm(a, b: u64) -> (r: u64) [
+    a = %rdi,
+    b = %rsi,
+    r = %rax,
+    #align_stack,
+] {
+    call add_c
+}
+"""
+            anon_global = """
+global_from_anon_asm := asm(x: u64) -> (r: u64) [x -> r] {
+    add r, 9
+}(5)
+"""
+            anon_local = """
+    anon_res := asm(x, y: u64) -> (r: u64) [x -> r] {
+        add r, y
+    }(13, 29)
+    if anon_res != 42 { os.exit(70) }
+"""
+            simd_check = ""
+
+        # Two separate modules calling the exact same asm template (verifies LinkOnceODR dedup).
+        (pkg_a / "a.odin").write_text("""package pkg_a
+import "../shared_asm"
+
+run_a :: #force_no_inline proc(x: u64) -> u64 {
+    return shared_asm.add_u64(x, 10)
+}
+""")
+        (pkg_b / "b.odin").write_text("""package pkg_b
+import "../shared_asm"
+
+run_b :: #force_no_inline proc(x: u64) -> u64 {
+    return shared_asm.add_u64(x, 20)
+}
+""")
+        (src / "main.odin").write_text(f"""package main
+import "core:os"
+import "shared_asm"
+import "pkg_a"
+import "pkg_b"
+{call_proc_asm}
+{anon_global}
+main :: proc() {{
+    // Take address of private proc BEFORE calling the asm template that references it
+    // (verifies single-module hidden-linkage promotion).
+    fp := add_c
+    if fp(1, 2) != 3 {{ os.exit(10) }}
+    if call_odin_proc(19, 23) != 42 {{ os.exit(11) }}
+
+    // Cross-module LinkOnceODR dedup of identical thunk emitted in both pkg_a and pkg_b
+    if pkg_a.run_a(5) != 15 || pkg_b.run_b(5) != 25 {{ os.exit(20) }}
+
+    // Immediate $K + when specialization (two distinct thunks from one template)
+    if shared_asm.scale_or_add(3, true, 4) != 48 {{ os.exit(30) }}
+    if shared_asm.scale_or_add(3, false, 4) != 7 {{ os.exit(31) }}
+
+    // Multi-return tuple
+    s, d := shared_asm.add_and_sub(100, 37)
+    if s != 137 || d != 63 {{ os.exit(40) }}
+
+    // Flag/bool return
+    if !shared_asm.is_zero_flag(0) || shared_asm.is_zero_flag(9) {{ os.exit(50) }}
+
+    // Overload group + named args
+    if shared_asm.overload_add(i32(4), i32(5)) != 9 {{ os.exit(60) }}
+    if shared_asm.overload_add(b = i64(10), a = i64(32)) != 42 {{ os.exit(61) }}
+
+    // Anonymous asm literals (global initializer + local expression)
+    if global_from_anon_asm != 14 {{ os.exit(69) }}
+{anon_local}
+{simd_check}
+    os.exit(0)
+}}
+""")
+
+        # 1. Multi-module + incremental cold & warm build
+        def run_build(extra_flags):
+            p = subprocess.run(
+                [odin, "build", src, "-backend:cranelift", f"-out:{exe}", "-show-debug-messages", *extra_flags],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            assert p.returncode == 0, p.stdout
+            return p.stdout
+
+        log = run_build([f"-incremental:{cache}"])
+        skipped, generated = _parse_cranelift_module_stats(log)
+        assert skipped == 0 and generated >= 5, log
+        assert subprocess.run([exe]).returncode == 0
+
+        # Verify warm 0-edit skips every module (including modules with cached -asm-.o)
+        asm_objs = list(cache.rglob("object-*-asm-*.o")) + list(cache.rglob("object-*-asm-*.obj"))
+        assert len(asm_objs) >= 3, f"expected cached asm objects for pkg_a, pkg_b, main, __$default; got {asm_objs}"
+        log = run_build([f"-incremental:{cache}"])
+        skipped, generated = _parse_cranelift_module_stats(log)
+        assert skipped >= 5 and generated == 0, log
+        assert subprocess.run([exe]).returncode == 0
+
+        # 2. Single-module mode (-use-single-module)
+        exe_single = root / ("prog_single.exe" if sys.platform == "win32" else "prog_single")
+        p = subprocess.run(
+            [odin, "build", src, "-backend:cranelift", "-use-single-module", f"-out:{exe_single}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        assert p.returncode == 0, p.stdout
+        assert subprocess.run([exe_single]).returncode == 0
+
+        # 3. -build-mode:obj with inline asm must fail cleanly
+        obj_out = root / ("out.obj" if sys.platform == "win32" else "out.o")
+        p = subprocess.run(
+            [odin, "build", src, "-backend:cranelift", "-build-mode:obj", f"-out:{obj_out}"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+        assert p.returncode != 0 and "not supported with -build-mode:obj" in p.stdout, p.stdout
+
+
+def check_cranelift_inline_asm_incremental(odin):
+    if not _cranelift_supported_host():
+        return
+    with temporary_root() as root:
+        main, lib = source_files(root)
+        lib.parent.mkdir(parents=True)
+        cache = root / "cache"
+        exe = root / ("prog.exe" if sys.platform == "win32" else "prog")
+
+        def write_macro(val, leading_newlines=0):
+            pad = "\n" * leading_newlines
+            lib.write_text(f"""package lib
+{pad}set_val :: asm() -> (r: i64) {{
+    mov r, {val}
+}}
+""")
+
+        main.write_text("""package main
+import "core:os"
+import "lib"
+compute :: asm() -> (r: i64) {
+    r = lib.set_val()
+}
+main :: proc() {
+    os.exit(int(compute()))
+}
+""")
+
+        def build_inc():
+            p = subprocess.run(
+                [odin, "build", root / "src", "-backend:cranelift", f"-incremental:{cache}", f"-out:{exe}", "-show-debug-messages"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            assert p.returncode == 0, p.stdout
+            return p.stdout
+
+        # 1. Cold build
+        write_macro(11)
+        log = build_inc()
+        skipped, generated = _parse_cranelift_module_stats(log)
+        assert skipped == 0 and generated >= 2, log
+        assert subprocess.run([exe]).returncode == 11
+
+        asm_objs_1 = sorted(list(cache.rglob("object-*-asm-*.o")) + list(cache.rglob("object-*-asm-*.obj")))
+        assert len(asm_objs_1) == 1, asm_objs_1
+
+        # 2. Warm 0-edit hit (ZERO LLVM work)
+        log = build_inc()
+        skipped, generated = _parse_cranelift_module_stats(log)
+        assert skipped >= 2 and generated == 0, log
+        assert subprocess.run([exe]).returncode == 11
+
+        # 3. Blank-line shift above named template must keep same key & stay cached
+        write_macro(11, leading_newlines=4)
+        log = build_inc()
+        skipped, generated = _parse_cranelift_module_stats(log)
+        assert skipped >= 2 and generated == 0, log
+        assert subprocess.run([exe]).returncode == 11
+
+        # 4. Corrupt cached -asm-.o -> hash check catches it and rebuilds cleanly
+        asm_objs_1[0].write_bytes(b"corrupted")
+        log = build_inc()
+        skipped, generated = _parse_cranelift_module_stats(log)
+        assert generated == 1, log
+        assert subprocess.run([exe]).returncode == 11
+
+        # 5. Cross-package asm macro body edit -> invalidates main and sweeps stale -asm-.o
+        write_macro(29)
+        log = build_inc()
+        skipped, generated = _parse_cranelift_module_stats(log)
+        assert skipped >= 1 and generated == 1, log
+        assert subprocess.run([exe]).returncode == 29
+
+        asm_objs_2 = sorted(list(cache.rglob("object-*-asm-*.o")) + list(cache.rglob("object-*-asm-*.obj")))
+        assert len(asm_objs_2) == 1 and asm_objs_2[0].name != asm_objs_1[0].name, (asm_objs_1, asm_objs_2)
+
+
 def main():
     odin = sys.argv[1]
     check_debug_line_tables(odin)
@@ -1139,6 +1511,8 @@ def main():
     check_cranelift_multi_internal_nonconst_global(odin)
     check_cranelift_multi_darwin_objc(odin)
     check_cranelift_multi_dll(odin)
+    check_cranelift_inline_asm(odin)
+    check_cranelift_inline_asm_incremental(odin)
     print("fork_extensions.py: PASS")
 
 
