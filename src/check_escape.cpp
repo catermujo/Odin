@@ -3500,7 +3500,7 @@ gb_internal bool escape_call_uses_temp_allocator(Ast *call, TypeProc *pt) {
 		if (p->kind != Entity_Variable || p->Variable.param_value == nullptr || p->Variable.param_value->kind != ParameterValue_Expression) {
 			continue;
 		}
-		if (!escape_is_temp_allocator(p->Variable.param_value->ast_value)) {
+		if (!escape_is_temp_allocator(p->Variable.param_value->runtime.expr)) {
 			continue;
 		}
 		// Check whether the caller explicitly supplied this parameter

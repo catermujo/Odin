@@ -6927,8 +6927,8 @@ gb_internal cbValue cb_emit_param_value(cbProcedure *p, Type *param_type, Parame
 	case ParameterValue_Expression:
 		return cb_emit_const_value(p, exact_value_string(str_lit("<expr>")), param_type);
 	case ParameterValue_Value:
-		if (pv->ast_value != nullptr) {
-			return cb_emit_convert(p, cb_emit_expr(p, pv->ast_value, param_type), param_type);
+		if (pv->runtime.expr != nullptr) {
+			return cb_emit_convert(p, cb_emit_expr(p, pv->runtime.expr, param_type), param_type);
 		}
 		return cb_zero_value(p, param_type);
 	default:

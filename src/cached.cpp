@@ -52,7 +52,7 @@ gb_internal bool cache_remove_empty_directory(String path) {
 #endif
 }
 
-gb_internal String cache_read_file(String path, isize prefix_size = 0) {
+gb_internal String cache_read_file(String path, isize prefix_size = 0, gbAllocator a = temporary_allocator()) {
 	gbFile f = {};
 	if (gb_file_open(&f, alloc_cstring(temporary_allocator(), path)) != gbFileError_None) {
 		return {};
@@ -64,7 +64,7 @@ gb_internal String cache_read_file(String path, isize prefix_size = 0) {
 		return {};
 	}
 
-	u8   *data = temporary_alloc_array<u8>(cast(isize)size);
+	u8   *data = gb_alloc_array(a, u8, cast(isize)size);
 	isize n    = 0;
 	if (!gb_file_read_at_check(&f, data, cast(isize)size, 0, &n) || n != size) {
 		return {};

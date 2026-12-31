@@ -8211,14 +8211,6 @@ gb_internal void check_activate_deferred_files(Checker *c, Array<AstFile *> cons
 	thread_pool_wait();
 	g_parsing_done.store(true, std::memory_order_release);
 
-	for (isize i = first_package_index; i < c->parser->packages.count; i++) {
-		for (AstFile *file : c->parser->packages[i]->files) {
-			if ((file->flags & AstFile_HasDeferredBuildTags) == 0) {
-				c->parser->total_seen_load_directive_count.fetch_add(file->seen_load_directive_count.load(std::memory_order_relaxed));
-			}
-		}
-	}
-
 	check_prepare_new_packages(c, first_package_index);
 	// Newly reached packages can use their own imports in constants that gate deferred files.
 	for (isize i = first_package_index; i < c->parser->packages.count; i++) {

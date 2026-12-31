@@ -973,7 +973,7 @@ gb_internal ClFuncId cb_objc_emit_method_wrapper(
 
 gb_internal void cb_finalize_objc_names(cbGenerator *gen) {
 	// Drain all @(objc_implement) class implementations unconditionally.
-	for (Entity *e = {}; mpsc_dequeue(&gen->info->objc_class_implementations, &e); /**/) {
+	for (Entity *e : gen->info->objc_class_implementations) {
 		GB_ASSERT(e->kind == Entity_TypeName && e->TypeName.objc_is_implementation);
 		cb_objc_get_or_create_class_global(gen, e->TypeName.objc_class_name, e->type);
 	}

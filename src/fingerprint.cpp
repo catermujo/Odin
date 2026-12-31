@@ -382,7 +382,7 @@ gb_internal u64 fp_layout(Type *t) {
 
 	Type *b = base_type(t);
 	if (b == nullptr || b == t_invalid || b->kind == Type_Invalid) {
-		fp_fail("Invalid layout", t == t_invalid ? str_lit("t_invalid") : type_strings[t->kind]);
+		fp_fail("Invalid layout", t == t_invalid ? str_lit("t_invalid") : make_string_c(type_to_string(t, temporary_allocator())));
 		return 0;
 	}
 	if (is_type_polymorphic(t)) {
@@ -585,16 +585,17 @@ gb_internal u64 fp_interface(FingerprintContext *c, Entity *e) {
 	switch (e->kind) {
 	case Entity_Procedure: {
 		auto &p = e->Procedure;
+		EntityProcedureCold const *pc = entity_procedure_cold(e);
 		if (p.is_objc_impl_or_import) {
-			fp_add(&h, p.objc_selector_name);
+			fp_add(&h, pc->objc_selector_name);
 			fp_add(&h, p.is_objc_class_method);
-			fp_objc_class(&h, p.objc_class->type);
+			fp_objc_class(&h, pc->objc_class->type);
 		}
 		fp_add(&h, p.is_foreign);
 		fp_add(&h, p.is_export);
 		fp_add(&h, p.tags);
-		fp_add(&h, p.link_section);
-		fp_add(&h, p.fast_math_flags);
+		fp_add(&h, pc->link_section);
+		fp_add(&h, pc->fast_math_flags);
 		fp_add(&h, p.optimization_mode);
 		if (build_context.sanitizer_flags != 0) {
 			// A specialization inherits these attributes from outside its source range.
@@ -602,8 +603,8 @@ gb_internal u64 fp_interface(FingerprintContext *c, Entity *e) {
 			fp_add(&h, p.no_sanitize_memory);
 			fp_add(&h, p.no_sanitize_thread);
 		}
-		fp_add(&h, p.deferred_procedure.kind);
-		fp_name(&h, p.deferred_procedure.entity);
+		fp_add(&h, pc->deferred_procedure.kind);
+		fp_name(&h, pc->deferred_procedure.entity);
 		if (build_context.ODIN_DEBUG && entity_has_deferred_procedure(e)) {
 			// The implicit defer takes its debug location from the called procedure.
 			fp_position(&h, e->token.pos);
@@ -640,7 +641,15 @@ gb_internal u64 fp_interface(FingerprintContext *c, Entity *e) {
 		break;
 	case Entity_AsmTemplate:
 		if (e->decl_info != nullptr) {
-			fp_source(&h, e->decl_info->init_expr, &h);
+			fp_source(&h, e->decl_info->init_expr, nullptr);
+			TEMPORARY_ALLOCATOR_GUARD();
+			auto deps = array_make<u64>(temporary_allocator(), 0, cast(isize)e->decl_info->deps.count);
+			FOR_PTR_SET(dep, e->decl_info->deps) {
+				if (dep != nullptr && dep != e) {
+					array_add(&deps, fp_interface(c, dep));
+				}
+			}
+			fp_add_sorted_hashes(&h, deps);
 		}
 		break;
 	}
@@ -885,6 +894,7 @@ gb_internal u64 fp_declaration(FingerprintContext *c, DeclInfo *d) {
 	if (node != nullptr && node->file_id > 0) {
 		if (AstFile *file = thread_unsafe_get_ast_file_from_id(node->file_id)) {
 			fp_add(&h, file->feature_flags);
+			fp_add(&h, file->fast_math_flags);
 		}
 	}
 	if (e != nullptr && e->kind == Entity_Procedure && e->Procedure.has_instrumentation) {

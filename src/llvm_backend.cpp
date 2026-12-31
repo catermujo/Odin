@@ -2917,6 +2917,10 @@ gb_internal void lb_create_global_procedures_and_types(lbGenerator *gen, Checker
 		}
 	}
 
+	for (lbModule *m : gen->active_modules) {
+		array_sort(m->global_types_to_create, llvm_global_entity_cmp);
+		array_sort(m->global_procedures_to_create, llvm_global_entity_cmp);
+		m->estimated_cost = m->global_types_to_create.count + m->global_procedures_to_create.count;
 	}
 
 	gen->modules_in_parallel = true;
@@ -3001,6 +3005,8 @@ gb_internal void lb_add_lto_target_attributes(lbModule *m) {
 		}
 	}
 }
+
+gb_internal LLVMTargetMachineRef lb_ensure_target_machine(lbModule *m);
 
 gb_internal bool lb_write_lto_bitcode(lbModule *m) {
 	char const *path = cast(char const *)m->object_path.text;
@@ -3117,6 +3123,10 @@ gb_internal void lb_dispose_module_llvm_resources(lbModule *m) {
 	if (m == nullptr || build_context.overlay_mode >= OverlayMode_VerifyObjects) {
 		return;
 	}
+	if (m->target_machine != nullptr) {
+		LLVMDisposeTargetMachine(m->target_machine);
+		m->target_machine = nullptr;
+	}
 	if (m->mod != nullptr) {
 		LLVMDisposeModule(m->mod);
 		m->mod = nullptr;
@@ -3124,10 +3134,6 @@ gb_internal void lb_dispose_module_llvm_resources(lbModule *m) {
 	if (m->ctx != nullptr) {
 		LLVMContextDispose(m->ctx);
 		m->ctx = nullptr;
-	}
-	if (m->target_machine != nullptr) {
-		LLVMDisposeTargetMachine(m->target_machine);
-		m->target_machine = nullptr;
 	}
 }
 gb_internal WORKER_TASK_PROC(lb_llvm_emit_worker_proc) {
@@ -4041,7 +4047,9 @@ gb_internal void lb_release_frontend_and_codegen_memory(lbGenerator *gen) {
 		map_destroy(&m->types);                                 gb_zero_item(&m->types);
 		map_destroy(&m->struct_field_remapping);                gb_zero_item(&m->struct_field_remapping);
 		map_destroy(&m->func_raw_types);                        gb_zero_item(&m->func_raw_types);
-		map_destroy(&m->values);                                gb_zero_item(&m->values);
+		if (build_context.fingerprint_mode != Fingerprint_VerifyObjects) {
+			map_destroy(&m->values);                            gb_zero_item(&m->values);
+		}
 		map_destroy(&m->soa_values);                            gb_zero_item(&m->soa_values);
 		string_map_destroy(&m->members);                        gb_zero_item(&m->members);
 		if (!build_context.warn_excessive_inlining) {
@@ -4430,9 +4438,6 @@ gb_internal bool lb_llvm_object_generation(lbGenerator *gen, bool do_threading) 
 				lb_dispose_module_llvm_resources(m);
 				continue;
 			}
-			if (m->cache_hit) {
-				continue;
-			}
 			auto *wd = permanent_alloc_item<lbLLVMEmitWorker>();
 			wd->filepath_obj = m->object_path;
 			wd->m = m;
@@ -4464,20 +4469,16 @@ gb_internal bool lb_llvm_object_generation(lbGenerator *gen, bool do_threading) 
 				lb_dispose_module_llvm_resources(m);
 				continue;
 			}
-			if (m->cache_hit) {
-				array_add(&gen->output_object_paths, m->object_path);
-				continue;
-			}
 
 			String   short_name   = remove_directory_from_path(m->object_path);
 			gbString section_name = gb_string_make(permanent_allocator(), "LLVM Generate Object: ");
 			section_name = gb_string_append_length(section_name, short_name.text, short_name.len);
 			TIME_SECTION_WITH_LEN(section_name, gb_string_length(section_name));
 
+			if (!lb_emit_to_file(m)) {
 				exit_with_errors();
 				return false;
 			}
-			array_add(&gen->output_object_paths, m->object_path);
 			lb_dispose_module_llvm_resources(m);
 		}
 	}
@@ -5553,24 +5554,39 @@ gb_internal bool lb_generate_ir(lbGenerator *gen, Array<lbModule *> patches, boo
 				s = gb_string_appendc(s, "\"\n.byte 0\n.popsection\n");
 				LLVMAppendModuleInlineAsm(default_module->mod, s, gb_string_length(s));
 			}
-		if (build_context.metrics.os == TargetOs_windows && !build_context.debug_line_tables_only) {
-			lbModule *m = default_module;
-			LLVMModuleRef mod = m->mod;
-			LLVMContextRef ctx = m->ctx;
 
-			{
-				LLVMTypeRef type = LLVMArrayType(LLVMInt8TypeInContext(ctx), 1);
-				LLVMValueRef global = LLVMAddGlobal(mod, type, "raddbg_is_attached_byte_marker");
-				LLVMSetInitializer(global, LLVMConstNull(type));
-				LLVMSetSection(global, ".raddbg");
-			}
+			// Custom `.raddbg` section for its debugger
+			if (build_context.metrics.os == TargetOs_windows) {
+				lbModule *m = default_module;
+				LLVMModuleRef mod = m->mod;
+				LLVMContextRef ctx = m->ctx;
 
-			if (gen->info->entry_point) {
-				String mangled_name = lb_get_entity_name(m, gen->info->entry_point);
-				char const *str = alloc_cstring(temporary_allocator(), mangled_name);
-				lb_add_raddbg_string(m, "entry_point: \"", str, "\"");
+				{
+					LLVMTypeRef type = LLVMArrayType(LLVMInt8TypeInContext(ctx), 1);
+					LLVMValueRef global = LLVMAddGlobal(mod, type, "raddbg_is_attached_byte_marker");
+					LLVMSetInitializer(global, LLVMConstNull(type));
+					LLVMSetSection(global, ".raddbg");
+				}
+
+				if (gen->info->entry_point) {
+					String mangled_name = lb_get_entity_name(m, gen->info->entry_point);
+					char const *str = alloc_cstring(temporary_allocator(), mangled_name);
+					lb_add_raddbg_string(m, "entry_point: \"", str, "\"");
+				}
 			}
 		}
+
+		type_observer = default_module->type_observer;
+		defer (type_observer = nullptr);
+
+		TIME_SECTION("LLVM Runtime Objective-C Names Creation");
+		gen->objc_names = lb_create_objc_names(default_module);
+
+		TIME_SECTION("LLVM Runtime Startup Creation (Global Variables & @(init))");
+		gen->startup_runtime = lb_create_startup_runtime(default_module, gen->objc_names);
+
+		TIME_SECTION("LLVM Runtime Cleanup Creation & @(fini)");
+		gen->cleanup_runtime = lb_create_cleanup_runtime(default_module);
 	}
 
 	if (build_context.ODIN_DEBUG) {

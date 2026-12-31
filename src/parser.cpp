@@ -2972,7 +2972,7 @@ gb_internal Ast *parse_asm_block(AstFile *f) {
 	}
 
 	Token close = expect_token(f, Token_CloseBrace);
-	return ast_block_stmt(f, stmts, open, close);
+	return ast_block_stmt(f, next_scope_index(f), stmts, open, close);
 }
 
 gb_internal Ast *parse_asm_when_stmt(AstFile *f) {
@@ -8910,7 +8910,6 @@ gb_internal void parse_deferred_file_body(Parser *p, AstFile *f) {
 	}
 	p->total_line_count.fetch_add(f->tokenizer.line_count);
 	p->total_token_count.fetch_add(f->token_count);
-	p->total_seen_load_directive_count.fetch_add(f->seen_load_directive_count.load(std::memory_order_relaxed));
 }
 
 gb_internal bool parse_file(Parser *p, AstFile *f) {

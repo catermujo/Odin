@@ -39,7 +39,10 @@ On macOS, run:
 ./odin test tests/core/normal.odin -file -all-packages -define:ODIN_TEST_SLIM=true
 ```
 
-Set `ODIN_OBJECT_CACHE=1` to reuse object files in separate-module builds on supported hosts.
+Use `-incremental` (or `-incremental:<dir>`) to cache unchanged LLVM modules and link cached objects directly;
+use `-verify-incremental` to verify cached fingerprints and objects against fresh compilation.
+Use `-debug-line-tables` to emit line-table-only debug info (subprograms and file:line locations without type,
+variable, global, or synthetic debug-type-module metadata).
 On Windows, CodeView uses compact names for exceptionally long generated type descriptions and splits large
 synthetic debug type records. These limits apply to debug metadata. The compiler retains the original enum members,
-types, and object cache.
+types, and incremental cache.

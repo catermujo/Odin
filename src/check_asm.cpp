@@ -5524,6 +5524,9 @@ gb_internal void asm_expand_macro_call(
 		state->ok = false;
 		return;
 	}
+	if (ctx != nullptr && ctx->decl != nullptr) {
+		add_dependency(ctx->info, ctx->decl, macro);
+	}
 
 	// Recursion & depth checks
 	for (Entity *active : state->call_stack) {
@@ -6412,7 +6415,7 @@ gb_internal void asm_expand_instructions_list(
 					}
 					Token open_tok = ws->body ? ws->body->BlockStmt.open : ws->token;
 					Token close_tok = ws->body ? ws->body->BlockStmt.close : ws->token;
-					Ast *new_body = ast_block_stmt(nullptr, then_stmts, open_tok, close_tok);
+					Ast *new_body = ast_block_stmt(nullptr, 0, then_stmts, open_tok, close_tok);
 
 					Ast *new_else = nullptr;
 					if (ws->else_stmt != nullptr) {
@@ -6421,7 +6424,7 @@ gb_internal void asm_expand_instructions_list(
 						if (ws->else_stmt->kind == Ast_BlockStmt) {
 							asm_expand_instructions_list(asm_ctx, ctx, state, ws->else_stmt->BlockStmt.stmts, &else_stmts,
 							                             bindings, label_map, macro_outer_scope, call_pos);
-							new_else = ast_block_stmt(nullptr, else_stmts,
+							new_else = ast_block_stmt(nullptr, 0, else_stmts,
 							                          ws->else_stmt->BlockStmt.open, ws->else_stmt->BlockStmt.close);
 						} else if (ws->else_stmt->kind == Ast_WhenStmt) {
 							Ast *arr[1] = {ws->else_stmt};
@@ -6430,7 +6433,7 @@ gb_internal void asm_expand_instructions_list(
 							if (else_stmts.count == 1 && else_stmts[0]->kind == Ast_WhenStmt) {
 								new_else = else_stmts[0];
 							} else {
-								new_else = ast_block_stmt(nullptr, else_stmts, ws->token, ws->token);
+								new_else = ast_block_stmt(nullptr, 0, else_stmts, ws->token, ws->token);
 							}
 						}
 					}

@@ -2297,7 +2297,7 @@ gb_internal void lb_build_nested_proc(lbProcedure *p, AstProcLit *pd, Entity *e)
 		return;
 	}
 	// Keep nested definitions in their inherited module and import them elsewhere.
-	if (lb_module_of_entity(m->gen, e, m) != m) {
+	if (lb_module_of_entity(m->gen, e) != m) {
 		(void)lb_find_procedure_value_from_entity(m, e);
 		return;
 	}
@@ -2486,7 +2486,7 @@ gb_internal lbInlineImport lb_inline_import_kind(Entity *e) {
 	    !proc.is_objc_impl_or_import                                                           &&
 	    !proc.is_memcpy_like                                                                   &&
 	    proc.optimization_mode != ProcedureOptimizationMode_None                               &&
-	    proc.link_section.len == 0) {
+	    entity_procedure_cold(e)->link_section.len == 0) {
 		if ((e->flags & EntityFlag_Cold) == 0) {
 			if (fp->procedure_weight <= 128) {
 				return lbInlineImport_Helper;
@@ -5601,7 +5601,7 @@ gb_internal lbValue lb_build_builtin_proc(lbProcedure *p, Ast *expr, TypeAndValu
 			array_add(&args, lb_const_int(p->module, t_int, cast(u64)sz));
 			array_add(&args, lb_const_int(p->module, t_int, cast(u64)al));
 			array_add(&args, allocator);
-			array_add(&args, lb_emit_source_code_location_const(p, p->name, ast_token(expr).pos));
+			array_add(&args, lb_const_source_code_location_const(p->module, p->name, ast_token(expr).pos));
 			lbValue alloced = lb_emit_runtime_call(p, "mem_alloc_bytes", args);
 
 			lbValue bytes   = lb_emit_tuple_ev(p, alloced, 0);   // []byte
@@ -5633,7 +5633,7 @@ gb_internal lbValue lb_build_builtin_proc(lbProcedure *p, Ast *expr, TypeAndValu
 				auto args = array_make<lbValue>(permanent_allocator(), 0, 3);
 				array_add(&args, lbValue{LLVMBuildPointerCast(p->builder, env, LLVMPointerType(LLVMInt8TypeInContext(p->module->ctx), 0), ""), t_rawptr});
 				array_add(&args, allocator);
-				array_add(&args, lb_emit_source_code_location_const(p, p->name, ast_token(expr).pos));
+				array_add(&args, lb_const_source_code_location_const(p->module, p->name, ast_token(expr).pos));
 				lb_emit_runtime_call(p, "mem_free", args);
 			}
 			return lbValue{};

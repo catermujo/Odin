@@ -811,6 +811,13 @@ gb_internal bool validate_incremental_build_flags() {
 		return true;
 	}
 
+#if defined(ODIN_HAS_CRANELIFT)
+	if (build_context.backend == Backend_Cranelift) {
+		gb_printf_err("Incremental compilation and fingerprint verification are not yet supported with -backend:cranelift\n");
+		return false;
+	}
+#endif
+
 	if (build_context.use_single_module               ||
 	    build_context.ignore_llvm_build               ||
 	    build_context.lto_kind != LTO_None            ||

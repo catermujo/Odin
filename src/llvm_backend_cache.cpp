@@ -690,6 +690,7 @@ gb_internal bool lb_fingerprint_modules(lbGenerator *gen, Fingerprint settings) 
 	fp_add(&settings, build_context.metrics.target_triplet);
 	fp_add(&settings, build_context.optimization_level);
 	fp_add(&settings, build_context.ODIN_DEBUG);
+	fp_add(&settings, build_context.debug_line_tables_only);
 	fp_add(&settings, build_context.build_mode);
 	fp_add(&settings, LLVM_VERSION_MAJOR);
 
@@ -747,7 +748,7 @@ gb_internal bool lb_fingerprint_modules(lbGenerator *gen, Fingerprint settings) 
 	Entity      *table       = scope_lookup_current(info->runtime_package->scope, string_interner_insert(str_lit("type_table")));
 
 	for (Entity *e : info->entities) {
-		bool debug_constant = build_context.ODIN_DEBUG &&
+		bool debug_constant = build_context.ODIN_DEBUG && !build_context.debug_line_tables_only &&
 		                      e->kind == Entity_Constant &&
 		                      (e->scope->flags & ScopeFlag_File) != 0;
 		if (!debug_constant && !fp_is_live_declaration(e)) {
@@ -759,7 +760,7 @@ gb_internal bool lb_fingerprint_modules(lbGenerator *gen, Fingerprint settings) 
 		array_add(&work.entities[m->fingerprint->index], e);
 	}
 
-	if (build_context.ODIN_DEBUG) {
+	if (build_context.ODIN_DEBUG && !build_context.debug_line_tables_only) {
 		for (auto const &entry : builtin_pkg->scope->elements) {
 			Entity *e = entry.value;
 			if (e != nullptr && e->kind == Entity_Constant && (e->flags & EntityFlag_Used) != 0) {
@@ -796,7 +797,7 @@ gb_internal bool lb_fingerprint_modules(lbGenerator *gen, Fingerprint settings) 
 		}
 	}
 
-	if (build_context.ODIN_DEBUG) {
+	if (build_context.ODIN_DEBUG && !build_context.debug_line_tables_only) {
 		if (gen->gdb_script.len != 0) {
 			fp_add(startup, gen->gdb_script);
 		}
@@ -1251,7 +1252,7 @@ gb_internal bool lb_cache_write(lbGenerator *gen) {
 }
 
 gb_internal bool lb_cache_read(lbGenerator *gen) {
-	String data = cache_read_file(gen->cache->manifest);
+	String data = cache_read_file(gen->cache->manifest, 0, permanent_allocator());
 	isize size = gb_size_of(u64);
 	if (data.len < gb_size_of(lbCacheHeader) + gb_size_of(lbCacheManifestHeader) || data.len%size != 0) {
 		return false;
