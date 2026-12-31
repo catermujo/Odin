@@ -3039,6 +3039,27 @@ gb_internal bool lb_write_lto_bitcode(lbModule *m) {
 }
 
 gb_internal LLVMTargetMachineRef lb_ensure_target_machine(lbModule *m);
+gb_internal bool lb_object_is_intermediate(void);
+
+gb_internal bool lb_can_emit_directly_to_cache(lbGenerator *gen) {
+	return gen != nullptr &&
+	       gen->cache != nullptr &&
+	       build_context.lto_kind == LTO_None &&
+	       build_context.fingerprint_mode == Fingerprint_ReuseObjects &&
+	       build_context.overlay_mode == OverlayMode_Disabled &&
+	       lb_object_is_intermediate();
+}
+
+gb_internal bool lb_emit_llvm_memory_buffer(lbModule *m, LLVMMemoryBufferRef *out_buf) {
+	char *error = nullptr;
+	LLVMTargetMachineRef tm = lb_ensure_target_machine(m);
+	if (LLVMTargetMachineEmitToMemoryBuffer(tm, m->mod, LLVMObjectFile, &error, out_buf)) {
+		gb_printf_err("LLVM Error: %s\n", error);
+		LLVMDisposeMessage(error);
+		return false;
+	}
+	return true;
+}
 
 gb_internal bool lb_emit_llvm_file(lbModule *m) {
 	LLVMCodeGenFileType kind = build_context.build_mode == BuildMode_Assembly ? LLVMAssemblyFile : LLVMObjectFile;
@@ -3494,6 +3515,15 @@ gb_internal WORKER_TASK_PROC(lb_llvm_module_pass_worker_proc) {
 			&wd->global_count,
 			&wd->basic_block_count,
 			&wd->instruction_count);
+		if (wd->m->load_file == nullptr) {
+			wd->m->estimated_cost = wd->instruction_count + wd->basic_block_count + wd->global_count;
+		}
+	} else if (wd->m->load_file == nullptr) {
+		wd->m->estimated_cost = lb_module_cost(wd->m);
+	}
+	if (wd->m == &wd->m->gen->default_module && wd->m->estimated_cost > 0) {
+		// default_module carries startup/main relocation tables whose ObjGen cost is heavier per IR op.
+		wd->m->estimated_cost *= 4;
 	}
 	if (LLVM_IGNORE_VERIFICATION) {
 		return 0;
@@ -3590,6 +3620,7 @@ gb_internal i64 lb_module_cost(lbModule *m) {
 	i64 cost = 0;
 	for (LLVMValueRef f = LLVMGetFirstFunction(m->mod); f != nullptr; f = LLVMGetNextFunction(f)) {
 		for (LLVMBasicBlockRef b = LLVMGetFirstBasicBlock(f); b != nullptr; b = LLVMGetNextBasicBlock(b)) {
+			cost += 1;
 			for (LLVMValueRef i = LLVMGetFirstInstruction(b); i != nullptr; i = LLVMGetNextInstruction(i)) {
 				cost += 1;
 			}
@@ -4079,10 +4110,13 @@ gb_internal void lb_release_frontend_and_codegen_memory(lbGenerator *gen) {
 	}
 
 	// Free raw #load(...) file bytes now that all LLVM IR constants are emitted,
-	// unless the first incremental pass may still need them for a full retry.
+	// unless the first incremental pass has cached modules that may still trigger a full retry.
+	bool may_retry = build_uses_object_cache() &&
+	                 gen->previous == nullptr &&
+	                 gen->active_modules.count < gen->all_modules.count;
 	bool keep_frontend_bytes = build_context.show_import_graph ||
 	                           build_context.build_diagnostics ||
-	                           (build_uses_object_cache() && gen->previous == nullptr);
+	                           may_retry;
 	if (gen->info != nullptr && !keep_frontend_bytes) {
 		checker_info_free_load_file_cache_data(gen->info);
 	}
@@ -4097,11 +4131,11 @@ gb_internal void lb_release_frontend_and_codegen_memory(lbGenerator *gen) {
 	}
 
 	// Keep AST arenas for post-codegen flags that inspect AST nodes directly,
-	// and during the first incremental pass in case fingerprinting triggers a full retry.
+	// and during the first incremental pass when cached modules may trigger a full retry.
 	bool keep_ast = build_context.show_import_graph ||
 	                build_context.build_diagnostics ||
 	                build_context.show_more_timings ||
-	                (build_uses_object_cache() && gen->previous == nullptr);
+	                may_retry;
 	if (!keep_ast) {
 		if (default_ast_arena.temp_count == 0) {
 			arena_free_all(&default_ast_arena);
@@ -4412,10 +4446,14 @@ gb_internal bool lb_llvm_object_generation(lbGenerator *gen, bool do_threading) 
 	isize count = 0;
 	TEMPORARY_ALLOCATOR_GUARD();
 
+	bool direct_to_cache = lb_can_emit_directly_to_cache(gen);
 	auto const &modules = gen->active_modules;
 	for (lbModule *m : modules) {
 		if (!lb_is_module_empty(m)) {
-			m->object_path = lb_filepath_obj_for_module(m);
+			m->is_non_empty = true;
+			if (!direct_to_cache) {
+				m->object_path = lb_filepath_obj_for_module(m);
+			}
 			count++;
 		}
 	}
@@ -4434,12 +4472,12 @@ gb_internal bool lb_llvm_object_generation(lbGenerator *gen, bool do_threading) 
 		}
 		defer (array_free(&profile_workers));
 		for (lbModule *m : lb_modules_by_cost(gen)) {
-			if (m->object_path.len == 0) {
+			if (!m->is_non_empty) {
 				lb_dispose_module_llvm_resources(m);
 				continue;
 			}
 			auto *wd = permanent_alloc_item<lbLLVMEmitWorker>();
-			wd->filepath_obj = m->object_path;
+			wd->filepath_obj = m->object_path.len != 0 ? m->object_path : m->file_stem;
 			wd->m = m;
 			wd->profile_enabled = profile_enabled;
 			if (profile_enabled) {
@@ -4465,12 +4503,12 @@ gb_internal bool lb_llvm_object_generation(lbGenerator *gen, bool do_threading) 
 		}
 	} else {
 		for (lbModule *m : modules) {
-			if (m->object_path.len == 0) {
+			if (!m->is_non_empty) {
 				lb_dispose_module_llvm_resources(m);
 				continue;
 			}
 
-			String   short_name   = remove_directory_from_path(m->object_path);
+			String   short_name   = remove_directory_from_path(m->object_path.len != 0 ? m->object_path : m->file_stem);
 			gbString section_name = gb_string_make(permanent_allocator(), "LLVM Generate Object: ");
 			section_name = gb_string_append_length(section_name, short_name.text, short_name.len);
 			TIME_SECTION_WITH_LEN(section_name, gb_string_length(section_name));

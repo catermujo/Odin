@@ -846,6 +846,8 @@ gb_internal LLVMTypeRef OdinLLVMGetVectorElementType(LLVMTypeRef type);
 gb_internal bool lb_global_variable_has_constant_init(Entity *e, DeclInfo *decl);
 gb_internal String lb_filepath_ll_for_module(lbModule *m);
 gb_internal bool lb_emit_llvm_file(lbModule *m);
+gb_internal bool lb_can_emit_directly_to_cache(lbGenerator *gen);
+gb_internal bool lb_emit_llvm_memory_buffer(lbModule *m, LLVMMemoryBufferRef *out_buf);
 gb_internal int lb_module_cmp(lbModule *x, lbModule *y);
 
 gb_internal LLVMTypeRef lb_type_internal_for_procedures_raw(lbModule *m, Type *type);

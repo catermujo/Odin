@@ -2038,7 +2038,9 @@ gb_internal bool lb_cache_check_fingerprints(lbGenerator *gen) {
 	if (gen->cache == nullptr || !fp_incomplete.load()) {
 		return true;
 	}
-	if (gen->previous == nullptr) {
+	bool all_modules_fresh = gen->active_modules.count == gen->all_modules.count &&
+	                         build_context.overlay_mode == OverlayMode_Disabled;
+	if (gen->previous == nullptr && (!all_modules_fresh || build_context.fingerprint_mode != Fingerprint_ReuseObjects)) {
 		gen->retry = true;
 		return false;
 	}
@@ -2312,6 +2314,37 @@ gb_internal bool lb_emit_cached_object(lbModule *m) {
 	TEMPORARY_ALLOCATOR_GUARD();
 	lbModuleFingerprint *fp = m->fingerprint;
 	u64 start = fp->profile != nullptr ? time_stamp_time_now() : 0;
+
+	if (lb_can_emit_directly_to_cache(m->gen) && !fp->candidate) {
+		LLVMMemoryBufferRef mem_buf = nullptr;
+		if (!lb_emit_llvm_memory_buffer(m, &mem_buf)) {
+			return false;
+		}
+		defer (LLVMDisposeMemoryBuffer(mem_buf));
+		if (fp->profile != nullptr) {
+			fp->profile->object_ticks = time_stamp_time_now()-start;
+		}
+		if (fp->result == lbFingerprint_Error) {
+			return true;
+		}
+		String fresh = make_string(cast(u8 const *)LLVMGetBufferStart(mem_buf), cast(isize)LLVMGetBufferSize(mem_buf));
+		fp->current.object = lb_cache_hash(fresh);
+		if (fresh.len == 0) {
+			gb_printf_err("Cannot emit object '%.*s'\n", LIT(m->file_stem));
+			fp->result = lbFingerprint_Error;
+			return true;
+		}
+		fp->result = lbFingerprint_Generated;
+		String path = lb_cache_path(m, fp->current.object);
+		if (!lb_cache_store(path, fresh)) {
+			gb_printf_err("Cannot write object cache entry '%.*s'\n", LIT(path));
+			fp->result = lbFingerprint_Error;
+			return true;
+		}
+		m->object_path = path;
+		return true;
+	}
+
 	if (!lb_emit_llvm_file(m)) {
 		return false;
 	}

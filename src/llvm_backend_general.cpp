@@ -228,14 +228,17 @@ gb_internal lbModule *lb_new_source_module(lbGenerator *gen, AstPackage *pkg, As
 	return m;
 }
 
-struct lbInstanceSize {
+struct lbPartitionEntity {
 	Entity *e;
 	i64     size;
 };
 
-gb_internal i64 lb_estimate_module_share(CheckerInfo *info, PtrMap<AstFile *, i64> *sizes, Array<lbInstanceSize> *instances) {
+gb_internal i64 lb_estimate_module_share(CheckerInfo *info, PtrMap<AstFile *, i64> *sizes, Array<lbPartitionEntity> *entities, PtrSet<AstFile *> *internal_linkage_files) {
 	i64 total = 0;
 	for (Entity *e : info->entities) {
+		if (e->file != nullptr && (e->flags & EntityFlag_CustomLinkage_Internal) != 0) {
+			ptr_set_add(internal_linkage_files, e->file);
+		}
 		if (e->file == nullptr || e->min_dep_count.load(std::memory_order_relaxed) == 0) {
 			continue;
 		}
@@ -258,15 +261,30 @@ gb_internal i64 lb_estimate_module_share(CheckerInfo *info, PtrMap<AstFile *, i6
 		}
 
 		i64 size;
-		if (e->kind == Entity_Procedure && build_context.fingerprint_mode != Fingerprint_Disabled) {
-			size = cast(i64)d->fingerprint->procedure_weight;
+		if (e->kind == Entity_Procedure) {
+			if (build_context.fingerprint_mode != Fingerprint_Disabled) {
+				size = cast(i64)d->fingerprint->procedure_weight;
+			} else {
+				size = ast_end_token(code).pos.offset - ast_token(code).pos.offset;
+			}
+			// Regular procedures carry more IR/ObjGen work per weight unit than small polymorphic instances.
+			if (!e->Procedure.generated_from_polymorphic) {
+				size *= 3;
+			}
 		} else {
-			size = ast_end_token(code).pos.offset - ast_token(code).pos.offset;
+			// Scale static data initializers down so large lookup tables do not dwarf procedure codegen weight.
+			i64 byte_len = ast_end_token(code).pos.offset - ast_token(code).pos.offset;
+			size = build_context.fingerprint_mode != Fingerprint_Disabled ? byte_len / 256 : byte_len / 16;
 		}
 		size = gb_max(size, 1);
 
-		if (!LLVM_WEAK_MONOMORPHIZATION && e->kind == Entity_Procedure && e->Procedure.generated_from_polymorphic) {
-			array_add(instances, lbInstanceSize{e, size});
+		bool can_split_proc = !LLVM_WEAK_MONOMORPHIZATION &&
+		                      e->kind == Entity_Procedure &&
+		                      d->proc != nullptr &&
+		                      (e->flags & EntityFlag_CustomLinkage_Internal) == 0 &&
+		                      (d->fingerprint == nullptr || (d->fingerprint->flags & DeclFingerprint_InternalLinkage) == 0);
+		if (can_split_proc) {
+			array_add(entities, lbPartitionEntity{e, size});
 		}
 		if (i64 *found = map_get(sizes, e->file)) {
 			*found += size;
@@ -277,15 +295,7 @@ gb_internal i64 lb_estimate_module_share(CheckerInfo *info, PtrMap<AstFile *, i6
 	}
 
 	if (build_context.fingerprint_mode == Fingerprint_Disabled) {
-		// Preserve the legacy partition. gb_max used to evaluate the collection
-		// twice when the share exceeded one, doubling the accumulated file sizes.
-		i64 share = total / 32;
-		if (share > 1) {
-			for (auto &entry : *sizes) {
-				entry.value *= 2;
-			}
-		}
-		return gb_max(share, 1);
+		return gb_max(total / 128, 1);
 	}
 
 	// Small changes to many instances of one procedure can otherwise move
@@ -296,7 +306,7 @@ gb_internal i64 lb_estimate_module_share(CheckerInfo *info, PtrMap<AstFile *, i6
 		entry.value = align_formula(entry.value, step);
 		total += entry.value;
 	}
-	return gb_max(total / 64, 1);
+	return gb_max(total / 128, 1);
 }
 
 gb_internal void lb_split_package_into_modules(lbGenerator *gen, AstPackage *pkg, PtrMap<AstFile *, i64> *file_sizes, i64 share) {
@@ -348,44 +358,65 @@ gb_internal lbModule *lb_source_module(lbGenerator *gen, AstFile *file, AstPacka
 
 gb_internal GB_COMPARE_PROC(llvm_global_entity_cmp);
 
-struct lbInstanceGroup {
-	i64                   size;
-	Array<lbInstanceSize> instances;
+struct lbPartitionGroup {
+	i64                      size;
+	bool                     has_internal_linkage;
+	Array<lbPartitionEntity> entities;
 };
 
-gb_internal void lb_split_instances_into_modules(lbGenerator *gen, PtrMap<AstFile *, i64> *file_sizes, Array<lbInstanceSize> const &instances, i64 share) {
-	OrderedInsertPtrMap<lbModule *, lbInstanceGroup> groups = {};
+gb_internal void lb_partition_entities(lbGenerator *gen, Array<lbPartitionEntity> const &entities, PtrSet<AstFile *> const &internal_linkage_files, i64 share) {
+	OrderedInsertPtrMap<lbModule *, lbPartitionGroup> groups = {};
 	defer (map_destroy(&groups));
 
-	for (lbInstanceSize const &inst : instances) {
-		AstFile *f = inst.e->file;
+	for (lbPartitionEntity const &ent : entities) {
+		AstFile *f = ent.e->file;
 		lbModule *m = lb_source_module(gen, f, f->pkg);
-		lbInstanceGroup *group = map_get(&groups, m);
+		lbPartitionGroup *group = map_get(&groups, m);
 		if (group == nullptr) {
-			map_set(&groups, m, lbInstanceGroup{});
+			map_set(&groups, m, lbPartitionGroup{});
 			group = map_get(&groups, m);
-			group->instances.allocator = temporary_allocator();
+			group->entities.allocator = temporary_allocator();
 		}
-		array_add(&group->instances, inst);
+		group->size += ent.size;
+		array_add(&group->entities, ent);
 	}
 
-	for (auto const &entry : *file_sizes) {
-		AstFile *f = entry.key;
-		lbModule *m = lb_source_module(gen, f, f->pkg);
-		if (lbInstanceGroup *group = map_get(&groups, m)) {
-			group->size += entry.value;
+	if (build_context.fingerprint_mode == Fingerprint_Disabled) {
+		FOR_PTR_SET(f, internal_linkage_files) {
+			lbModule *m = lb_source_module(gen, f, f->pkg);
+			if (lbPartitionGroup *group = map_get(&groups, m)) {
+				group->has_internal_linkage = true;
+			}
 		}
 	}
+
+	i64 const min_split_share = build_context.fingerprint_mode != Fingerprint_Disabled ? 8192 : 32768;
+	i64 split_share = gb_max(share, min_split_share);
 
 	for (auto &entry : groups) {
 		lbModule *m = entry.key;
-		auto &list = entry.value.instances;
-		i64 total = entry.value.size;
-		if (total <= share + share/2) {
+		auto &list = entry.value.entities;
+		if (list.count < 2) {
+			continue;
+		}
+		if (entry.value.has_internal_linkage && build_context.fingerprint_mode == Fingerprint_Disabled) {
 			continue;
 		}
 
-		isize part_count = cast(isize)((total + share - 1) / share);
+		i64 total = entry.value.size;
+		if (build_context.fingerprint_mode != Fingerprint_Disabled && total > 0) {
+			i64 step = gb_max(prev_pow2(total) / 8, 1);
+			total = align_formula(total, step);
+		}
+		if (total <= split_share + split_share/2) {
+			continue;
+		}
+
+		isize part_count = gb_min(cast(isize)((total + split_share - 1) / split_share), list.count);
+		if (part_count <= 1) {
+			continue;
+		}
+
 		auto parts = slice_make<lbModule *>(temporary_allocator(), part_count);
 		parts[0] = m;
 		for (isize k = 1; k < part_count; k++) {
@@ -400,11 +431,15 @@ gb_internal void lb_split_instances_into_modules(lbGenerator *gen, PtrMap<AstFil
 			// Linear hashing: fold the upper buckets that don't exist yet into their lower halves.
 			// Adding a part then splits just one bucket.
 			isize capacity = next_pow2_isize(part_count);
-			for (auto const &inst : list) {
-				Entity *e = inst.e;
+			for (auto const &ent : list) {
+				Entity *e = ent.e;
 				Fingerprint key = {};
 				fp_add(&key, e->token.string);
-				fp_add(&key, type_hash_canonical_type(proc_entity_full_type(e)));
+				if (e->Procedure.generated_from_polymorphic) {
+					fp_add(&key, type_hash_canonical_type(proc_entity_full_type(e)));
+				} else if (e->file != nullptr) {
+					fp_add(&key, e->file->fullpath);
+				}
 
 				isize part = cast(isize)(key.hash & (capacity-1));
 				if (part >= part_count) {
@@ -419,8 +454,8 @@ gb_internal void lb_split_instances_into_modules(lbGenerator *gen, PtrMap<AstFil
 		}
 
 		array_sort(list, [](void const *a, void const *b) -> int {
-			lbInstanceSize const *x = cast(lbInstanceSize const *)a;
-			lbInstanceSize const *y = cast(lbInstanceSize const *)b;
+			lbPartitionEntity const *x = cast(lbPartitionEntity const *)a;
+			lbPartitionEntity const *y = cast(lbPartitionEntity const *)b;
 			if (x->size != y->size) {
 				return x->size > y->size ? -1 : +1;
 			}
@@ -428,20 +463,16 @@ gb_internal void lb_split_instances_into_modules(lbGenerator *gen, PtrMap<AstFil
 		});
 
 		auto loads = slice_make<i64>(temporary_allocator(), part_count);
-		loads[0] = total;
-		for (auto const &inst : list) {
-			loads[0] -= inst.size;
-		}
-		for (auto const &inst : list) {
+		for (auto const &ent : list) {
 			isize best = 0;
 			for (isize k = 1; k < part_count; k++) {
 				if (loads[k] < loads[best]) {
 					best = k;
 				}
 			}
-			loads[best] += inst.size;
+			loads[best] += ent.size;
 			if (best != 0) {
-				inst.e->decl_info->proc->code_gen_module.store(parts[best], std::memory_order_relaxed);
+				ent.e->decl_info->proc->code_gen_module.store(parts[best], std::memory_order_relaxed);
 			}
 		}
 	}
@@ -547,8 +578,12 @@ gb_internal bool lb_init_generator(lbGenerator *gen, Checker *c) {
 		map_init(&file_sizes, 1024);
 		defer (map_destroy(&file_sizes));
 
-		auto instances = array_make<lbInstanceSize>(temporary_allocator());
-		i64 share = lb_estimate_module_share(gen->info, &file_sizes, &instances);
+		PtrSet<AstFile *> internal_linkage_files = {};
+		ptr_set_init(&internal_linkage_files, 16);
+		defer (ptr_set_destroy(&internal_linkage_files));
+
+		auto entities = array_make<lbPartitionEntity>(temporary_allocator());
+		i64 share = lb_estimate_module_share(gen->info, &file_sizes, &entities, &internal_linkage_files);
 
 		for (auto const &entry : gen->info->packages) {
 			AstPackage *pkg = entry.value;
@@ -563,7 +598,7 @@ gb_internal bool lb_init_generator(lbGenerator *gen, Checker *c) {
 		}
 
 		if (!LLVM_WEAK_MONOMORPHIZATION) {
-			lb_split_instances_into_modules(gen, &file_sizes, instances, share);
+			lb_partition_entities(gen, entities, internal_linkage_files, share);
 		} else {
 			gen->equal_module = lb_new_module(gen);
 		}
