@@ -1,6 +1,9 @@
+mod cache;
+
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
-use std::fmt::{self, Write as FmtWrite};
 use std::fs;
+use std::hash::Hash;
 use std::os::raw::c_char;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -23,6 +26,12 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module, ModuleReloc};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use target_lexicon::Triple;
+
+use cache::{
+    CachedReloc, CachedSrcLoc, FuncCacheReader, Sha256, decode_and_replay_func_stencil,
+    encode_func_stencil, rel_srcloc_bits, try_restore_module_cache, write_func_cache,
+    write_module_cache,
+};
 
 /* -------------------------------------------------------------------------- */
 /* Helpers                                                                    */
@@ -215,78 +224,51 @@ pub struct ClDataReloc {
     pub addend: i64,
 }
 
+#[repr(C)]
+pub struct ClCacheStats {
+    pub total_funcs: u64,
+    pub reused_funcs: u64,
+    pub compiled_funcs: u64,
+    pub module_hit: bool,
+}
+
 /* -------------------------------------------------------------------------- */
 /* Opaque Handle Structs                                                      */
 /* -------------------------------------------------------------------------- */
 
-struct FnvHasher {
-    state: u64,
+pub(crate) struct CompiledSrcLoc {
+    pub(crate) start: u32,
+    pub(crate) file_id: u32,
+    pub(crate) line: u32,
 }
 
-impl FnvHasher {
-    fn new(seed: u64) -> Self {
-        Self { state: 0xcbf29ce484222325 ^ seed }
-    }
-    fn write_bytes(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.state ^= b as u64;
-            self.state = self.state.wrapping_mul(0x100000001b3);
-        }
-    }
-    fn write_u32(&mut self, v: u32) {
-        self.write_bytes(&v.to_le_bytes());
-    }
-    fn write_u64(&mut self, v: u64) {
-        self.write_bytes(&v.to_le_bytes());
-    }
-    fn write_str(&mut self, s: &str) {
-        self.write_u64(s.len() as u64);
-        self.write_bytes(s.as_bytes());
-    }
-    fn finish(&self) -> u64 {
-        self.state
-    }
-}
-
-impl FmtWrite for FnvHasher {
-    fn write_str(&mut self, s: &str) -> fmt::Result {
-        self.write_bytes(s.as_bytes());
-        Ok(())
-    }
-}
-
-struct CompiledSrcLoc {
-    start: u32,
-    file_id: u32,
-    line: u32,
-}
-
-struct CompiledFunc {
-    func_id: FuncId,
-    alignment: u64,
-    bytes: Vec<u8>,
-    relocs: Vec<ModuleReloc>,
-    code_len: u32,
-    srclocs: Vec<CompiledSrcLoc>,
-    winx64_unwind: Option<Vec<u8>>,
+pub(crate) struct CompiledFunc {
+    pub(crate) func_id: FuncId,
+    pub(crate) alignment: u64,
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) relocs: Vec<ModuleReloc>,
+    pub(crate) code_len: u32,
+    pub(crate) srclocs: Vec<CompiledSrcLoc>,
+    pub(crate) winx64_unwind: Option<Vec<u8>>,
 }
 
 pub struct ClModule {
     module: ObjectModule,
     isa: Arc<dyn isa::TargetIsa>,
+    isa_hash: [u8; 32],
     ptr_type: Type,
     default_cc: CallConv,
     pending_funcs: Vec<(FuncId, Function)>,
     debug_files: Vec<String>,
-    debug_file_map: std::collections::HashMap<String, u32>,
+    debug_file_map: HashMap<String, u32>,
     is_macho: bool,
     is_coff: bool,
     is_x86_64: bool,
-    tls_data_ids: std::collections::HashSet<u32>,
+    tls_data_ids: HashSet<u32>,
     dllexport_syms: Vec<(String, bool)>,
     cache_dir: Option<PathBuf>,
     cache_config_hash: u64,
-    decl_hash: FnvHasher,
+    decl_hash: Sha256,
 }
 
 pub struct ClSig {
@@ -433,24 +415,39 @@ pub unsafe extern "C" fn cl_module_new(
         }
     };
 
+    let mut isa_hasher = Sha256::new();
+    isa_hasher.update(b"ODIN_CL_ISA_V1");
+    isa_hasher.write_str_len(cranelift_codegen::VERSION);
+    isa_hasher.write_str_len(mod_name);
+    isa_hasher.write_str_len(triple_str);
+    isa_hasher.write_str_len(features_str);
+    isa_hasher.write_u32_le(opt_level);
+    isa_hasher.write_u32_le((is_pic as u32) | ((preserve_frame_pointers as u32) << 1));
+    isa_hasher.write_str_len(isa.name());
+    isa.triple().hash(&mut isa_hasher);
+    isa.flags().hash(&mut isa_hasher);
+    isa.isa_flags_hash_key().hash(&mut isa_hasher);
+    let isa_hash = isa_hasher.finalize();
+
     let module = ObjectModule::new(obj_builder);
 
     Box::into_raw(Box::new(ClModule {
         module,
         isa,
+        isa_hash,
         ptr_type,
         default_cc,
         pending_funcs: Vec::new(),
         debug_files: Vec::new(),
-        debug_file_map: std::collections::HashMap::new(),
+        debug_file_map: HashMap::new(),
         is_macho,
         is_coff,
         is_x86_64,
-        tls_data_ids: std::collections::HashSet::new(),
+        tls_data_ids: HashSet::new(),
         dllexport_syms: Vec::new(),
         cache_dir: None,
         cache_config_hash: 0,
-        decl_hash: FnvHasher::new(0),
+        decl_hash: Sha256::new(),
     }))
 }
 
@@ -502,9 +499,9 @@ pub unsafe extern "C" fn cl_module_add_dllexport(
         return;
     }
     if m.cache_dir.is_some() {
-        m.decl_hash.write_u32(4);
-        m.decl_hash.write_str(name);
-        m.decl_hash.write_u32(is_data as u32);
+        m.decl_hash.write_u32_le(4);
+        m.decl_hash.write_str_len(name);
+        m.decl_hash.write_u32_le(is_data as u32);
     }
     m.dllexport_syms.push((name.to_string(), is_data));
 }
@@ -722,14 +719,214 @@ fn emit_dwarf_debug_line(
     Ok(())
 }
 
-fn compute_module_cache_key(m: &ClModule) -> u64 {
-    let mut h = FnvHasher::new(m.cache_config_hash ^ m.decl_hash.finish());
-    h.write_u64(m.pending_funcs.len() as u64);
-    for (fid, func) in &m.pending_funcs {
-        h.write_u32(fid.as_u32());
-        let _ = write!(&mut h, "{func}");
+fn compute_func_stencil_key(
+    isa_hash: &[u8; 32],
+    cache_config_hash: u64,
+    collect_srclocs: bool,
+    collect_winx64_unwind: bool,
+    func: &Function,
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"ODIN_CL_FUNC_V1");
+    h.update(isa_hash);
+    h.write_u64_le(cache_config_hash);
+    h.update(&[collect_srclocs as u8, collect_winx64_unwind as u8]);
+    func.stencil.hash(&mut h);
+    h.finalize()
+}
+
+fn compute_all_func_keys(
+    isa_hash: &[u8; 32],
+    cache_config_hash: u64,
+    collect_srclocs: bool,
+    collect_winx64_unwind: bool,
+    pending: &[(FuncId, Function)],
+) -> Vec<[u8; 32]> {
+    let total = pending.len();
+    if total == 0 {
+        return Vec::new();
     }
-    h.finish()
+    let mut keys = vec![[0u8; 32]; total];
+    if total <= 8 {
+        for (slot, (_, func)) in keys.iter_mut().zip(pending.iter()) {
+            *slot = compute_func_stencil_key(
+                isa_hash,
+                cache_config_hash,
+                collect_srclocs,
+                collect_winx64_unwind,
+                func,
+            );
+        }
+        return keys;
+    }
+
+    let n_workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(total);
+    let chunk_size = (total + n_workers - 1) / n_workers;
+    std::thread::scope(|scope| {
+        for (chunk_keys, chunk_funcs) in keys.chunks_mut(chunk_size).zip(pending.chunks(chunk_size)) {
+            scope.spawn(move || {
+                for (slot, (_, func)) in chunk_keys.iter_mut().zip(chunk_funcs.iter()) {
+                    *slot = compute_func_stencil_key(
+                        isa_hash,
+                        cache_config_hash,
+                        collect_srclocs,
+                        collect_winx64_unwind,
+                        func,
+                    );
+                }
+            });
+        }
+    });
+    keys
+}
+
+fn compute_module_cache_key(m: &ClModule, func_keys: &[[u8; 32]]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(b"ODIN_CL_MOD_V1");
+    h.update(&m.isa_hash);
+    h.write_u64_le(m.cache_config_hash);
+    h.update(&m.decl_hash.finalize_clone());
+    h.write_u64_le(m.debug_files.len() as u64);
+    for path in &m.debug_files {
+        h.write_str_len(path);
+    }
+    h.write_u64_le(m.pending_funcs.len() as u64);
+    for ((fid, func), fkey) in m.pending_funcs.iter().zip(func_keys.iter()) {
+        h.write_u32_le(fid.as_u32());
+        h.update(fkey);
+        h.write_u32_le(func.params.base_srcloc().bits());
+        let unames = func.params.user_named_funcs();
+        h.write_u32_le(unames.len() as u32);
+        for (_, uname) in unames.iter() {
+            h.write_u32_le(uname.namespace);
+            h.write_u32_le(uname.index);
+        }
+    }
+    h.finalize()
+}
+
+fn compile_single_function(
+    isa: &Arc<dyn isa::TargetIsa>,
+    ctx: &mut Context,
+    ctrl_plane: &mut ControlPlane,
+    func_id: FuncId,
+    func: Function,
+    collect_srclocs: bool,
+    collect_winx64_unwind: bool,
+    encode_stencil: bool,
+) -> Result<(CompiledFunc, Option<Vec<u8>>), String> {
+    ctx.clear();
+    ctx.func = func;
+    let fname = ctx.func.name.to_string();
+    let res = match ctx.compile(&**isa, ctrl_plane) {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = format!("define_function({}) [{}] failed: {e:?}", func_id.as_u32(), fname);
+            if std::env::var_os("ODIN_CB_DUMP_ERR").is_some() {
+                eprintln!(
+                    "=== FAILING CRANELIFT IR func_id={} ===\n{}",
+                    func_id.as_u32(),
+                    ctx.func.display()
+                );
+            }
+            return Err(msg);
+        }
+    };
+    let alignment = res.buffer.min_alignment as u64;
+    let compiled = ctx.compiled_code().unwrap();
+    let buffer = &compiled.buffer;
+    let bytes = buffer.data().to_vec();
+    let code_len = bytes.len() as u32;
+
+    let mach_relocs = buffer.relocs();
+    let mut relocs = Vec::with_capacity(mach_relocs.len());
+    let mut cached_relocs = if encode_stencil {
+        Some(Vec::with_capacity(mach_relocs.len()))
+    } else {
+        None
+    };
+    for r in mach_relocs {
+        relocs.push(ModuleReloc::from_mach_reloc(r, &ctx.func, func_id));
+        if let Some(ref mut cr) = cached_relocs {
+            match CachedReloc::from_mach_reloc(r) {
+                Some(c) => cr.push(c),
+                None => cached_relocs = None,
+            }
+        }
+    }
+
+    let mut srclocs = Vec::new();
+    let mut cached_srclocs = Vec::new();
+    if collect_srclocs {
+        let base_srcloc = ctx.func.params.base_srcloc();
+        for sl in buffer.get_srclocs_sorted() {
+            let abs = if sl.loc.is_rel() {
+                sl.loc.relocate(base_srcloc)
+            } else {
+                sl.loc.as_abs()
+            };
+            let bits = abs.bits();
+            if abs.is_default() || bits == 0 {
+                continue;
+            }
+            let file_id = bits >> 20;
+            let line = bits & 0xFFFFF;
+            if file_id == 0 || line == 0 {
+                continue;
+            }
+            srclocs.push(CompiledSrcLoc {
+                start: sl.start,
+                file_id,
+                line,
+            });
+            if encode_stencil {
+                cached_srclocs.push(CachedSrcLoc {
+                    start: sl.start,
+                    rel_bits: rel_srcloc_bits(base_srcloc, abs),
+                });
+            }
+        }
+    }
+
+    let winx64_unwind = if collect_winx64_unwind {
+        match compiled.create_unwind_info(&**isa) {
+            Ok(Some(cranelift_codegen::isa::unwind::UnwindInfo::WindowsX64(info))) => {
+                let mut ubytes = vec![0u8; info.emit_size()];
+                info.emit(&mut ubytes);
+                Some(ubytes)
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let blob = cached_relocs.map(|cr| {
+        encode_func_stencil(
+            alignment,
+            &bytes,
+            &cr,
+            &cached_srclocs,
+            winx64_unwind.as_deref(),
+        )
+    });
+
+    ctx.clear();
+    Ok((
+        CompiledFunc {
+            func_id,
+            alignment,
+            bytes,
+            relocs,
+            code_len,
+            srclocs,
+            winx64_unwind,
+        },
+        blob,
+    ))
 }
 
 fn compile_pending_functions(
@@ -742,89 +939,23 @@ fn compile_pending_functions(
     if total == 0 {
         return Ok(Vec::new());
     }
-    let compile_one = |ctx: &mut Context, ctrl_plane: &mut ControlPlane, func_id: FuncId, func: Function| -> Result<CompiledFunc, String> {
-        ctx.clear();
-        ctx.func = func;
-        let fname = ctx.func.name.to_string();
-        let res = match ctx.compile(&**isa, ctrl_plane) {
-            Ok(r) => r,
-            Err(e) => {
-                let msg = format!("define_function({}) [{}] failed: {e:?}", func_id.as_u32(), fname);
-                if std::env::var_os("ODIN_CB_DUMP_ERR").is_some() {
-                    eprintln!("=== FAILING CRANELIFT IR func_id={} ===\n{}", func_id.as_u32(), ctx.func.display());
-                }
-                return Err(msg);
-            }
-        };
-        let alignment = res.buffer.min_alignment as u64;
-        let compiled = ctx.compiled_code().unwrap();
-        let buffer = &compiled.buffer;
-        let bytes = buffer.data().to_vec();
-        let code_len = bytes.len() as u32;
-        let relocs = buffer
-            .relocs()
-            .iter()
-            .map(|r| ModuleReloc::from_mach_reloc(r, &ctx.func, func_id))
-            .collect();
-        let srclocs = if collect_srclocs {
-            buffer
-                .get_srclocs_sorted()
-                .iter()
-                .filter_map(|sl| {
-                    let abs = if sl.loc.is_rel() {
-                        sl.loc.relocate(SourceLoc::default())
-                    } else {
-                        sl.loc.as_abs()
-                    };
-                    let bits = abs.bits();
-                    if abs.is_default() || bits == 0 {
-                        return None;
-                    }
-                    let file_id = bits >> 20;
-                    let line = bits & 0xFFFFF;
-                    if file_id == 0 || line == 0 {
-                        return None;
-                    }
-                    Some(CompiledSrcLoc {
-                        start: sl.start,
-                        file_id,
-                        line,
-                    })
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let winx64_unwind = if collect_winx64_unwind {
-            match compiled.create_unwind_info(&**isa) {
-                Ok(Some(cranelift_codegen::isa::unwind::UnwindInfo::WindowsX64(info))) => {
-                    let mut ubytes = vec![0u8; info.emit_size()];
-                    info.emit(&mut ubytes);
-                    Some(ubytes)
-                }
-                _ => None,
-            }
-        } else {
-            None
-        };
-        ctx.clear();
-        Ok(CompiledFunc {
-            func_id,
-            alignment,
-            bytes,
-            relocs,
-            code_len,
-            srclocs,
-            winx64_unwind,
-        })
-    };
 
     if total <= 4 {
         let mut ctx = Context::new();
         let mut ctrl_plane = ControlPlane::default();
         let mut out = Vec::with_capacity(total);
         for (fid, func) in pending {
-            out.push(compile_one(&mut ctx, &mut ctrl_plane, fid, func)?);
+            let (cf, _) = compile_single_function(
+                isa,
+                &mut ctx,
+                &mut ctrl_plane,
+                fid,
+                func,
+                collect_srclocs,
+                collect_winx64_unwind,
+                false,
+            )?;
+            out.push(cf);
         }
         return Ok(out);
     }
@@ -849,54 +980,63 @@ fn compile_pending_functions(
             let _ = std::thread::Builder::new()
                 .stack_size(8 * 1024 * 1024)
                 .spawn_scoped(scope, || {
-                let mut ctx = Context::new();
-                let mut ctrl_plane = ControlPlane::default();
-                loop {
-                    if failed.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let start = next_idx.fetch_add(BATCH, Ordering::Relaxed);
-                    if start >= total {
-                        break;
-                    }
-                    let end = (start + BATCH).min(total);
-                    for i in start..end {
+                    let mut ctx = Context::new();
+                    let mut ctrl_plane = ControlPlane::default();
+                    loop {
                         if failed.load(Ordering::Relaxed) {
                             break;
                         }
-                        let item = slots[i].lock().unwrap().take();
-                        let Some((fid, func)) = item else { continue };
-                        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            compile_one(&mut ctx, &mut ctrl_plane, fid, func)
-                        }));
-                        match r {
-                            Ok(Ok(cf)) => {
-                                *results[i].lock().unwrap() = Some(cf);
-                            }
-                            Ok(Err(e)) => {
-                                failed.store(true, Ordering::Relaxed);
-                                let mut g = first_err.lock().unwrap();
-                                if g.is_none() {
-                                    *g = Some(e);
-                                }
+                        let start = next_idx.fetch_add(BATCH, Ordering::Relaxed);
+                        if start >= total {
+                            break;
+                        }
+                        let end = (start + BATCH).min(total);
+                        for i in start..end {
+                            if failed.load(Ordering::Relaxed) {
                                 break;
                             }
-                            Err(p) => {
-                                failed.store(true, Ordering::Relaxed);
-                                let mut g = first_err.lock().unwrap();
-                                if g.is_none() {
-                                    *g = Some(format!(
-                                        "cranelift panic in parallel compile({}): {}",
-                                        fid.as_u32(),
-                                        panic_payload_to_string(p)
-                                    ));
+                            let item = slots[i].lock().unwrap().take();
+                            let Some((fid, func)) = item else { continue };
+                            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                compile_single_function(
+                                    isa,
+                                    &mut ctx,
+                                    &mut ctrl_plane,
+                                    fid,
+                                    func,
+                                    collect_srclocs,
+                                    collect_winx64_unwind,
+                                    false,
+                                )
+                            }));
+                            match r {
+                                Ok(Ok((cf, _))) => {
+                                    *results[i].lock().unwrap() = Some(cf);
                                 }
-                                break;
+                                Ok(Err(e)) => {
+                                    failed.store(true, Ordering::Relaxed);
+                                    let mut g = first_err.lock().unwrap();
+                                    if g.is_none() {
+                                        *g = Some(e);
+                                    }
+                                    break;
+                                }
+                                Err(p) => {
+                                    failed.store(true, Ordering::Relaxed);
+                                    let mut g = first_err.lock().unwrap();
+                                    if g.is_none() {
+                                        *g = Some(format!(
+                                            "cranelift panic in parallel compile({}): {}",
+                                            fid.as_u32(),
+                                            panic_payload_to_string(p)
+                                        ));
+                                    }
+                                    break;
+                                }
                             }
                         }
                     }
-                }
-            });
+                });
         }
     });
 
@@ -910,10 +1050,254 @@ fn compile_pending_functions(
     Ok(out)
 }
 
+fn compile_pending_functions_cached(
+    isa: &Arc<dyn isa::TargetIsa>,
+    cache_dir: &Path,
+    pending: Vec<(FuncId, Function)>,
+    func_keys: &[[u8; 32]],
+    collect_srclocs: bool,
+    collect_winx64_unwind: bool,
+) -> Result<(Vec<CompiledFunc>, u64, u64), String> {
+    let total = pending.len();
+    if total == 0 {
+        return Ok((Vec::new(), 0, 0));
+    }
+
+    let old_cache = FuncCacheReader::load(cache_dir);
+
+    let mut pending_opts: Vec<Option<(FuncId, Function)>> =
+        pending.into_iter().map(Some).collect();
+    let mut results: Vec<Option<CompiledFunc>> = (0..total).map(|_| None).collect();
+    let mut reused_ranges: Vec<Option<(usize, usize)>> = vec![None; total];
+    let mut compile_indices: Vec<usize> = Vec::new();
+    let mut miss_leaders: HashMap<[u8; 32], usize> = HashMap::new();
+    let mut dup_of: Vec<Option<usize>> = vec![None; total];
+
+    let mut reused_count: u64 = 0;
+
+    // Pass 1: Replay hits from old_cache, and deduplicate misses by func_key.
+    for i in 0..total {
+        let key = &func_keys[i];
+        if let Some(ref reader) = old_cache {
+            if let Some((off, len)) = reader.get_range(key) {
+                let (fid, func) = pending_opts[i].as_ref().unwrap();
+                if let Some(cf) = decode_and_replay_func_stencil(
+                    reader.slice(off, len),
+                    *fid,
+                    func,
+                    collect_srclocs,
+                    collect_winx64_unwind,
+                ) {
+                    results[i] = Some(cf);
+                    reused_ranges[i] = Some((off, len));
+                    pending_opts[i] = None;
+                    reused_count += 1;
+                    continue;
+                }
+            }
+        }
+        if let Some(&leader) = miss_leaders.get(key) {
+            dup_of[i] = Some(leader);
+        } else {
+            miss_leaders.insert(*key, i);
+            compile_indices.push(i);
+        }
+    }
+
+    // Pass 2: Compile unique cache misses (parallel when > 4).
+    let n_compile = compile_indices.len();
+    let mut new_blobs: Vec<Option<Vec<u8>>> = vec![None; total];
+    let mut compiled_count: u64 = 0;
+
+    if n_compile > 0 {
+        if n_compile <= 4 {
+            let mut ctx = Context::new();
+            let mut ctrl_plane = ControlPlane::default();
+            for &idx in &compile_indices {
+                let (fid, func) = pending_opts[idx].take().unwrap();
+                let (cf, blob) = compile_single_function(
+                    isa,
+                    &mut ctx,
+                    &mut ctrl_plane,
+                    fid,
+                    func,
+                    collect_srclocs,
+                    collect_winx64_unwind,
+                    true,
+                )?;
+                results[idx] = Some(cf);
+                new_blobs[idx] = blob;
+                compiled_count += 1;
+            }
+        } else {
+            let n_workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(n_compile);
+            let work_slots: Vec<Mutex<Option<(usize, FuncId, Function)>>> = compile_indices
+                .iter()
+                .map(|&idx| {
+                    let (fid, func) = pending_opts[idx].take().unwrap();
+                    Mutex::new(Some((idx, fid, func)))
+                })
+                .collect();
+            let work_results: Vec<Mutex<Option<(usize, CompiledFunc, Option<Vec<u8>>)>>> =
+                (0..n_compile).map(|_| Mutex::new(None)).collect();
+            let next_idx = AtomicUsize::new(0);
+            let failed = AtomicBool::new(false);
+            let first_err: Mutex<Option<String>> = Mutex::new(None);
+            const BATCH: usize = 4;
+
+            std::thread::scope(|scope| {
+                for _ in 0..n_workers {
+                    let _ = std::thread::Builder::new()
+                        .stack_size(8 * 1024 * 1024)
+                        .spawn_scoped(scope, || {
+                            let mut ctx = Context::new();
+                            let mut ctrl_plane = ControlPlane::default();
+                            loop {
+                                if failed.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                let start = next_idx.fetch_add(BATCH, Ordering::Relaxed);
+                                if start >= n_compile {
+                                    break;
+                                }
+                                let end = (start + BATCH).min(n_compile);
+                                for wi in start..end {
+                                    if failed.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    let item = work_slots[wi].lock().unwrap().take();
+                                    let Some((idx, fid, func)) = item else { continue };
+                                    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                        || {
+                                            compile_single_function(
+                                                isa,
+                                                &mut ctx,
+                                                &mut ctrl_plane,
+                                                fid,
+                                                func,
+                                                collect_srclocs,
+                                                collect_winx64_unwind,
+                                                true,
+                                            )
+                                        },
+                                    ));
+                                    match r {
+                                        Ok(Ok((cf, blob))) => {
+                                            *work_results[wi].lock().unwrap() =
+                                                Some((idx, cf, blob));
+                                        }
+                                        Ok(Err(e)) => {
+                                            failed.store(true, Ordering::Relaxed);
+                                            let mut g = first_err.lock().unwrap();
+                                            if g.is_none() {
+                                                *g = Some(e);
+                                            }
+                                            break;
+                                        }
+                                        Err(p) => {
+                                            failed.store(true, Ordering::Relaxed);
+                                            let mut g = first_err.lock().unwrap();
+                                            if g.is_none() {
+                                                *g = Some(format!(
+                                                    "cranelift panic in parallel compile({}): {}",
+                                                    fid.as_u32(),
+                                                    panic_payload_to_string(p)
+                                                ));
+                                            }
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                }
+            });
+
+            if let Some(err) = first_err.into_inner().unwrap() {
+                return Err(err);
+            }
+            for slot in work_results {
+                let (idx, cf, blob) = slot.into_inner().unwrap().expect("missing compiled function");
+                results[idx] = Some(cf);
+                new_blobs[idx] = blob;
+                compiled_count += 1;
+            }
+        }
+    }
+
+    // Pass 3: Replay duplicate misses from their compiled leaders.
+    let mut fallback_ctx: Option<(Context, ControlPlane)> = None;
+    for i in 0..total {
+        let Some(leader) = dup_of[i] else { continue };
+        let (fid, func) = pending_opts[i].take().unwrap();
+        if let Some(ref blob) = new_blobs[leader] {
+            if let Some(cf) = decode_and_replay_func_stencil(
+                blob,
+                fid,
+                &func,
+                collect_srclocs,
+                collect_winx64_unwind,
+            ) {
+                results[i] = Some(cf);
+                reused_count += 1;
+                continue;
+            }
+        }
+        let (ctx, ctrl_plane) =
+            fallback_ctx.get_or_insert_with(|| (Context::new(), ControlPlane::default()));
+        let (cf, _) = compile_single_function(
+            isa,
+            ctx,
+            ctrl_plane,
+            fid,
+            func,
+            collect_srclocs,
+            collect_winx64_unwind,
+            false,
+        )?;
+        results[i] = Some(cf);
+        compiled_count += 1;
+    }
+
+    // Pass 4: Persist deduplicated active stencils to funcs.clcache when anything changed.
+    let mut seen: HashSet<[u8; 32]> = HashSet::with_capacity(total);
+    let mut entries: Vec<([u8; 32], &[u8])> = Vec::with_capacity(total);
+    for i in 0..total {
+        let key = func_keys[i];
+        if !seen.insert(key) {
+            continue;
+        }
+        if let Some((off, len)) = reused_ranges[i] {
+            if let Some(ref reader) = old_cache {
+                entries.push((key, reader.slice(off, len)));
+            }
+        } else if let Some(ref blob) = new_blobs[i] {
+            entries.push((key, blob.as_slice()));
+        }
+    }
+
+    let need_write = compiled_count > 0
+        || old_cache.is_none()
+        || old_cache.as_ref().is_some_and(|r| r.len() != entries.len());
+    if need_write {
+        write_func_cache(cache_dir, &entries);
+    }
+
+    let out = results
+        .into_iter()
+        .map(|slot| slot.expect("missing compiled function"))
+        .collect();
+    Ok((out, reused_count, compiled_count))
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn cl_module_finish_to_file(
     mod_ptr: *mut ClModule,
     obj_path_c: *const c_char,
+    out_stats: *mut ClCacheStats,
     out_err: *mut *mut c_char,
 ) -> bool {
     if mod_ptr.is_null() {
@@ -924,23 +1308,52 @@ pub unsafe extern "C" fn cl_module_finish_to_file(
         let obj_path = unsafe { cstr_to_str(obj_path_c) };
         let obj_p = Path::new(obj_path);
 
-        let cache_entry = m.cache_dir.as_ref().map(|dir| {
-            let key = compute_module_cache_key(&m);
-            dir.join(format!("cl_{key:016x}.o"))
-        });
+        let total_funcs = m.pending_funcs.len() as u64;
+        let collect_srclocs = !m.debug_files.is_empty() && !m.is_coff;
+        let collect_winx64_unwind = m.is_coff && m.is_x86_64;
 
-        if let Some(ref cached_path) = cache_entry {
-            if cached_path.exists() {
-                if fs::copy(cached_path, obj_p).is_ok() {
-                    return Ok::<(), String>(());
-                }
+        let mut module_key: Option<[u8; 32]> = None;
+        let mut func_keys: Vec<[u8; 32]> = Vec::new();
+
+        if let Some(ref cache_dir) = m.cache_dir {
+            func_keys = compute_all_func_keys(
+                &m.isa_hash,
+                m.cache_config_hash,
+                collect_srclocs,
+                collect_winx64_unwind,
+                &m.pending_funcs,
+            );
+            let mkey = compute_module_cache_key(&m, &func_keys);
+            if try_restore_module_cache(cache_dir, &mkey, obj_p) {
+                return Ok::<ClCacheStats, String>(ClCacheStats {
+                    total_funcs,
+                    reused_funcs: total_funcs,
+                    compiled_funcs: 0,
+                    module_hit: true,
+                });
             }
+            module_key = Some(mkey);
         }
 
         let pending = std::mem::take(&mut m.pending_funcs);
-        let collect_srclocs = !m.debug_files.is_empty() && !m.is_coff;
-        let collect_winx64_unwind = m.is_coff && m.is_x86_64;
-        let compiled = compile_pending_functions(&m.isa, pending, collect_srclocs, collect_winx64_unwind)?;
+        let (compiled, reused_funcs, compiled_funcs) = if let Some(ref cache_dir) = m.cache_dir {
+            compile_pending_functions_cached(
+                &m.isa,
+                cache_dir,
+                pending,
+                &func_keys,
+                collect_srclocs,
+                collect_winx64_unwind,
+            )?
+        } else {
+            let compiled = compile_pending_functions(
+                &m.isa,
+                pending,
+                collect_srclocs,
+                collect_winx64_unwind,
+            )?;
+            (compiled, 0, total_funcs)
+        };
 
         for cf in &compiled {
             m.module
@@ -1039,19 +1452,23 @@ pub unsafe extern "C" fn cl_module_finish_to_file(
         fs::write(obj_p, &bytes)
             .map_err(|e| format!("failed to write object file '{obj_path}': {e}"))?;
 
-        if let Some(ref cached_path) = cache_entry {
-            if let Some(parent) = cached_path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let tmp_path = cached_path.with_extension(format!("tmp.{}", std::process::id()));
-            if fs::write(&tmp_path, &bytes).is_ok() {
-                let _ = fs::rename(&tmp_path, cached_path);
-            }
+        if let (Some(cache_dir), Some(mkey)) = (&m.cache_dir, &module_key) {
+            write_module_cache(cache_dir, mkey, &bytes);
         }
-        Ok::<(), String>(())
+        Ok::<ClCacheStats, String>(ClCacheStats {
+            total_funcs,
+            reused_funcs,
+            compiled_funcs,
+            module_hit: false,
+        })
     }));
     match res {
-        Ok(Ok(())) => true,
+        Ok(Ok(stats)) => {
+            if !out_stats.is_null() {
+                unsafe { *out_stats = stats };
+            }
+            true
+        }
         Ok(Err(e)) => {
             unsafe { set_err(out_err, e) };
             false
@@ -1125,10 +1542,11 @@ pub unsafe extern "C" fn cl_declare_func(
     match m.module.declare_function(name, map_linkage(linkage), &s.sig) {
         Ok(id) => {
             if m.cache_dir.is_some() {
-                m.decl_hash.write_u32(1);
-                m.decl_hash.write_u32(id.as_u32());
-                m.decl_hash.write_str(name);
-                m.decl_hash.write_u32(linkage);
+                m.decl_hash.write_u32_le(1);
+                m.decl_hash.write_u32_le(id.as_u32());
+                m.decl_hash.write_str_len(name);
+                m.decl_hash.write_u32_le(linkage);
+                s.sig.hash(&mut m.decl_hash);
             }
             id.as_u32()
         }
@@ -1156,11 +1574,11 @@ pub unsafe extern "C" fn cl_declare_data(
                 m.tls_data_ids.insert(id.as_u32());
             }
             if m.cache_dir.is_some() {
-                m.decl_hash.write_u32(2);
-                m.decl_hash.write_u32(id.as_u32());
-                m.decl_hash.write_str(name);
-                m.decl_hash.write_u32(linkage);
-                m.decl_hash.write_u32((writable as u32) | ((tls as u32) << 1));
+                m.decl_hash.write_u32_le(2);
+                m.decl_hash.write_u32_le(id.as_u32());
+                m.decl_hash.write_str_len(name);
+                m.decl_hash.write_u32_le(linkage);
+                m.decl_hash.write_u32_le((writable as u32) | ((tls as u32) << 1));
             }
             id.as_u32()
         }
@@ -1200,34 +1618,46 @@ pub unsafe extern "C" fn cl_define_data(
         } else {
             desc.define(Box::new([]));
         }
+        let custom_section = if !custom_section_c.is_null() {
+            let sec = unsafe { cstr_to_str(custom_section_c) };
+            if !sec.is_empty() { Some(sec) } else { None }
+        } else {
+            None
+        };
         if m.cache_dir.is_some() {
-            m.decl_hash.write_u32(3);
-            m.decl_hash.write_u32(data_id);
-            m.decl_hash.write_u64(len as u64);
-            m.decl_hash.write_u32(zero_init as u32);
-            m.decl_hash.write_u64(align);
+            m.decl_hash.write_u32_le(3);
+            m.decl_hash.write_u32_le(data_id);
+            m.decl_hash.write_u64_le(len as u64);
+            m.decl_hash.write_u32_le(zero_init as u32);
+            m.decl_hash.write_u64_le(align);
+            if let Some(sec) = custom_section {
+                m.decl_hash.write_u32_le(1);
+                m.decl_hash.write_str_len(sec);
+            } else {
+                m.decl_hash.write_u32_le(0);
+            }
             if !zero_init && len > 0 {
                 let slice = unsafe { slice::from_raw_parts(bytes, len) };
-                m.decl_hash.write_bytes(slice);
+                m.decl_hash.update(slice);
             }
             if !relocs.is_null() && reloc_count > 0 {
                 let rslice = unsafe { slice::from_raw_parts(relocs, reloc_count) };
+                m.decl_hash.write_u64_le(rslice.len() as u64);
                 for r in rslice {
-                    m.decl_hash.write_u32(r.offset);
-                    m.decl_hash.write_u32(r.kind);
-                    m.decl_hash.write_u32(r.target);
-                    m.decl_hash.write_u64(r.addend as u64);
+                    m.decl_hash.write_u32_le(r.offset);
+                    m.decl_hash.write_u32_le(r.kind);
+                    m.decl_hash.write_u32_le(r.target);
+                    m.decl_hash.write_u64_le(r.addend as u64);
                 }
+            } else {
+                m.decl_hash.write_u64_le(0);
             }
         }
         if align > 0 {
             desc.set_align(align);
         }
-        if !custom_section_c.is_null() {
-            let sec = unsafe { cstr_to_str(custom_section_c) };
-            if !sec.is_empty() {
-                desc.set_custom_section(sec);
-            }
+        if let Some(sec) = custom_section {
+            desc.set_custom_section(sec);
         }
         if !relocs.is_null() && reloc_count > 0 {
             let rslice = unsafe { slice::from_raw_parts(relocs, reloc_count) };

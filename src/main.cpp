@@ -5611,7 +5611,7 @@ int main(int arg_count, char const **arg_ptr) {
 			return 1;
 		}
 		MAIN_TIME_SECTION("Cranelift Code Gen");
-		if (!cb_generate_code(gen, codegen_plan)) {
+		if (!cb_generate_code(gen, codegen_plan, args_fingerprint)) {
 			return 1;
 		}
 		switch (build_context.build_mode) {

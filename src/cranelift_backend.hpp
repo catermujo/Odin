@@ -290,6 +290,7 @@ struct cbGenerator : LinkerData {
 	// Debug line file table cache (Odin file_id -> Cranelift debug file_id)
 	bool                      emit_debug_lines;
 	PtrMap<void *, u32>       debug_file_ids;
+	bool                      cache_enabled;
 };
 
 // Target helpers

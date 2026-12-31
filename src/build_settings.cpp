@@ -813,8 +813,21 @@ gb_internal bool validate_incremental_build_flags() {
 
 #if defined(ODIN_HAS_CRANELIFT)
 	if (build_context.backend == Backend_Cranelift) {
-		gb_printf_err("Incremental compilation and fingerprint verification are not yet supported with -backend:cranelift\n");
-		return false;
+		if (mode != Fingerprint_ReuseObjects) {
+			gb_printf_err("Incremental verification and fingerprint diagnostics are not yet supported with -backend:cranelift\n");
+			return false;
+		}
+		if (build_context.internal_profile_procedures || build_context.overlay_mode != OverlayMode_Disabled) {
+			gb_printf_err("Procedure profiling and overlays are not yet supported with -backend:cranelift\n");
+			return false;
+		}
+		if (build_context.lto_kind != LTO_None            ||
+		    build_context.build_mode == BuildMode_LLVM_IR ||
+		    build_context.build_mode == BuildMode_Assembly) {
+			gb_printf_err("Incremental compilation with -backend:cranelift requires native objects without LTO\n");
+			return false;
+		}
+		return true;
 	}
 #endif
 
@@ -833,6 +846,11 @@ gb_internal bool validate_incremental_build_flags() {
 // The target and final linker choice are known only after init_build_paths.
 gb_internal void configure_procedure_overlays() {
 #if defined(GB_SYSTEM_WINDOWS)
+#if defined(ODIN_HAS_CRANELIFT)
+	if (build_context.backend == Backend_Cranelift) {
+		return;
+	}
+#endif
 	if (!build_uses_object_cache() || build_context.overlay_mode != OverlayMode_Disabled) {
 		return;
 	}

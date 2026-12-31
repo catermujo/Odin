@@ -88,35 +88,80 @@ gb_internal void cb_set_srcloc(cbProcedure *p, TokenPos const &pos) {
 	}
 }
 
-gb_internal void cb_configure_object_cache(cbGenerator *gen, char const *triple, u32 opt_level) {
-	char const *flag = gb_get_env("ODIN_OBJECT_CACHE", temporary_allocator());
-	if (flag == nullptr || flag[0] == '\0' || (flag[0] == '0' && flag[1] == '\0')) {
+gb_internal void cb_configure_object_cache(cbGenerator *gen, char const *triple, char const *cpu_features, u32 opt_level, Fingerprint args_fingerprint) {
+	TEMPORARY_ALLOCATOR_GUARD();
+	bool use_incremental = (build_context.fingerprint_mode == Fingerprint_ReuseObjects);
+	char const *env_flag = gb_get_env("ODIN_OBJECT_CACHE", temporary_allocator());
+	bool env_disabled = (env_flag != nullptr && env_flag[0] == '0' && env_flag[1] == '\0');
+	bool env_enabled = (env_flag != nullptr && env_flag[0] != '\0' && !env_disabled);
+	if (!use_incremental && !env_enabled) {
 		return;
 	}
-	String dir = {};
-	if (char const *env_dir = gb_get_env("ODIN_OBJECT_CACHE_DIR", temporary_allocator())) {
-		if (env_dir[0] != '\0') {
-			dir = make_string_c(env_dir);
+
+	String root = {};
+	if (use_incremental) {
+		root = build_context.fingerprint_dir;
+		if (root.len == 0) {
+			root = cache_base_directory();
+		}
+	} else {
+		if (char const *env_dir = gb_get_env("ODIN_OBJECT_CACHE_DIR", temporary_allocator())) {
+			if (env_dir[0] != '\0') {
+				root = make_string_c(env_dir);
+			}
+		}
+		if (root.len == 0) {
+			root = cache_base_directory();
 		}
 	}
-	if (dir.len == 0) {
-		String out_base = build_context.build_paths[BuildPath_Output].basename;
-		dir = concatenate_strings(temporary_allocator(), out_base, str_lit(".odin-cache"));
+
+	String compiler = cache_read_file(odin_executable_path());
+	if (compiler.len == 0) {
+		return;
 	}
-	gbString cfg = gb_string_make(temporary_allocator(), "cranelift-v1|");
-	cfg = gb_string_append_fmt(
-		cfg, "%s|opt=%u|dbg=%d|lt=%d|bm=%d|cmd=%d|bc=%d|assert=%d",
-		triple, opt_level,
-		cast(int)build_context.ODIN_DEBUG,
-		cast(int)build_context.debug_line_tables_only,
-		cast(int)build_context.build_mode,
-		cast(int)build_context.command_kind,
-		cast(int)build_context.no_bounds_check,
-		cast(int)build_context.ODIN_DISABLE_ASSERT
-	);
-	u64 cfg_hash = gb_murmur64(cfg, gb_string_length(cfg));
-	char *cdir = alloc_cstring(temporary_allocator(), dir);
-	cl_module_set_object_cache(gen->mod, cdir, cfg_hash);
+	Fingerprint compiler_fp = {};
+	fp_add(&compiler_fp, compiler);
+
+	String input = gen->checker->parser->init_fullpath;
+	Fingerprint id = {};
+	fp_add(&id, str_lit("cranelift"));
+	fp_add(&id, input);
+	fp_add(&id, gen->info->init_package != nullptr ? gen->info->init_package->is_single_file : false);
+	fp_add(&id, build_context.command_kind);
+	fp_add(&id, build_context.metrics.os);
+	fp_add(&id, build_context.metrics.arch);
+	fp_add(&id, build_context.build_mode);
+
+	String name = path_last_element_spelled(input);
+	if (name.len == 0 || name == "." || name == "..") {
+		name = str_lit("project");
+	}
+	gbString dir_buf = gb_string_make(temporary_allocator(), "");
+	dir_buf = gb_string_append_fmt(dir_buf, "%.*s/%.*s-%016llx", LIT(root), LIT(name), cast(unsigned long long)id.hash);
+
+	Fingerprint cfg = {};
+	fp_add(&cfg, str_lit("cranelift-inc-v1"));
+	fp_add(&cfg, compiler_fp.hash);
+	fp_add(&cfg, args_fingerprint.hash);
+	fp_add(&cfg, make_string_c(triple));
+	fp_add(&cfg, make_string_c(cpu_features));
+	fp_add(&cfg, opt_level);
+	fp_add(&cfg, build_context.ODIN_DEBUG);
+	fp_add(&cfg, build_context.debug_line_tables_only);
+	fp_add(&cfg, build_context.build_mode);
+	fp_add(&cfg, build_context.command_kind);
+	fp_add(&cfg, build_context.no_bounds_check);
+	fp_add(&cfg, build_context.ODIN_DISABLE_ASSERT);
+	fp_add(&cfg, build_context.no_rtti);
+	fp_add(&cfg, build_context.no_crt);
+	fp_add(&cfg, build_context.no_entry_point);
+	fp_add(&cfg, build_context.emit_downcast_assert);
+	fp_add(&cfg, build_context.sanitizer_flags);
+	fp_add(&cfg, build_context.minimum_os_version_string);
+	fp_add(&cfg, build_context.minimum_glibc_version);
+
+	cl_module_set_object_cache(gen->mod, dir_buf, cfg.hash);
+	gen->cache_enabled = true;
 }
 
 gb_internal u32 cb_opt_level(void) {
@@ -463,7 +508,7 @@ gb_internal bool cb_emit_startup_and_main(cbGenerator *gen, ClFuncId *out_startu
 	return !gen->had_error;
 }
 
-gb_internal bool cb_generate_code(cbGenerator *gen, CodeGenGlobalPlan const &plan) {
+gb_internal bool cb_generate_code(cbGenerator *gen, CodeGenGlobalPlan const &plan, Fingerprint args_fingerprint) {
 	if (!cb_is_supported_target()) {
 		gb_printf_err(
 			"Error (cranelift): unsupported target '%.*s' (supported: darwin_arm64, windows_amd64, linux_amd64)\n",
@@ -494,7 +539,7 @@ gb_internal bool cb_generate_code(cbGenerator *gen, CodeGenGlobalPlan const &pla
 		cb_report_error("cl_module_new failed", err);
 		return false;
 	}
-	cb_configure_object_cache(gen, triple, opt_level);
+	cb_configure_object_cache(gen, triple, cpu_features, opt_level, args_fingerprint);
 	gen->ptr_type = cl_module_pointer_type(gen->mod);
 	gen->default_cc = cl_module_default_cc(gen->mod);
 
@@ -659,7 +704,12 @@ gb_internal bool cb_generate_code(cbGenerator *gen, CodeGenGlobalPlan const &pla
 
 	String obj_path = {};
 	if (build_context.build_mode == BuildMode_Object) {
-		obj_path = path_to_string(permanent_allocator(), build_context.build_paths[BuildPath_Output]);
+		Path out_p = build_context.build_paths[BuildPath_Output];
+		if (out_p.name.len == 0) {
+			out_p.name = build_context.ODIN_BUILD_PROJECT_NAME;
+			out_p.ext  = infer_object_extension_from_build_context();
+		}
+		obj_path = path_to_string(permanent_allocator(), out_p);
 	} else if (build_context.metrics.os == TargetOs_windows) {
 		obj_path = build_temp_file(str_lit("cranelift_main.obj"));
 	} else {
@@ -669,9 +719,21 @@ gb_internal bool cb_generate_code(cbGenerator *gen, CodeGenGlobalPlan const &pla
 		gb_printf_err("[cb] finishing module to %.*s\n", LIT(obj_path));
 	}
 	char const *obj_path_c = alloc_cstring(temporary_allocator(), obj_path);
-	if (!cl_module_finish_to_file(gen->mod, obj_path_c, &err)) {
+	ClCacheStats cache_stats = {};
+	if (!cl_module_finish_to_file(gen->mod, obj_path_c, &cache_stats, &err)) {
 		cb_report_error("cl_module_finish_to_file failed", err);
 		return false;
+	}
+	if (gen->cache_enabled && (build_context.show_timings || build_context.show_debug_messages || gb_get_env("ODIN_CB_TRACE", temporary_allocator()) != nullptr)) {
+		if (cache_stats.module_hit) {
+			gb_printf_err("Cranelift cache: module hit (%llu reused, 0 compiled)\n",
+				cast(unsigned long long)cache_stats.total_funcs);
+		} else {
+			gb_printf_err("Cranelift cache: %llu reused, %llu compiled (total %llu)\n",
+				cast(unsigned long long)cache_stats.reused_funcs,
+				cast(unsigned long long)cache_stats.compiled_funcs,
+				cast(unsigned long long)cache_stats.total_funcs);
+		}
 	}
 	if (gb_get_env("ODIN_CB_TRACE", temporary_allocator()) != nullptr) {
 		gb_printf_err("[cb] finished module ok\n");
