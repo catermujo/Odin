@@ -1500,6 +1500,7 @@ gb_internal bool lb_try_build_versioned_range_interval(
 					return;
 				}
 			}
+			for (Ast *n : a->ValueDecl.names) mark_mutated(entity_of_node(n));
 			for (Ast *v : a->ValueDecl.values) self(self, v, false);
 			return;
 		case Ast_AssignStmt:
@@ -1619,6 +1620,13 @@ gb_internal bool lb_try_build_versioned_range_interval(
 	Array<lbBceGroup> groups = array_make<lbBceGroup>(temporary_allocator());
 	for (lbBceAccess const &acc : accesses) {
 		if (is_mutated(acc.container) || is_mutated(acc.inv_base)) {
+			continue;
+		}
+		if (base_type(acc.container->type)->kind != Type_Array &&
+		    map_get(&p->module->values, acc.container) == nullptr) {
+			continue;
+		}
+		if (acc.inv_base != nullptr && map_get(&p->module->values, acc.inv_base) == nullptr) {
 			continue;
 		}
 		array_add(&valid, acc);
